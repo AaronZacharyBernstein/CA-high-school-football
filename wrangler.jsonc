@@ -13,9 +13,7 @@
     {
       "binding": "DB",
       "database_name": "hs-slate",
-      // Dummy id until the remote database is created in Phase 5. Local
-      // commands (--local migrations, wrangler dev) only use the name.
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "691802b5-d119-4755-9125-99849a243f8d",
       "migrations_dir": "migrations"
     }
   ],
