@@ -1,0 +1,79 @@
+# Phase 1 recon notes (fetched 2026-08-09)
+
+Fixtures in this directory were fetched live from MaxPreps on 2026-08-09 with
+buildId `54856773-f793413a`, 9 total requests at 1 request per second.
+Verification was exhaustive: every row of every rankings file and every contest
+tuple of both schedules was checked mechanically.
+
+## Spec confirmations
+
+- Data route pattern works exactly as documented, including the trailing
+  `/.json` form for both rankings and schedules.
+- Rankings payloads: all 12 documented fields present on all 75 rows.
+  totalCounts exact: PA 567, national 100, DC 0 (empty array), TX 1224.
+  Ranks are 1 to 25 consecutive per page. Sanity anchors match: PA #1
+  St. Joseph's Prep rating 102.78 id e6ce254d-240b-4081-a66e-26e1ced9a095,
+  national editorial #1 St. John Bosco (CA).
+- Schedule contest tuples: 41 slots, constant. Team tuples: 32 slots,
+  constant. All documented indices verified on every contest and team entry:
+  c[0], c[1], c[11], c[18], c[21], c[28], c[29], t[1], t[11], t[13] through
+  t[20]. No positional shifts. Parser constants from the spec stand.
+- Home/away: t[11] (1 = away, 0 = home) agreed with the c[29] description
+  sentence in 18 of 18 contests that had a description, across both schedules.
+- t[4] warning confirmed and strengthened: t[4] is the 1-based listing
+  position inside c[0] (always 1 then 2). It is never a home/away flag, and
+  listing order does not encode home/away either (Father Judge at
+  St. Joseph's Prep 2026-10-17 lists the away team first; 5 of 11 Duncanville
+  contests list the home team second). Use t[11] only.
+
+## Drift from the spec (build accordingly)
+
+1. buildId regex. The spec regex `"buildId":"([^"]+)"` now over-captures a
+   JSON-escaped newline: it returns `54856773-f793413a\n` (19 chars, literal
+   backslash n). Use `"buildId":"([a-zA-Z0-9._-]+)` instead. Verified against
+   the saved HTML fixture buildid-page.html.
+2. Deleted contests. Schedules contain tuples whose c[28] is
+   "ContestState is Deleted." (2 in the PA fixture, 1 in TX). They keep full
+   team data and a kickoff (sometimes machine-generated, with non-zero
+   seconds), but have empty c[29] and null c[18]. The parser must skip them
+   or the board shows ghost games. Decision: skip contests whose c[28]
+   contains "Deleted"; store the extracted state word (Pregame etc.) in
+   games.status for everything else.
+3. schoolFormattedName is not always "(City, ST)". 23 of 75 ranking rows use
+   a state-only parenthetical, e.g. "Duncanville (TX)", when the school name
+   equals the city. City parsing must handle the one-token case. Decision:
+   when no city is present in the parenthetical, leave city as the school
+   name (observed to match in all such rows) or fall back to the teamLink
+   city segment.
+4. National (editorial) rankings rows carry rating null, strength null,
+   movement "--", and ties-format records like "0-0-0". Parser must tolerate
+   nulls there; national pages are only used for natl_rank.
+5. Extra fields exist and are harmless: rankings rows also carry
+   schoolNameAcronym and teamSize; contest tuples have 41 slots of which
+   c[5] is a venue name string (e.g. "Cotton Bowl", "Franklin Field"),
+   c[37]/c[38] are perspective-ordered team tuple copies (subject team then
+   opponent). Not used, documented for the future. c[5] shows off-site
+   venues that t[11] cannot reveal; no neutral-site (same t[11]) pair was
+   observed in these fixtures.
+6. Zip codes can be ZIP+4 strings in team tuples, e.g. "75116-3099".
+   zip3 logic must slice the first 3 digits, which still works.
+7. Descriptions have a double space after "@" and can name the opponent with
+   a full "(City, ST)" parenthetical. Only matters for validation tooling.
+
+## Unexercised branches (spec logic kept, but not observed in fixtures)
+
+- Null c[11] TBD kickoffs: none present.
+- Neutral-site same-t[11] pairs: none present.
+- "has a home game" / "hosts" description phrasings: none present; every
+  description was written from the away team's perspective.
+- Non-zero records and non-preseason contest states (Final etc.): preseason
+  data only.
+
+## Fixture inventory
+
+- buildid-page.html: PA rankings page 1 HTML, for buildId resolver tests.
+- rankings-pa-1.json, rankings-natl-1.json, rankings-dc-1.json,
+  rankings-tx-1.json: rankings data route payloads, page 1.
+- schedule-pa1.json: St. Joseph's Prep (PA #1) schedule payload, 10 contests.
+- schedule-tx.json: Duncanville (TX #1) schedule payload, 11 contests.
+- meta.json: fetch timestamp, buildId, chosen teams.

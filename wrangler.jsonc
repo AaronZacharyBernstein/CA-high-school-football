@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "hs-slate",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-01",
+  "triggers": {
+    // Tue ~11pm to 1am ET and Thu ~5am to 7am ET (UTC crons; drift one hour
+    // earlier ET after DST ends, which is acceptable). Every tick within a
+    // window drains one queue batch; the first tick seeds the run.
+    "crons": ["* 3-4 * * 3", "* 9-10 * * 4"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "hs-slate",
+      // Dummy id until the remote database is created in Phase 5. Local
+      // commands (--local migrations, wrangler dev) only use the name.
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}

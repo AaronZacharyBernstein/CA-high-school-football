@@ -1,0 +1,16 @@
+{
+  "fetchedAt": "2026-08-09T20:58:40.446Z",
+  "buildId": "54856773-f793413a",
+  "requests": 7,
+  "paTeam": {
+    "name": "St. Joseph's Prep",
+    "schoolId": "e6ce254d-240b-4081-a66e-26e1ced9a095",
+    "teamLink": "https://www.maxpreps.com/pa/philadelphia/st-josephs-prep-hawks/football/"
+  },
+  "txTeam": {
+    "name": "Duncanville",
+    "rank": 1,
+    "schoolId": "556cde7f-6469-4bd0-934c-fe78b5949f68",
+    "teamLink": "https://www.maxpreps.com/tx/duncanville/duncanville-panthers-and-pantherettes/football/"
+  }
+}
