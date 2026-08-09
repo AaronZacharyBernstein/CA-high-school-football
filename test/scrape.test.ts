@@ -118,9 +118,13 @@ describe("parseStateRankings", () => {
     expect(rows.map((r) => r.stateRank)).toEqual([26, 27, 28, 29, 30]);
   });
 
-  it("enforces the DC cutoff of 10", () => {
+  it("enforces the DC cutoff of 10 and stamps the ranking list's state", () => {
     const { rows } = parseStateRankings(fixture("rankings-tx-1.json"), "dc");
     expect(rows).toHaveLength(10);
+    // Border schools can be ranked in a neighboring state's list; the row
+    // carries the LIST's state (here the TX fixture parsed under the dc
+    // slug), not the school's physical stateCode.
+    expect(rows.every((r) => r.state === "DC")).toBe(true);
   });
 
   it("applies the one-token city fallback through the parser", () => {

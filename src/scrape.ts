@@ -132,6 +132,10 @@ function rankingsRows(payload: unknown): { rows: RawRankingRow[]; totalCount: nu
 
 // State computer rankings, cutoff enforced. DC preseason pages have
 // totalCount 0 and an empty array; that parses to zero rows harmlessly.
+// The row's state is the RANKING LIST's state, not the school's physical
+// stateCode: border schools can be ranked in a neighboring state's list
+// (e.g. Truckee, CA holds a Nevada rank), and the board displays the rank's
+// context.
 export function parseStateRankings(
   payload: unknown,
   slug: string,
@@ -146,7 +150,7 @@ export function parseStateRankings(
       schoolId: r.schoolId,
       name: r.schoolName,
       city: cityFromFormattedName(r.schoolFormattedName ?? "", r.schoolName),
-      state: r.stateCode,
+      state: slug.toUpperCase(),
       stateRank: r.rank,
       rating: typeof r.rating === "number" ? r.rating : null,
       record: r.overall ?? "",
