@@ -111,8 +111,8 @@ until `state` is `done` (the dev key lives in `.dev.vars`).
 
 ## Auth
 
-Cloudflare Access protects the workers.dev hostname with a two-email
-allowlist (configured in the Zero Trust dashboard; policy "hs-slate -
-Production"). The admin endpoints additionally require ADMIN_KEY. Scripted
-admin calls from outside a logged-in browser need an Access service token or
-must go through the browser.
+None by choice. The board is readable by anyone who knows the URL; the
+admin endpoints are gated by the ADMIN_KEY secret. If site auth is ever
+wanted, Cloudflare Access supports workers.dev hostnames directly
+(Workers & Pages -> hs-slate -> Settings -> Domains & Routes -> Enable
+Cloudflare Access, then edit the generated policy).
