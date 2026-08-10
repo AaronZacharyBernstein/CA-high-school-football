@@ -1,0 +1,118 @@
+# hs-slate
+
+Private pregame discovery board for US high school varsity football. A
+Cloudflare Worker scrapes MaxPreps twice weekly, stores rankings and
+schedules in D1, and serves a one-page React board of upcoming games where
+BOTH teams are ranked inside their state's cutoff.
+
+Live at: https://hs-slate.aaronbernstein2005.workers.dev
+
+## What qualifies for the board
+
+- Tracked teams: top 30 per state, except top 100 for CA, TX, FL, GA and
+  top 10 for DC. Alaska is excluded. That is 50 ranking slugs, ~1,750 teams.
+- A game appears only when both teams are tracked. Each day's slate sorts by
+  `matchup_score = MIN(home rating, away rating)` descending: a matchup is
+  only as good as its weaker team.
+- Games bucket by venue-local date; kickoff displays in ET.
+
+## Endpoints
+
+| Route | Description |
+|---|---|
+| `GET /` | The board (React SPA served as worker static assets) |
+| `GET /api/games?date=YYYY-MM-DD` | Qualifying games for a date (default today ET), joined with both teams, sorted by matchup_score DESC NULLs last, then kickoff |
+| `GET /api/dates?from=&to=` | Per-date qualifying game counts for the date strip |
+| `GET /api/meta` | Recent runs |
+| `GET /admin/run?key=ADMIN_KEY` | Seed a run if none is active, then drain one batch (~250 fetches). Hit repeatedly (~10x) for a full manual refresh |
+| `GET /admin/status?key=ADMIN_KEY` | Latest run and queue counts |
+
+`ADMIN_KEY` is a wrangler secret. Local dev reads it from `.dev.vars`
+(gitignored).
+
+## Refresh mechanics
+
+- Crons (UTC): `* 3-4 * * 3` (Tue night ET) and `* 9-10 * * 4` (Thu early
+  morning ET). Every minute-tick inside a window drains one batch; the first
+  tick of a window seeds a run (guarded so a finished run is not re-seeded
+  for 6 hours).
+- A run: resolve the Next.js buildId, enqueue 111 ranking pages (107 state
+  pages plus 4 national), drain them, enqueue ~1,750 schedule pages for all
+  tracked teams, drain those, finalize (compute matchup scores, null stale
+  national ranks, mark run done).
+- Run state machine: `seeding -> active -> done | failed`. Seeding claims an
+  explicit run_id (concurrent seeders lose on the primary key), queue rows
+  are inserted before the run flips to active, and timeouts fail abandoned
+  seeds (10 min) and wedged runs (24 h) so the pipeline can always restart.
+- Queue items carry a claim timestamp; only rows stale by 5+ minutes are
+  reclaimed, so overlapping minute-ticks do not steal each other's work.
+  Every item gets at most 3 attempts, then is marked failed; a run always
+  drains.
+- buildId rotates on every MaxPreps deploy. On 3+ data-route 404s in a batch
+  (or a fully-404 tail batch), the worker re-resolves it, rewrites pending
+  URLs, and refunds their attempts.
+- Board visibility: the API serves the latest run with status done, with
+  joins on `tracked_run >= run` and `last_seen_run >= run` so the board
+  stays populated while a newer run is mid-flight and flips atomically when
+  it finalizes. A failed run never becomes the serving run.
+- Safety floor: if a rankings pass tracks fewer than 1,500 teams (expected
+  ~1,750), the run is marked failed instead of publishing a gutted board.
+  Check `/api/meta` if the board looks stale.
+- Politeness: concurrency 6 (~3 req/s), browser User-Agent, ~1,870 requests
+  per refresh, scraping only during runs. Do not add endpoints or widen the
+  crawl.
+
+## Caveats and sharp edges
+
+- Two ranking systems: state rankings carry the computer `rating`
+  (nationally comparable float). The national Top 100 is EDITORIAL, a
+  different system; it only supplies `natl_rank`, and its rows have null
+  rating. Outside the top 100, natl_rank is NULL and renders as a dash.
+- DC preseason: the DC rankings page has totalCount 0 until MaxPreps seeds
+  it; it self-heals on later runs.
+- Cross-state listings: border schools can be ranked in a neighboring
+  state's list (Truckee CA holds an NV rank; Rabun Gap-Nacoochee GA holds an
+  NC rank). Teams display the ranking list's state. A school inside two
+  states' cutoffs would keep whichever list was processed last.
+- Timezones: kickoffs are naive venue-local strings. The venue zone comes
+  from the HOME team's state with zip3 overrides for split-county areas
+  (El Paso, FL panhandle, east TN, west KY, NW/SW IN, west SD/ND, NE
+  panhandle, north ID). Arizona has no DST. Hawaii night games land in the
+  small hours ET while staying bucketed on their venue-local date.
+- Neutral sites: flagged only when both teams carry the same isAway value in
+  the feed; the first-listed team supplies the venue and timezone. Off-site
+  venues that MaxPreps assigns a home team (e.g. Cotton Bowl) are NOT
+  flagged neutral.
+- Skipped contests: TBD kickoffs (null), non-Game types, and contests whose
+  ContestState is Deleted (ghost games that keep team data but have no
+  description or box URL).
+- Known permanent 404: Fargo Shanley's co-op schedule page. Its qualifying
+  games still arrive via opponents' schedules.
+- Cron DST drift: the cron windows are UTC, so after DST ends they land one
+  hour earlier ET. Accepted.
+- MaxPreps drift: positional tuple indices were validated 2026-08-09 (see
+  fixtures/RECON.md). t[4] looks like a home/away flag and is NOT; t[11] is
+  the reliable one. The buildId regex must stay character-class constrained.
+
+## Development
+
+```
+npm install          # worker deps
+npm test             # fixture tests (vitest)
+npm run typecheck
+npx wrangler d1 migrations apply hs-slate --local
+npx wrangler dev     # serves API + built frontend on :8787
+cd web && npm install && npm run build   # rebuild the SPA into web/dist
+npx wrangler deploy
+```
+
+A full local refresh: hit `http://127.0.0.1:8787/admin/run?key=<dev key>`
+until `state` is `done` (the dev key lives in `.dev.vars`).
+
+## Auth
+
+Cloudflare Access protects the workers.dev hostname with a two-email
+allowlist (configured in the Zero Trust dashboard; policy "hs-slate -
+Production"). The admin endpoints additionally require ADMIN_KEY. Scripted
+admin calls from outside a logged-in browser need an Access service token or
+must go through the browser.
