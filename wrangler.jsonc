@@ -9,6 +9,13 @@
     // window drains one queue batch; the first tick seeds the run.
     "crons": ["* 3-4 * * 3", "* 9-10 * * 4"]
   },
+  "assets": {
+    "directory": "web/dist",
+    "not_found_handling": "single-page-application",
+    // The worker must always handle API and admin routes; everything else is
+    // served from the built frontend.
+    "run_worker_first": ["/api/*", "/admin/*"]
+  },
   "d1_databases": [
     {
       "binding": "DB",
