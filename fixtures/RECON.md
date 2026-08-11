@@ -76,4 +76,24 @@ tuple of both schedules was checked mechanically.
   rankings-tx-1.json: rankings data route payloads, page 1.
 - schedule-pa1.json: St. Joseph's Prep (PA #1) schedule payload, 10 contests.
 - schedule-tx.json: Duncanville (TX #1) schedule payload, 11 contests.
+- schedule-bayport.json: Bay Port (Green Bay, WI) schedule payload fetched
+  2026-08-10 with buildId 63448f28-5f00cc6a. 10 contests: one soft-deleted
+  (Bay Port at Neenah 2026-08-13, contest
+  0d11a1eb-1e90-462e-a696-1291f0947096, null box URL) and nine Pregame
+  including Middleton 2026-08-20 (2aa54519-c3eb-482f-adfc-6fc9e8ac5bbb).
+  Regression fixture for the deleted-contest skip.
 - meta.json: fetch timestamp, buildId, chosen teams.
+
+## Addendum (2026-08-10)
+
+Live re-verification after ghost games surfaced on the production board:
+
+- Drift item 1 reproduced on the rotated buildId: the raw HTML value is now
+  "63448f28-5f00cc6a\n" (literal backslash n). The constrained regex stays
+  mandatory.
+- Drift item 2 extended: contests adopted while Pregame can be soft deleted
+  later, and Canceled is another dead state. The parser now skips any c[28]
+  containing Deleted or Canceled (case insensitive, raw-string match) and
+  returns the skips separately from anomalies; the engine logs their count
+  per tick. Rows adopted before deletion age off the board when the next run
+  finalizes, because their last_seen_run stops advancing.

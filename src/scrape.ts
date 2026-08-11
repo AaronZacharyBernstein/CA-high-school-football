@@ -228,9 +228,20 @@ export interface ParsedSchedule {
   games: ParsedGame[];
   teamsSeen: TeamSeen[];
   anomalies: string[];
+  // One entry per soft-removed (Deleted or Canceled) contest. Kept separate
+  // from anomalies because these are routine (most schedules carry at least
+  // one) and would flood the engine's bounded anomaly log window; the engine
+  // logs their count as a single line instead.
+  deadSkips: string[];
 }
 
 const CONTEST_STATE_RE = /^ContestState is (\w+)\./;
+// Soft-removed contests are not dropped from schedule payloads: they linger
+// with full team data and a plausible kickoff, but c[28] says Deleted, the
+// box URL is null, and their game pages 404. Canceled games are equally dead.
+// Match the raw c[28] string case-insensitively so casing or sentence drift
+// cannot leak one through; every skip is recorded as an anomaly.
+const DEAD_STATE_RE = /deleted|cancell?ed/i;
 const KICKOFF_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/;
 
 export function parseSchedule(payload: unknown): ParsedSchedule {
@@ -238,6 +249,7 @@ export function parseSchedule(payload: unknown): ParsedSchedule {
   const games: ParsedGame[] = [];
   const teamsSeen = new Map<string, TeamSeen>();
   const anomalies: string[] = [];
+  const deadSkips: string[] = [];
 
   for (const c of contests) {
     const contestId = String(c[C_ID] ?? "");
@@ -246,8 +258,12 @@ export function parseSchedule(payload: unknown): ParsedSchedule {
       anomalies.push(`skip ${contestId}: contest type ${JSON.stringify(type)}`);
       continue;
     }
-    const status = CONTEST_STATE_RE.exec(String(c[C_STATE] ?? ""))?.[1] ?? "Unknown";
-    if (status === "Deleted") continue; // ghost games; see RECON.md
+    const stateRaw = String(c[C_STATE] ?? "");
+    if (DEAD_STATE_RE.test(stateRaw)) {
+      deadSkips.push(`skip ${contestId}: contest state ${JSON.stringify(stateRaw)}`);
+      continue;
+    }
+    const status = CONTEST_STATE_RE.exec(stateRaw)?.[1] ?? "Unknown";
 
     const kickoff = c[C_KICKOFF];
     if (typeof kickoff !== "string" || !KICKOFF_RE.test(kickoff)) {
@@ -321,5 +337,5 @@ export function parseSchedule(payload: unknown): ParsedSchedule {
     });
   }
 
-  return { games, teamsSeen: [...teamsSeen.values()], anomalies };
+  return { games, teamsSeen: [...teamsSeen.values()], anomalies, deadSkips };
 }

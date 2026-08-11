@@ -70,6 +70,7 @@ export interface TickReport {
   processed?: number;
   failed?: number;
   notFound?: number;
+  deadSkips?: number;
   queue?: Record<string, number>;
   note?: string;
 }
@@ -261,6 +262,7 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
   const anomalies: string[] = [];
   let processed = 0;
   let notFound = 0;
+  let deadSkips = 0;
 
   for (const o of outcomes) {
     if (o.kind !== "ok") {
@@ -296,6 +298,7 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
       } else {
         const parsed = parseSchedule(o.payload);
         anomalies.push(...parsed.anomalies);
+        deadSkips += parsed.deadSkips.length;
         for (const t of parsed.teamsSeen) {
           // Fill only missing identity fields: ranking rows are authoritative
           // and must not be clobbered by schedule-tuple data (a border school
@@ -358,6 +361,10 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
   }
 
   await runBatch(db, statements);
+  // Dead-contest skips are routine (most schedules carry at least one), so
+  // they are logged as a count and must not consume the bounded anomaly
+  // window below, which exists to surface payload drift.
+  if (deadSkips > 0) console.log(`run ${run.run_id} dead-contest skips: ${deadSkips}`);
   if (anomalies.length > 0) console.log(`run ${run.run_id} anomalies:`, anomalies.slice(0, 20));
 
   // buildId rotation recovery: 404s on data routes mean MaxPreps deployed
@@ -493,6 +500,7 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
     processed,
     failed: outcomes.length - processed,
     notFound,
+    deadSkips,
     queue,
   };
 }

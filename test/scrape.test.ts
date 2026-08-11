@@ -75,6 +75,14 @@ describe("extractBuildId", () => {
   it("returns null when absent", () => {
     expect(extractBuildId("<html>nothing here</html>")).toBeNull();
   });
+
+  it("strips the trailing escaped newline present in live page HTML", () => {
+    // Observed live 2026-08-10 after a buildId rotation: the raw HTML value
+    // is "63448f28-5f00cc6a\n" (literal backslash n, a JSON escape sequence
+    // in the embedded page props). A greedy [^"]+ capture returns the id
+    // plus the escape and 404s every data route built from it.
+    expect(extractBuildId('"buildId":"63448f28-5f00cc6a\\n"')).toBe("63448f28-5f00cc6a");
+  });
 });
 
 describe("cityFromFormattedName", () => {
@@ -172,6 +180,26 @@ describe("parseSchedule", () => {
     expect(ids).not.toContain("231d5933-8220-423b-a021-8a5b6fd08bd4");
     expect(ids).not.toContain("42d38baa-4981-4613-afd4-de38ebc229b5");
     expect(ids).not.toContain("57ea0d4a-fc13-486f-9cf1-ee3af31d58bf");
+  });
+
+  it("skips Canceled contests in any casing or spelling and counts each skip", () => {
+    const payload = structuredClone(fixture("schedule-tx.json")) as {
+      pageProps: { contests: unknown[][] };
+    };
+    const byId = (id: string) => payload.pageProps.contests.find((c) => c[1] === id)!;
+    byId("d8398537-8e3f-41f6-91ef-caa6013687b6")[28] = "ContestState is Canceled.";
+    byId("0e59e141-1893-470f-8909-22f2011a227b")[28] = "contestState is deleted";
+    byId("e6e86aa1-5c4d-4e81-9530-001cfe8e8e0a")[28] = "ContestState is Cancelled.";
+    const parsed = parseSchedule(payload);
+    const ids = parsed.games.map((g) => g.contestId);
+    expect(parsed.games).toHaveLength(7);
+    expect(ids).not.toContain("d8398537-8e3f-41f6-91ef-caa6013687b6");
+    expect(ids).not.toContain("0e59e141-1893-470f-8909-22f2011a227b");
+    expect(ids).not.toContain("e6e86aa1-5c4d-4e81-9530-001cfe8e8e0a");
+    // Three mutated skips plus the fixture's own Deleted contest. Dead skips
+    // are routine and stay out of the anomaly stream.
+    expect(parsed.deadSkips).toHaveLength(4);
+    expect(parsed.anomalies).toEqual([]);
   });
 
   it("derives home teams matching the c[29] description sentences (PA)", () => {
@@ -308,8 +336,42 @@ describe("parseSchedule", () => {
     expect(parsed.anomalies.some((a) => a.includes("Scrimmage"))).toBe(true);
   });
 
-  it("reports no anomalies on the untouched fixtures", () => {
+  it("counts deleted-contest skips separately and keeps anomalies empty on the untouched fixtures", () => {
+    const deletedSkip = /^skip [0-9a-f-]{36}: contest state "ContestState is Deleted\."$/;
     expect(pa.anomalies).toEqual([]);
     expect(tx.anomalies).toEqual([]);
+    expect(pa.deadSkips).toHaveLength(2);
+    expect(tx.deadSkips).toHaveLength(1);
+    for (const s of [...pa.deadSkips, ...tx.deadSkips]) expect(s).toMatch(deletedSkip);
+  });
+});
+
+describe("parseSchedule on the fresh Bay Port fixture (fetched 2026-08-10)", () => {
+  const bp = parseSchedule(fixture("schedule-bayport.json"));
+  const BAY_PORT_ID = "5c826126-bd7c-482b-bd3b-cf740ad1e3c0";
+
+  it("excludes the soft-deleted Neenah contest and counts the skip", () => {
+    expect(bp.games).toHaveLength(9);
+    expect(bp.games.map((g) => g.contestId)).not.toContain(
+      "0d11a1eb-1e90-462e-a696-1291f0947096",
+    );
+    expect(bp.anomalies).toEqual([]);
+    expect(bp.deadSkips).toHaveLength(1);
+    expect(bp.deadSkips[0]).toMatch(
+      /^skip 0d11a1eb-1e90-462e-a696-1291f0947096: contest state "ContestState is Deleted\."$/,
+    );
+  });
+
+  it("keeps the live Aug 20 Middleton game", () => {
+    const middleton = bp.games.find(
+      (g) => g.contestId === "2aa54519-c3eb-482f-adfc-6fc9e8ac5bbb",
+    );
+    expect(middleton).toBeDefined();
+    expect(middleton!.dateLocal).toBe("2026-08-20");
+    expect(middleton!.status).toBe("Pregame");
+    expect([middleton!.homeId, middleton!.awayId]).toContain(BAY_PORT_ID);
+    const oppId = middleton!.homeId === BAY_PORT_ID ? middleton!.awayId : middleton!.homeId;
+    const opp = bp.teamsSeen.find((t) => t.schoolId === oppId);
+    expect(opp?.name).toBe("Middleton");
   });
 });

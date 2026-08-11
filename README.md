@@ -84,8 +84,16 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   venues that MaxPreps assigns a home team (e.g. Cotton Bowl) are NOT
   flagged neutral.
 - Skipped contests: TBD kickoffs (null), non-Game types, and contests whose
-  ContestState is Deleted (ghost games that keep team data but have no
-  description or box URL).
+  ContestState contains Deleted or Canceled, matched case-insensitively on
+  the raw string (soft-removed ghost games keep team data and a kickoff but
+  their game pages 404). Skips are routine (most schedules carry at least
+  one), so each tick logs their aggregate count and reports it as deadSkips
+  in the tick report; the bounded anomaly log window stays reserved for
+  payload drift.
+- Ghost-game aging: a contest adopted while Pregame and soft-deleted later
+  keeps its games row, but the row's last_seen_run stops advancing, so it
+  drops off the board as soon as the next run finalizes. Stale rows only
+  linger while no newer run has completed.
 - Known permanent 404: Fargo Shanley's co-op schedule page. Its qualifying
   games still arrive via opponents' schedules.
 - Cron DST drift: the cron windows are UTC, so after DST ends they land one
