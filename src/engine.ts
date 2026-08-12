@@ -20,6 +20,7 @@ import {
   rankingQueueItems,
   scheduleUrl,
 } from "./scrape";
+import { addDays, todayEt } from "./util";
 
 export interface Env {
   DB: D1Database;
@@ -47,6 +48,25 @@ const RUN_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 // structurally wrong (payload drift, mass 404s). Fail the run and keep the
 // board on the previous good one. Expected count is ~1750.
 const TRACKED_FLOOR = 1500;
+
+// Daily record patch runs: a second, lightweight run type that refreshes
+// teams.record for teams that played in the last two ET days. A patch
+// enqueues only those teams' schedule pages and writes only teams.record
+// plus updated_at. Two invariants protect board visibility, which keys on
+// the latest run with status 'done' (api.ts latestDoneRun) and on
+// last_seen_run >= joins:
+//   1. A patch run row must NEVER reach status 'done'. It would become the
+//      board's serving run and every game not re-seen by it would vanish.
+//   2. A patch must NEVER insert or update games rows. Half-updated games
+//      under the previous run's visibility would serve mixed states.
+// Patch lifecycle: patch_seeding -> patch_active -> patch_done or
+// patch_failed. tick() and patchTick() each match their own status strings
+// exactly, so the two state machines never adopt each other's runs.
+export const PATCH_CRON = "* 14-15 * * *";
+// A patch is a few hundred pages at most and drains within its two-hour
+// window; anything older is wedged. Kept well under the ~22h gap to the
+// next window so a wedged patch is failed before the next seed attempt.
+const PATCH_TIMEOUT_MS = 3 * 60 * 60 * 1000;
 
 interface RunRow {
   run_id: number;
@@ -115,6 +135,15 @@ async function activeRun(db: D1Database): Promise<RunRow | null> {
     .first<RunRow>();
 }
 
+// Queue hygiene at seed time: drop rows belonging to finished runs only.
+// Full and patch seeders must ignore each other's live runs, so rows of any
+// run still seeding or active (either type) survive; an unguarded sweep
+// would strand a mid-flight run with an empty queue.
+const QUEUE_HYGIENE_SQL = `DELETE FROM scrape_queue
+   WHERE run_id <> ?1 AND run_id NOT IN
+     (SELECT run_id FROM runs
+      WHERE status IN ('seeding','active','patch_seeding','patch_active'))`;
+
 async function failRun(db: D1Database, runId: number, note: string): Promise<void> {
   await db
     .prepare("UPDATE runs SET status='failed', finished_at=?1, notes=?2 WHERE run_id=?3")
@@ -129,6 +158,15 @@ async function failRun(db: D1Database, runId: number, note: string): Promise<voi
 async function seedRun(env: Env): Promise<RunRow | null> {
   const db = env.DB;
   const buildId = await resolveBuildId(env);
+  // resolveBuildId is a seconds-long network hop, so re-check for a run that
+  // seeded meanwhile: two seeders that both passed the caller's checks would
+  // otherwise claim DISTINCT run_ids (the primary key only catches same-id
+  // races) and both go active. The superseded-run sweep in tick() is the
+  // backstop if a race still slips through.
+  const raced = await db
+    .prepare("SELECT run_id FROM runs WHERE status IN ('seeding','active') LIMIT 1")
+    .first<{ run_id: number }>();
+  if (raced) return null;
   const startedAt = new Date().toISOString();
   const next = await db
     .prepare("SELECT COALESCE(MAX(run_id), 0) + 1 AS id FROM runs")
@@ -142,8 +180,7 @@ async function seedRun(env: Env): Promise<RunRow | null> {
   } catch {
     return null; // lost the seed race
   }
-  // Ephemeral queue hygiene: only the newest run's items are ever read.
-  await db.prepare("DELETE FROM scrape_queue WHERE run_id <> ?1").bind(runId).run();
+  await db.prepare(QUEUE_HYGIENE_SQL).bind(runId).run();
   await runBatch(
     db,
     rankingQueueItems(buildId).map((i) =>
@@ -154,6 +191,101 @@ async function seedRun(env: Env): Promise<RunRow | null> {
   );
   await db.prepare("UPDATE runs SET status='active' WHERE run_id=?1").bind(runId).run();
   return { run_id: runId, started_at: startedAt, status: "active", build_id: buildId, schedules_enqueued: 0 };
+}
+
+// Claim one batch for a run: reclaim rows whose claim timestamp went stale
+// (their tick crashed or outlived STALE_WORKING_MS; live overlapping ticks
+// keep theirs), retire rows that exhausted their attempts, then take up to
+// BATCH_LIMIT pending rows stamped with this tick's claim timestamp.
+// Attempts are bumped at claim time, so any row is claimed at most
+// MAX_ATTEMPTS times. Shared by full and patch ticks.
+async function claimBatch(
+  db: D1Database,
+  runId: number,
+  nowMs: number,
+  nowIso: string,
+): Promise<QueueRow[]> {
+  const staleIso = new Date(nowMs - STALE_WORKING_MS).toISOString();
+  await db
+    .prepare(
+      `UPDATE scrape_queue SET status='pending'
+       WHERE run_id=?1 AND status='working'
+         AND COALESCE(json_extract(payload, '$.ts'), '') < ?2`,
+    )
+    .bind(runId, staleIso)
+    .run();
+  await db
+    .prepare(
+      "UPDATE scrape_queue SET status='failed' WHERE run_id=?1 AND status='pending' AND attempts>=?2",
+    )
+    .bind(runId, MAX_ATTEMPTS)
+    .run();
+  const claimed = await db
+    .prepare(
+      `UPDATE scrape_queue
+       SET status='working', attempts=attempts+1,
+           payload=json_set(COALESCE(payload, '{}'), '$.ts', ?4)
+       WHERE id IN (SELECT id FROM scrape_queue
+                    WHERE run_id=?1 AND status='pending' AND attempts<?2
+                    ORDER BY id LIMIT ?3)
+       RETURNING id, kind, url, payload, attempts`,
+    )
+    .bind(runId, MAX_ATTEMPTS, BATCH_LIMIT, nowIso)
+    .all<QueueRow>();
+  return claimed.results;
+}
+
+// Outcome writes are fenced on still owning the claim: a tick that outlived
+// STALE_WORKING_MS has had its rows handed to another tick, and its late
+// status updates must not flip rows that tick (or a finished phase) already
+// settled. Ownership = status still 'working' with our claim timestamp in
+// the payload.
+function settleDone(db: D1Database, item: QueueRow, nowIso: string): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE scrape_queue SET status='done'
+       WHERE id=?1 AND status='working' AND json_extract(payload, '$.ts') = ?2`,
+    )
+    .bind(item.id, nowIso);
+}
+
+function settleFailure(db: D1Database, item: QueueRow, nowIso: string): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE scrape_queue
+       SET status = CASE WHEN attempts >= ?2 THEN 'failed' ELSE 'pending' END
+       WHERE id = ?1 AND status='working' AND json_extract(payload, '$.ts') = ?3`,
+    )
+    .bind(item.id, MAX_ATTEMPTS, nowIso);
+}
+
+// buildId rotation recovery: 404s on data routes mean MaxPreps deployed
+// mid-run. Trigger on 3+, or on any 404 when the whole (small tail) batch
+// 404'd. Rewrite pending URLs and refund their attempts once per rotation.
+async function maybeRecoverBuildId(
+  env: Env,
+  run: RunRow,
+  notFound: number,
+  outcomeCount: number,
+): Promise<void> {
+  if (notFound >= 3 || (notFound > 0 && notFound === outcomeCount)) {
+    try {
+      const fresh = await resolveBuildId(env);
+      if (fresh !== run.build_id) {
+        await env.DB.batch([
+          env.DB
+            .prepare(
+              "UPDATE scrape_queue SET url=replace(url, ?1, ?2), attempts=0 WHERE run_id=?3 AND status='pending'",
+            )
+            .bind(run.build_id, fresh, run.run_id),
+          env.DB.prepare("UPDATE runs SET build_id=?1 WHERE run_id=?2").bind(fresh, run.run_id),
+        ]);
+        run.build_id = fresh;
+      }
+    } catch (err) {
+      console.log(`buildId re-resolve failed: ${String(err)}`);
+    }
+  }
 }
 
 type FetchOutcome =
@@ -229,6 +361,19 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
     .prepare("UPDATE runs SET status='failed', notes='run timed out' WHERE status='active' AND started_at < ?1")
     .bind(new Date(nowMs - RUN_TIMEOUT_MS).toISOString())
     .run();
+  // A raced duplicate seeder can leave an older run live behind a newer
+  // finished one (seed hygiene spares live runs' queue rows, so it keeps a
+  // full queue). Adopting it would re-stamp tracked_run/last_seen_run BELOW
+  // the serving run and empty the board, whose joins are >= the latest done
+  // run. Run ids are claimed as MAX+1, so a live run older than a done run
+  // can only be that raced leftover: fail it before it can be adopted.
+  await db
+    .prepare(
+      `UPDATE runs SET status='failed', notes='superseded by a newer completed run'
+       WHERE status IN ('seeding','active')
+         AND run_id < (SELECT COALESCE(MAX(run_id), 0) FROM runs WHERE status='done')`,
+    )
+    .run();
 
   let run = await activeRun(db);
   let seeded = false;
@@ -251,39 +396,7 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
     seeded = true;
   }
 
-  // Reclaim only rows whose claim timestamp is stale: a live overlapping
-  // tick keeps its rows. Attempts are bumped at claim time, so any row can
-  // be claimed at most MAX_ATTEMPTS times.
-  const staleIso = new Date(nowMs - STALE_WORKING_MS).toISOString();
-  await db
-    .prepare(
-      `UPDATE scrape_queue SET status='pending'
-       WHERE run_id=?1 AND status='working'
-         AND COALESCE(json_extract(payload, '$.ts'), '') < ?2`,
-    )
-    .bind(run.run_id, staleIso)
-    .run();
-  await db
-    .prepare(
-      "UPDATE scrape_queue SET status='failed' WHERE run_id=?1 AND status='pending' AND attempts>=?2",
-    )
-    .bind(run.run_id, MAX_ATTEMPTS)
-    .run();
-
-  const claimed = await db
-    .prepare(
-      `UPDATE scrape_queue
-       SET status='working', attempts=attempts+1,
-           payload=json_set(COALESCE(payload, '{}'), '$.ts', ?4)
-       WHERE id IN (SELECT id FROM scrape_queue
-                    WHERE run_id=?1 AND status='pending' AND attempts<?2
-                    ORDER BY id LIMIT ?3)
-       RETURNING id, kind, url, payload, attempts`,
-    )
-    .bind(run.run_id, MAX_ATTEMPTS, BATCH_LIMIT, nowIso)
-    .all<QueueRow>();
-
-  const items = claimed.results;
+  const items = await claimBatch(db, run.run_id, nowMs, nowIso);
   const outcomes = items.length > 0 ? await fetchPool(env, items) : [];
   const statements: D1PreparedStatement[] = [];
   const anomalies: string[] = [];
@@ -291,24 +404,10 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
   let notFound = 0;
   let deadSkips = 0;
 
-  // Outcome writes are fenced on still owning the claim: a tick that
-  // outlived STALE_WORKING_MS has had its rows handed to another tick, and
-  // its late status updates must not flip rows that tick (or a finished
-  // phase) already settled. Ownership = status still 'working' with our
-  // claim timestamp in the payload.
-  const ownershipFence = "AND status='working' AND json_extract(payload, '$.ts') = ?3";
   for (const o of outcomes) {
     if (o.kind !== "ok") {
       if (o.kind === "retry404") notFound++;
-      statements.push(
-        db
-          .prepare(
-            `UPDATE scrape_queue
-             SET status = CASE WHEN attempts >= ?2 THEN 'failed' ELSE 'pending' END
-             WHERE id = ?1 ${ownershipFence}`,
-          )
-          .bind(o.item.id, MAX_ATTEMPTS, nowIso),
-      );
+      statements.push(settleFailure(db, o.item, nowIso));
       continue;
     }
     try {
@@ -395,26 +494,11 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
           );
         }
       }
-      statements.push(
-        db
-          .prepare(
-            `UPDATE scrape_queue SET status='done'
-             WHERE id=?1 AND status='working' AND json_extract(payload, '$.ts') = ?2`,
-          )
-          .bind(o.item.id, nowIso),
-      );
+      statements.push(settleDone(db, o.item, nowIso));
       processed++;
     } catch (err) {
       anomalies.push(`parse failed for ${o.item.url}: ${String(err)}`);
-      statements.push(
-        db
-          .prepare(
-            `UPDATE scrape_queue
-             SET status = CASE WHEN attempts >= ?2 THEN 'failed' ELSE 'pending' END
-             WHERE id = ?1 ${ownershipFence}`,
-          )
-          .bind(o.item.id, MAX_ATTEMPTS, nowIso),
-      );
+      statements.push(settleFailure(db, o.item, nowIso));
     }
   }
 
@@ -425,27 +509,7 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
   if (deadSkips > 0) console.log(`run ${run.run_id} dead-contest skips: ${deadSkips}`);
   if (anomalies.length > 0) console.log(`run ${run.run_id} anomalies:`, anomalies.slice(0, 20));
 
-  // buildId rotation recovery: 404s on data routes mean MaxPreps deployed
-  // mid-run. Trigger on 3+, or on any 404 when the whole (small tail) batch
-  // 404'd. Rewrite pending URLs and refund their attempts once per rotation.
-  if (notFound >= 3 || (notFound > 0 && notFound === outcomes.length)) {
-    try {
-      const fresh = await resolveBuildId(env);
-      if (fresh !== run.build_id) {
-        await db.batch([
-          db
-            .prepare(
-              "UPDATE scrape_queue SET url=replace(url, ?1, ?2), attempts=0 WHERE run_id=?3 AND status='pending'",
-            )
-            .bind(run.build_id, fresh, run.run_id),
-          db.prepare("UPDATE runs SET build_id=?1 WHERE run_id=?2").bind(fresh, run.run_id),
-        ]);
-        run.build_id = fresh;
-      }
-    } catch (err) {
-      console.log(`buildId re-resolve failed: ${String(err)}`);
-    }
-  }
+  await maybeRecoverBuildId(env, run, notFound, outcomes.length);
 
   // Rankings finished: enqueue one schedule fetch per tracked team. The
   // WHERE NOT EXISTS makes this idempotent, so an overlapping tick that also
@@ -560,6 +624,238 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
     notFound,
     deadSkips,
     queue,
+  };
+}
+
+interface PatchTeam {
+  school_id: string;
+  team_url: string;
+}
+
+// Seed a patch run over the given teams' schedule pages. Same claim-by-
+// primary-key race handling as seedRun: a concurrent seeder (of either run
+// type) loses on the runs primary key and returns null.
+async function seedPatchRun(env: Env, teams: PatchTeam[]): Promise<RunRow | null> {
+  const db = env.DB;
+  const buildId = await resolveBuildId(env);
+  // Same distinct-id race re-check as seedRun, over the patch statuses.
+  const raced = await db
+    .prepare("SELECT run_id FROM runs WHERE status IN ('patch_seeding','patch_active') LIMIT 1")
+    .first<{ run_id: number }>();
+  if (raced) return null;
+  const startedAt = new Date().toISOString();
+  const next = await db
+    .prepare("SELECT COALESCE(MAX(run_id), 0) + 1 AS id FROM runs")
+    .first<{ id: number }>();
+  const runId = next!.id;
+  try {
+    await db
+      .prepare(
+        "INSERT INTO runs (run_id, started_at, status, build_id) VALUES (?1, ?2, 'patch_seeding', ?3)",
+      )
+      .bind(runId, startedAt, buildId)
+      .run();
+  } catch {
+    return null; // lost the seed race
+  }
+  await db.prepare(QUEUE_HYGIENE_SQL).bind(runId).run();
+  const inserts: D1PreparedStatement[] = [];
+  for (const t of teams) {
+    try {
+      inserts.push(
+        db
+          .prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (?1, 'patch', ?2, ?3)")
+          .bind(runId, scheduleUrl(buildId, t.team_url), JSON.stringify({ schoolId: t.school_id })),
+      );
+    } catch (err) {
+      console.log(`patch seed: bad team_url for ${t.school_id}: ${String(err)}`);
+    }
+  }
+  await runBatch(db, inserts);
+  await db.prepare("UPDATE runs SET status='patch_active' WHERE run_id=?1").bind(runId).run();
+  return {
+    run_id: runId,
+    started_at: startedAt,
+    status: "patch_active",
+    build_id: buildId,
+    schedules_enqueued: 0,
+  };
+}
+
+// One patch tick: seed if eligible, drain one batch, finalize when drained.
+// See the PATCH_CRON block comment for the two invariants this path must
+// hold (no games writes, never status 'done'). seedDates lets the admin
+// trigger patch an explicit day or two (e.g. tonight's games before the ET
+// day rolls over); cron ticks always use ET-yesterday and the day before.
+export async function patchTick(
+  env: Env,
+  trigger: "cron" | "admin",
+  seedDates?: string[],
+): Promise<TickReport> {
+  const db = env.DB;
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  // Health sweeps, patch statuses only: the full-run sweeps in tick() do
+  // not see these rows and vice versa.
+  await db
+    .prepare(
+      "UPDATE runs SET status='patch_failed', notes='abandoned seed' WHERE status='patch_seeding' AND started_at < ?1",
+    )
+    .bind(new Date(nowMs - SEED_TIMEOUT_MS).toISOString())
+    .run();
+  await db
+    .prepare(
+      "UPDATE runs SET status='patch_failed', notes='patch timed out' WHERE status='patch_active' AND started_at < ?1",
+    )
+    .bind(new Date(nowMs - PATCH_TIMEOUT_MS).toISOString())
+    .run();
+  // Mirror of tick()'s superseded-run sweep: a patch outlived by a newer
+  // DONE full run is moot (the full run re-harvested every record it could
+  // write) and, like a raced full run, must never be adopted afterwards.
+  await db
+    .prepare(
+      `UPDATE runs SET status='patch_failed', notes='superseded by a newer completed run'
+       WHERE status IN ('patch_seeding','patch_active')
+         AND run_id < (SELECT COALESCE(MAX(run_id), 0) FROM runs WHERE status='done')`,
+    )
+    .run();
+
+  let run = await db
+    .prepare("SELECT * FROM runs WHERE status='patch_active' ORDER BY run_id DESC LIMIT 1")
+    .first<RunRow>();
+  let seeded = false;
+
+  if (!run) {
+    const seeding = await db
+      .prepare("SELECT run_id FROM runs WHERE status='patch_seeding' ORDER BY run_id DESC LIMIT 1")
+      .first<{ run_id: number }>();
+    if (seeding) {
+      return {
+        state: "idle",
+        runId: seeding.run_id,
+        note: seedDates ? "patch seed in progress; seed dates ignored" : "patch seed in progress",
+      };
+    }
+    if (trigger === "cron") {
+      const latest = await db
+        .prepare("SELECT started_at FROM runs WHERE status='patch_done' ORDER BY run_id DESC LIMIT 1")
+        .first<{ started_at: string }>();
+      if (latest && nowMs - Date.parse(latest.started_at) < CRON_RESEED_MS) {
+        return { state: "idle", runId: null, note: "recent patch exists; not reseeding" };
+      }
+    }
+    // Records only exist relative to a served board: patch teams tracked by
+    // the latest done full run (>= matches the board's join semantics, so a
+    // team re-tracked by an in-flight full run still qualifies) that appear
+    // in a board-visible game on the target dates. All of this is decided
+    // with two cheap queries BEFORE any network so empty ticks exit fast.
+    const base = await db
+      .prepare("SELECT run_id FROM runs WHERE status='done' ORDER BY run_id DESC LIMIT 1")
+      .first<{ run_id: number }>();
+    if (!base) return { state: "idle", runId: null, note: "no completed full run to patch" };
+    const today = todayEt(nowMs);
+    const dates = seedDates ?? [addDays(today, -1), addDays(today, -2)];
+    const played = await db
+      .prepare(
+        `SELECT DISTINCT t.school_id, t.team_url FROM games g
+         JOIN teams t ON t.school_id IN (g.home_id, g.away_id)
+         WHERE g.date_local IN (?1, ?2) AND g.last_seen_run >= ?3
+           AND t.tracked_run >= ?3 AND t.team_url IS NOT NULL`,
+      )
+      .bind(dates[0], dates[1] ?? dates[0], base.run_id)
+      .all<PatchTeam>();
+    if (played.results.length === 0) {
+      return { state: "idle", runId: null, note: `no tracked teams played on ${dates.join(" or ")}` };
+    }
+    run = await seedPatchRun(env, played.results);
+    if (!run) return { state: "idle", runId: null, note: "lost seed race" };
+    seeded = true;
+  }
+
+  const items = await claimBatch(db, run.run_id, nowMs, nowIso);
+  const outcomes = items.length > 0 ? await fetchPool(env, items) : [];
+  const statements: D1PreparedStatement[] = [];
+  const anomalies: string[] = [];
+  let processed = 0;
+  let notFound = 0;
+
+  for (const o of outcomes) {
+    if (o.kind !== "ok") {
+      if (o.kind === "retry404") notFound++;
+      statements.push(settleFailure(db, o.item, nowIso));
+      continue;
+    }
+    try {
+      const parsed = parseSchedule(o.payload);
+      // The patch path writes exactly one thing: the owning team's record
+      // (and its updated_at, monotonic like the full path's). games rows,
+      // teamsSeen identity fills, and every other full-path side effect are
+      // intentionally absent; see the PATCH_CRON block comment.
+      const owner = JSON.parse(o.item.payload ?? "{}").schoolId as string | undefined;
+      if (owner && parsed.ownerRecord) {
+        statements.push(
+          db
+            .prepare(
+              `UPDATE teams SET record=?2, updated_at=?3
+               WHERE school_id=?1 AND (updated_at IS NULL OR updated_at <= ?3)`,
+            )
+            .bind(owner, parsed.ownerRecord, nowIso),
+        );
+      } else {
+        anomalies.push(`no record harvested from ${o.item.url}`);
+      }
+      statements.push(settleDone(db, o.item, nowIso));
+      processed++;
+    } catch (err) {
+      anomalies.push(`parse failed for ${o.item.url}: ${String(err)}`);
+      statements.push(settleFailure(db, o.item, nowIso));
+    }
+  }
+
+  await runBatch(db, statements);
+  if (anomalies.length > 0) console.log(`patch run ${run.run_id} anomalies:`, anomalies.slice(0, 20));
+  await maybeRecoverBuildId(env, run, notFound, outcomes.length);
+
+  let finalized = false;
+  const left = await db
+    .prepare(
+      "SELECT COUNT(*) AS n FROM scrape_queue WHERE run_id=?1 AND status IN ('pending','working')",
+    )
+    .bind(run.run_id)
+    .first<{ n: number }>();
+  if (left && left.n === 0) {
+    const failedCount = await db
+      .prepare("SELECT COUNT(*) AS n FROM scrape_queue WHERE run_id=?1 AND status='failed'")
+      .bind(run.run_id)
+      .first<{ n: number }>();
+    // Finalize as patch_done, never 'done': the board must keep serving the
+    // latest full run (invariant 1 in the PATCH_CRON block comment). The
+    // status guard keeps a stale overlapping tick, whose run another tick
+    // already finalized (and whose queue rows a later seed may have swept),
+    // from re-finalizing and rewriting pages/notes.
+    await db
+      .prepare(
+        `UPDATE runs SET status='patch_done', finished_at=?1,
+           pages=(SELECT COUNT(*) FROM scrape_queue WHERE run_id=?2 AND status='done'),
+           notes=?3
+         WHERE run_id=?2 AND status='patch_active'`,
+      )
+      .bind(new Date().toISOString(), run.run_id, `record patch; failed items: ${failedCount?.n ?? 0}`)
+      .run();
+    finalized = true;
+  }
+
+  const queue = await queueCounts(db, run.run_id);
+  return {
+    state: finalized ? "done" : seeded ? "seeded" : "working",
+    runId: run.run_id,
+    processed,
+    failed: outcomes.length - processed,
+    notFound,
+    queue,
+    // An adopted (not seeded) run means explicit admin dates had no effect.
+    ...(seedDates && !seeded ? { note: "seed dates ignored; patch run was already active" } : {}),
   };
 }
 

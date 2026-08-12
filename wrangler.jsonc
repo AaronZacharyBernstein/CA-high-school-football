@@ -4,17 +4,24 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-08-01",
   "triggers": {
-    // Three UTC windows aligned to MaxPreps' Sunday/Thursday ranking
-    // processing (they drift one hour earlier ET after DST ends, which is
-    // acceptable):
+    // Three full-scrape UTC windows aligned to MaxPreps' Sunday/Thursday
+    // ranking processing (they drift one hour earlier ET after DST ends,
+    // which is acceptable):
     //   MON 3-4 UTC = Sun ~11pm ET, digests the weekend
     //   THU 9-10 UTC = Thu ~5am ET, schedule freshness before Thursday games
     //   FRI 3-4 UTC = Thu ~11pm ET, catches Thursday's rankings rerun
+    // plus one daily record-patch window (routed to patchTick by exact
+    // event.cron match against PATCH_CRON in src/engine.ts; keep the two
+    // strings identical):
+    //   14-15 UTC daily = ~10am ET, refreshes teams.record for teams that
+    //   played the previous two ET days, after West Coast and Hawaii scores
+    //   post overnight. Patch runs never touch games rows and never reach
+    //   status 'done'.
     // Cloudflare cron weekdays run 1=Sunday..7=Saturday, NOT standard
     // cron's 0=Sunday: numeric days here fired a day early until 2026-08-12.
     // Named days are unambiguous; keep them. Every tick within a window
     // drains one queue batch; the first tick seeds the run.
-    "crons": ["* 3-4 * * MON", "* 9-10 * * THU", "* 3-4 * * FRI"]
+    "crons": ["* 3-4 * * MON", "* 9-10 * * THU", "* 3-4 * * FRI", "* 14-15 * * *"]
   },
   "durable_objects": {
     "bindings": [

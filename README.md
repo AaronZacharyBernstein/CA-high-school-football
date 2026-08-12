@@ -24,7 +24,8 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 | `GET /api/games?date=YYYY-MM-DD` | Qualifying games for a date (default today ET), joined with both teams, sorted by matchup_score DESC NULLs last, then kickoff |
 | `GET /api/dates?from=&to=` | Per-date qualifying game counts for the date strip |
 | `GET /api/meta` | Recent runs |
-| `GET /admin/run?key=ADMIN_KEY` | Seed a run if none is active, then drain one batch (~250 fetches). Hit repeatedly (~10x) for a full manual refresh |
+| `GET /admin/run?key=ADMIN_KEY` | Seed a full run if none is active, then drain one batch (~250 fetches). Hit repeatedly (~10x) for a full manual refresh |
+| `GET /admin/run?key=ADMIN_KEY&mode=patch` | Seed and drain a record patch (see Refresh mechanics). Optional `dates=YYYY-MM-DD[,YYYY-MM-DD]` overrides the seed window, e.g. to patch tonight's games before the ET day rolls over |
 | `GET /admin/status?key=ADMIN_KEY` | Latest run and queue counts |
 
 `ADMIN_KEY` is a wrangler secret. Local dev reads it from `.dev.vars`
@@ -51,9 +52,14 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   tracked teams, drain those, finalize (compute matchup scores, null stale
   national ranks, mark run done).
 - Run state machine: `seeding -> active -> done | failed`. Seeding claims an
-  explicit run_id (concurrent seeders lose on the primary key), queue rows
-  are inserted before the run flips to active, and timeouts fail abandoned
-  seeds (10 min) and wedged runs (24 h) so the pipeline can always restart.
+  explicit run_id (concurrent seeders lose on the primary key, and re-check
+  for a live run after the buildId network hop so racing seeders cannot
+  claim distinct ids), queue rows are inserted before the run flips to
+  active, and timeouts fail abandoned seeds (10 min) and wedged runs (24 h)
+  so the pipeline can always restart. A live run superseded by a newer
+  completed one (only reachable through a raced double seed) is failed
+  before any tick can adopt it; adopting it would re-stamp
+  tracked_run/last_seen_run below the serving run and empty the board.
 - Queue items carry a claim timestamp; only rows stale by 5+ minutes are
   reclaimed, so overlapping minute-ticks do not steal each other's work.
   Every item gets at most 3 attempts, then is marked failed; a run always
@@ -61,6 +67,21 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 - buildId rotates on every MaxPreps deploy. On 3+ data-route 404s in a batch
   (or a fully-404 tail batch), the worker re-resolves it, rewrites pending
   URLs, and refunds their attempts.
+- Daily record patch: a fourth cron window, `* 14-15 * * *` (~10am ET,
+  after West Coast and Hawaii scores post overnight), runs a lightweight
+  patch run instead of a full scrape (`scheduled()` routes on the exact
+  `event.cron` string; the expression in wrangler.jsonc and `PATCH_CRON` in
+  src/engine.ts must stay identical). It seeds the schedule pages of
+  tracked teams that played ET-yesterday or the day before (none played:
+  no run row is created and ticks exit immediately) and writes ONLY
+  `teams.record` and `updated_at`. Patch lifecycle:
+  `patch_seeding -> patch_active -> patch_done | patch_failed`. Two
+  invariants keep the board safe, both regression-tested in
+  test/engine.test.ts: a patch run never reaches status `done` (board
+  visibility keys on the latest done run), and the patch path never writes
+  games rows. Full and patch state machines match their own status strings
+  only and ignore each other; seed-time queue hygiene spares rows of any
+  live run of the other type.
 - Board visibility: the API serves the latest run with status done, with
   joins on `tracked_run >= run` and `last_seen_run >= run` so the board
   stays populated while a newer run is mid-flight and flips atomically when

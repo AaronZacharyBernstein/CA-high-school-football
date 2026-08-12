@@ -177,6 +177,12 @@ export function toEtIso(naiveIso: string, venueZone: string): string {
   return utcToZonedIso(wallTimeToUtcMs(naiveIso, venueZone), ET_ZONE);
 }
 
+// Calendar arithmetic on YYYY-MM-DD strings, timezone-free.
+export function addDays(date: string, days: number): string {
+  const [y, m, d] = date.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+}
+
 // Current date in Eastern Time as YYYY-MM-DD (en-CA formats exactly that).
 export function todayEt(nowMs: number = Date.now()): string {
   return new Intl.DateTimeFormat("en-CA", {

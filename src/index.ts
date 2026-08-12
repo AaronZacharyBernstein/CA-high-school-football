@@ -2,7 +2,7 @@
 // engine lives in engine.ts, read queries in api.ts, parsers in scrape.ts.
 
 import { apiDates, apiGames, apiMeta, json } from "./api";
-import { queueCounts, tick, type Env } from "./engine";
+import { PATCH_CRON, patchTick, queueCounts, tick, type Env } from "./engine";
 
 export { Fetcher } from "./fetcher";
 export type { Env };
@@ -30,7 +30,25 @@ export default {
       if (!env.ADMIN_KEY || url.searchParams.get("key") !== env.ADMIN_KEY) {
         return json({ error: "unauthorized" }, 401);
       }
-      if (path === "/admin/run") return json(await tick(env, "admin"));
+      if (path === "/admin/run") {
+        const mode = url.searchParams.get("mode") ?? "full";
+        if (mode === "patch") {
+          // Optional explicit seed dates for manual patches, e.g. patching
+          // tonight's games before the ET day rolls over. Cron patches
+          // always use the default yesterday/day-before window.
+          const datesParam = url.searchParams.get("dates");
+          let dates: string[] | undefined;
+          if (datesParam) {
+            dates = datesParam.split(",");
+            if (dates.length > 2 || dates.some((d) => !/^\d{4}-\d{2}-\d{2}$/.test(d))) {
+              return json({ error: "bad dates, expected 1-2 comma-separated YYYY-MM-DD" }, 400);
+            }
+          }
+          return json(await patchTick(env, "admin", dates));
+        }
+        if (mode !== "full") return json({ error: "bad mode, expected full or patch" }, 400);
+        return json(await tick(env, "admin"));
+      }
       return adminStatus(env);
     }
 
@@ -40,11 +58,17 @@ export default {
     });
   },
 
-  async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+  async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    // Four cron windows share this handler; event.cron carries the exact
+    // expression that fired (the documented way to tell triggers apart).
+    // The daily PATCH_CRON window runs the record patch, the three weekly
+    // windows run full scrapes.
+    const isPatch = event.cron === PATCH_CRON;
+    const label = isPatch ? "patch tick" : "cron tick";
     ctx.waitUntil(
-      tick(env, "cron").then(
-        (r) => console.log("cron tick:", JSON.stringify(r)),
-        (err) => console.error("cron tick failed:", String(err)),
+      (isPatch ? patchTick(env, "cron") : tick(env, "cron")).then(
+        (r) => console.log(`${label}:`, JSON.stringify(r)),
+        (err) => console.error(`${label} failed:`, String(err)),
       ),
     );
   },

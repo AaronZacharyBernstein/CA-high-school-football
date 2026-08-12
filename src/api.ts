@@ -7,7 +7,7 @@
 // previous board intact.
 
 import type { Env } from "./engine";
-import { todayEt } from "./util";
+import { addDays, todayEt } from "./util";
 
 const JSON_HEADERS = { "content-type": "application/json" };
 
@@ -99,11 +99,6 @@ export async function apiGames(env: Env, dateParam: string | null): Promise<Resp
       away: teamJson(r, "a"),
     })),
   });
-}
-
-function addDays(date: string, days: number): string {
-  const [y, m, d] = date.split("-").map(Number);
-  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
 }
 
 // Qualifying-game counts per date, for the date strip badges.
