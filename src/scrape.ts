@@ -227,6 +227,12 @@ export interface TeamSeen {
 export interface ParsedSchedule {
   games: ParsedGame[];
   teamsSeen: TeamSeen[];
+  // Current-season overall record of the team whose schedule page this is.
+  // The rankings lists' overall field lags days behind (Hawaii teams still
+  // showed 0-0 on 2026-08-12 despite games played Aug 7-8); the schedule
+  // payload's standingsData is current, so the engine overwrites the
+  // rankings-harvested record with this one. Null when absent or malformed.
+  ownerRecord: string | null;
   anomalies: string[];
   // One entry per soft-removed (Deleted or Canceled) contest. Kept separate
   // from anomalies because these are routine (most schedules carry at least
@@ -236,6 +242,25 @@ export interface ParsedSchedule {
 }
 
 const CONTEST_STATE_RE = /^ContestState is (\w+)\./;
+// "0-1" or "3-2-1" (ties). Anything else (missing block, placeholder text)
+// yields null and the rankings-harvested record stands.
+const RECORD_RE = /^\d+-\d+(-\d+)?$/;
+
+// pageProps.teamContext.standingsData is the CURRENT season (its sibling
+// year field reads "26-27" today). lastYearStandingsData carries the exact
+// same overallWinLossTies leaf for the prior season ("9-3" for Campbell on
+// 2026-08-12), so the path must anchor on standingsData, never a deep
+// key search. Validated live 2026-08-12: Campbell "0-1", Moanalua "1-0".
+function ownerRecordFrom(payload: unknown): string | null {
+  const rec = (payload as {
+    pageProps?: {
+      teamContext?: {
+        standingsData?: { overallStanding?: { overallWinLossTies?: unknown } };
+      };
+    };
+  })?.pageProps?.teamContext?.standingsData?.overallStanding?.overallWinLossTies;
+  return typeof rec === "string" && RECORD_RE.test(rec) ? rec : null;
+}
 // Soft-removed contests are not dropped from schedule payloads: they linger
 // with full team data and a plausible kickoff, but c[28] says Deleted, the
 // box URL is null, and their game pages 404. Canceled games are equally dead.
@@ -337,5 +362,11 @@ export function parseSchedule(payload: unknown): ParsedSchedule {
     });
   }
 
-  return { games, teamsSeen: [...teamsSeen.values()], anomalies, deadSkips };
+  return {
+    games,
+    teamsSeen: [...teamsSeen.values()],
+    ownerRecord: ownerRecordFrom(payload),
+    anomalies,
+    deadSkips,
+  };
 }

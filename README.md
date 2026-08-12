@@ -1,7 +1,7 @@
 # hs-slate
 
 Private pregame discovery board for US high school varsity football. A
-Cloudflare Worker scrapes MaxPreps twice weekly, stores rankings and
+Cloudflare Worker scrapes MaxPreps three times weekly, stores rankings and
 schedules in D1, and serves a one-page React board of upcoming games where
 BOTH teams are ranked inside their state's cutoff.
 
@@ -32,10 +32,20 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 
 ## Refresh mechanics
 
-- Crons (UTC): `* 3-4 * * 3` (Tue night ET) and `* 9-10 * * 4` (Thu early
-  morning ET). Every minute-tick inside a window drains one batch; the first
-  tick of a window seeds a run (guarded so a finished run is not re-seeded
-  for 6 hours).
+- Crons (UTC), three windows aligned to MaxPreps' Sunday/Thursday ranking
+  processing: `* 3-4 * * MON` (Sun ~11pm ET, digests the weekend),
+  `* 9-10 * * THU` (Thu ~5am ET, schedule freshness before the Thursday
+  slate), and `* 3-4 * * FRI` (Thu ~11pm ET, catches Thursday's rankings
+  rerun before Friday). Cloudflare cron weekdays are 1=Sunday..7=Saturday,
+  not standard cron's 0=Sunday; the original numeric days fired a day early,
+  so the days are spelled as names. Every minute-tick inside a window drains
+  one batch; the first tick of a window seeds a run (guarded so a finished
+  run is not re-seeded for 6 hours).
+- All MaxPreps fetches go through a stateless Durable Object (`Fetcher`)
+  created with a North America location hint. Cron invocations run in
+  arbitrary colos and MaxPreps 403s that egress (observed 2026-08-11/12:
+  every cron-context fetch failed while manual /admin/run refreshes
+  succeeded); the DO pins egress to a location that works.
 - A run: resolve the Next.js buildId, enqueue 111 ranking pages (107 state
   pages plus 4 national), drain them, enqueue ~1,750 schedule pages for all
   tracked teams, drain those, finalize (compute matchup scores, null stale
@@ -58,9 +68,16 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 - Safety floor: if a rankings pass tracks fewer than 1,500 teams (expected
   ~1,750), the run is marked failed instead of publishing a gutted board.
   Check `/api/meta` if the board looks stale.
+- Records: the rankings lists' overall field lags days behind the team
+  pages, so during schedule parsing each tracked team's record is
+  overwritten from its schedule payload
+  (`pageProps.teamContext.standingsData.overallStanding.overallWinLossTies`,
+  the current-season block; `lastYearStandingsData` carries the same leaf
+  for the prior season and must not be read). Teams whose schedule fetch
+  failed keep the rankings-page record.
 - Politeness: concurrency 6 (~3 req/s), browser User-Agent, ~1,870 requests
-  per refresh, scraping only during runs. Do not add endpoints or widen the
-  crawl.
+  per refresh (~5,600 per week across the three windows), scraping only
+  during runs. Do not add endpoints or widen the crawl.
 
 ## Caveats and sharp edges
 

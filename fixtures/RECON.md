@@ -82,7 +82,27 @@ tuple of both schedules was checked mechanically.
   0d11a1eb-1e90-462e-a696-1291f0947096, null box URL) and nine Pregame
   including Middleton 2026-08-20 (2aa54519-c3eb-482f-adfc-6fc9e8ac5bbb).
   Regression fixture for the deleted-contest skip.
+- schedule-hi-campbell.json: Campbell (Ewa Beach, HI) schedule payload
+  fetched 2026-08-12 with buildId a57f9b82-484365df. 9 contests including
+  the played Aug 7 Waipahu game (empty c[28] on a completed contest) and
+  the Aug 21 Moanalua matchup. Fixture for the owner-record harvest:
+  standingsData reads 0-1 while lastYearStandingsData reads 9-3.
 - meta.json: fetch timestamp, buildId, chosen teams.
+
+## Addendum (2026-08-12): current-season records in schedule payloads
+
+The rankings lists' overall field lags several days behind the team pages
+(Hawaii teams still 0-0 on the lists despite games played Aug 7-8). The
+schedule payload carries the live record at
+`pageProps.teamContext.standingsData.overallStanding.overallWinLossTies`
+("0-1" for Campbell, "1-0" for Moanalua, both verified live 2026-08-12).
+Sharp edge: `pageProps.teamContext.lastYearStandingsData` has the exact
+same `overallStanding.overallWinLossTies` leaf holding the PRIOR season
+("9-3" for Campbell), and a sibling `year` field distinguishes them
+(standingsData.year "26-27" vs lastYearStandingsData.year "25-26"). The
+parser anchors on the standingsData path; never key-search for the leaf.
+Also observed: a completed contest (Campbell vs Waipahu Aug 7) carries an
+EMPTY c[28], parsing to status "Unknown"; it is not dead and keeps its row.
 
 ## Addendum (2026-08-10)
 

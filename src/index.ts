@@ -4,6 +4,7 @@
 import { apiDates, apiGames, apiMeta, json } from "./api";
 import { queueCounts, tick, type Env } from "./engine";
 
+export { Fetcher } from "./fetcher";
 export type { Env };
 
 async function adminStatus(env: Env): Promise<Response> {

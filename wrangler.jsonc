@@ -4,17 +4,41 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-08-01",
   "triggers": {
-    // Tue ~11pm to 1am ET and Thu ~5am to 7am ET (UTC crons; drift one hour
-    // earlier ET after DST ends, which is acceptable). Every tick within a
-    // window drains one queue batch; the first tick seeds the run.
-    "crons": ["* 3-4 * * 3", "* 9-10 * * 4"]
+    // Three UTC windows aligned to MaxPreps' Sunday/Thursday ranking
+    // processing (they drift one hour earlier ET after DST ends, which is
+    // acceptable):
+    //   MON 3-4 UTC = Sun ~11pm ET, digests the weekend
+    //   THU 9-10 UTC = Thu ~5am ET, schedule freshness before Thursday games
+    //   FRI 3-4 UTC = Thu ~11pm ET, catches Thursday's rankings rerun
+    // Cloudflare cron weekdays run 1=Sunday..7=Saturday, NOT standard
+    // cron's 0=Sunday: numeric days here fired a day early until 2026-08-12.
+    // Named days are unambiguous; keep them. Every tick within a window
+    // drains one queue batch; the first tick seeds the run.
+    "crons": ["* 3-4 * * MON", "* 9-10 * * THU", "* 3-4 * * FRI"]
   },
+  "durable_objects": {
+    "bindings": [
+      {
+        // Geo-pinned egress proxy for MaxPreps fetches; see src/fetcher.ts.
+        "name": "FETCHER",
+        "class_name": "Fetcher"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["Fetcher"]
+    }
+  ],
   "assets": {
     "directory": "web/dist",
     "not_found_handling": "single-page-application",
     // The worker must always handle API and admin routes; everything else is
-    // served from the built frontend.
-    "run_worker_first": ["/api/*", "/admin/*"]
+    // served from the built frontend. /__scheduled must bypass assets too or
+    // the SPA fallback swallows wrangler dev --test-scheduled requests
+    // (production cron triggers do not go through the HTTP layer at all).
+    "run_worker_first": ["/api/*", "/admin/*", "/__scheduled"]
   },
   "d1_databases": [
     {

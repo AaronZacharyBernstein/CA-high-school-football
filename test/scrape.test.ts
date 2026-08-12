@@ -346,6 +346,74 @@ describe("parseSchedule", () => {
   });
 });
 
+describe("owner record harvest (standingsData.overallStanding.overallWinLossTies)", () => {
+  it("reads the current-season record from the fresh Campbell fixture, not last year's", () => {
+    const hi = parseSchedule(fixture("schedule-hi-campbell.json"));
+    // Live-validated 2026-08-12: Campbell lost to Waipahu on Aug 7, so the
+    // current season reads 0-1 while the rankings lists still said 0-0. The
+    // payload also carries lastYearStandingsData with the SAME leaf key
+    // holding "9-3" (the 25-26 season); anchoring on standingsData must
+    // never pick that up.
+    expect(hi.ownerRecord).toBe("0-1");
+  });
+
+  const CAMPBELL_ID = "ef8cbfe6-1d54-4aa0-82f5-4226e4218132";
+
+  it("keeps the Aug 21 Moanalua matchup while harvesting the record", () => {
+    const hi = parseSchedule(fixture("schedule-hi-campbell.json"));
+    const aug21 = hi.games.filter((g) => g.dateLocal === "2026-08-21");
+    expect(aug21).toHaveLength(1);
+    // Assert the OPPONENT side specifically: Campbell (the schedule owner)
+    // appears in every contest, so matching either side would pass even if
+    // non-owner teams were dropped from teamsSeen.
+    const oppId = aug21[0].homeId === CAMPBELL_ID ? aug21[0].awayId : aug21[0].homeId;
+    expect(oppId).not.toBe(CAMPBELL_ID);
+    const opp = hi.teamsSeen.find((t) => t.schoolId === oppId);
+    expect(opp?.name).toBe("Moanalua");
+  });
+
+  it("reads the 0-0 preseason records from the older fixtures", () => {
+    expect(parseSchedule(fixture("schedule-pa1.json")).ownerRecord).toBe("0-0");
+    expect(parseSchedule(fixture("schedule-tx.json")).ownerRecord).toBe("0-0");
+    expect(parseSchedule(fixture("schedule-bayport.json")).ownerRecord).toBe("0-0");
+  });
+
+  it("accepts ties-format records", () => {
+    const payload = structuredClone(fixture("schedule-hi-campbell.json")) as {
+      pageProps: {
+        teamContext: { standingsData: { overallStanding: { overallWinLossTies: string } } };
+      };
+    };
+    payload.pageProps.teamContext.standingsData.overallStanding.overallWinLossTies = "3-2-1";
+    expect(parseSchedule(payload).ownerRecord).toBe("3-2-1");
+  });
+
+  it("returns null when only lastYearStandingsData exists (key-search regression guard)", () => {
+    // The prior-season block carries the identical overallWinLossTies leaf
+    // ("9-3" here). An implementation that key-searches for the leaf instead
+    // of anchoring on standingsData would return "9-3"; the correct one
+    // returns null and lets the rankings record stand.
+    const payload = structuredClone(fixture("schedule-hi-campbell.json")) as {
+      pageProps: { teamContext: { standingsData?: unknown } };
+    };
+    delete payload.pageProps.teamContext.standingsData;
+    expect(parseSchedule(payload).ownerRecord).toBeNull();
+  });
+
+  it("returns null when the standings block is absent or malformed", () => {
+    expect(parseSchedule({ pageProps: { contests: [] } }).ownerRecord).toBeNull();
+    const payload = structuredClone(fixture("schedule-hi-campbell.json")) as {
+      pageProps: {
+        teamContext: { standingsData: { overallStanding: { overallWinLossTies: unknown } } };
+      };
+    };
+    payload.pageProps.teamContext.standingsData.overallStanding.overallWinLossTies = "n/a";
+    expect(parseSchedule(payload).ownerRecord).toBeNull();
+    payload.pageProps.teamContext.standingsData.overallStanding.overallWinLossTies = null;
+    expect(parseSchedule(payload).ownerRecord).toBeNull();
+  });
+});
+
 describe("parseSchedule on the fresh Bay Port fixture (fetched 2026-08-10)", () => {
   const bp = parseSchedule(fixture("schedule-bayport.json"));
   const BAY_PORT_ID = "5c826126-bd7c-482b-bd3b-cf740ad1e3c0";

@@ -13,7 +13,6 @@
 
 import {
   BUILD_ID_SOURCE_URL,
-  USER_AGENT,
   extractBuildId,
   parseNatlRankings,
   parseSchedule,
@@ -24,6 +23,7 @@ import {
 
 export interface Env {
   DB: D1Database;
+  FETCHER: DurableObjectNamespace;
   ADMIN_KEY?: string;
 }
 
@@ -75,14 +75,30 @@ export interface TickReport {
   note?: string;
 }
 
-async function fetchText(url: string): Promise<string> {
-  const res = await fetch(url, { headers: { "user-agent": USER_AGENT } });
+// Every MaxPreps request goes through the geo-pinned Fetcher DO (see
+// fetcher.ts): cron invocations run in colos whose egress MaxPreps 403s,
+// so nothing here may call fetch() against MaxPreps directly. The name
+// encodes the location hint; changing hints must use a fresh name so a new
+// object is placed accordingly (hints only apply on first creation).
+const FETCHER_NAME = "maxpreps-enam-1";
+
+function proxied(env: Env, url: string): Promise<Response> {
+  const stub = env.FETCHER.get(env.FETCHER.idFromName(FETCHER_NAME), { locationHint: "enam" });
+  // The DO bounds its upstream fetch at 20s; this outer bound covers the DO
+  // hop itself so no tick can stall on a single page indefinitely.
+  return stub.fetch(`https://fetcher.internal/?url=${encodeURIComponent(url)}`, {
+    signal: AbortSignal.timeout(25_000),
+  });
+}
+
+async function fetchText(env: Env, url: string): Promise<string> {
+  const res = await proxied(env, url);
   if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
   return res.text();
 }
 
-async function resolveBuildId(): Promise<string> {
-  const bid = extractBuildId(await fetchText(BUILD_ID_SOURCE_URL));
+async function resolveBuildId(env: Env): Promise<string> {
+  const bid = extractBuildId(await fetchText(env, BUILD_ID_SOURCE_URL));
   if (!bid) throw new Error("buildId not found in source page");
   return bid;
 }
@@ -110,8 +126,9 @@ async function failRun(db: D1Database, runId: number, note: string): Promise<voi
 // primary key and returns null), insert queue rows while status='seeding',
 // then flip to active. A crash mid-seed leaves a seeding row that the
 // timeout sweep fails; it is never picked up as a partial active run.
-async function seedRun(db: D1Database): Promise<RunRow | null> {
-  const buildId = await resolveBuildId();
+async function seedRun(env: Env): Promise<RunRow | null> {
+  const db = env.DB;
+  const buildId = await resolveBuildId(env);
   const startedAt = new Date().toISOString();
   const next = await db
     .prepare("SELECT COALESCE(MAX(run_id), 0) + 1 AS id FROM runs")
@@ -144,14 +161,14 @@ type FetchOutcome =
   | { item: QueueRow; kind: "retry" }
   | { item: QueueRow; kind: "retry404" };
 
-async function fetchPool(items: QueueRow[]): Promise<FetchOutcome[]> {
+async function fetchPool(env: Env, items: QueueRow[]): Promise<FetchOutcome[]> {
   const out: FetchOutcome[] = [];
   let next = 0;
   const worker = async () => {
     while (next < items.length) {
       const item = items[next++];
       try {
-        const res = await fetch(item.url, { headers: { "user-agent": USER_AGENT } });
+        const res = await proxied(env, item.url);
         if (res.status === 404) {
           out.push({ item, kind: "retry404" });
         } else if (!res.ok) {
@@ -168,6 +185,13 @@ async function fetchPool(items: QueueRow[]): Promise<FetchOutcome[]> {
   return out;
 }
 
+// The record column is special-cased: a slow tick's writes land only when
+// its runBatch finally executes, which can be after the stale-claim sweep
+// handed its rows to another tick and the run moved into the schedule phase
+// (whose ownerRecord updates are fresher than any rankings value). record
+// therefore yields to a row whose updated_at is newer, and updated_at never
+// goes backwards. The other ranking columns are identical across ticks of
+// the same run, so a late rewrite of them is harmless.
 function teamUpsertFromRanking(db: D1Database, runId: number, now: string) {
   return (r: import("./scrape").StateRankRow) =>
     db
@@ -177,9 +201,12 @@ function teamUpsertFromRanking(db: D1Database, runId: number, now: string) {
          ON CONFLICT(school_id) DO UPDATE SET
            name=excluded.name, city=excluded.city, state=excluded.state,
            state_rank=excluded.state_rank, rating=excluded.rating,
-           record=excluded.record, team_url=excluded.team_url,
+           record=CASE WHEN teams.updated_at IS NOT NULL AND teams.updated_at > excluded.updated_at
+                       THEN teams.record ELSE excluded.record END,
+           team_url=excluded.team_url,
            mascot_url=excluded.mascot_url, tracked_run=excluded.tracked_run,
-           updated_at=excluded.updated_at`,
+           updated_at=CASE WHEN teams.updated_at IS NOT NULL AND teams.updated_at > excluded.updated_at
+                           THEN teams.updated_at ELSE excluded.updated_at END`,
       )
       .bind(
         r.schoolId, r.name, r.city, r.state, r.stateRank, r.rating, r.record,
@@ -219,7 +246,7 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
         return { state: "idle", runId: null, note: "recent run exists; not reseeding" };
       }
     }
-    run = await seedRun(db);
+    run = await seedRun(env);
     if (!run) return { state: "idle", runId: null, note: "lost seed race" };
     seeded = true;
   }
@@ -257,13 +284,19 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
     .all<QueueRow>();
 
   const items = claimed.results;
-  const outcomes = items.length > 0 ? await fetchPool(items) : [];
+  const outcomes = items.length > 0 ? await fetchPool(env, items) : [];
   const statements: D1PreparedStatement[] = [];
   const anomalies: string[] = [];
   let processed = 0;
   let notFound = 0;
   let deadSkips = 0;
 
+  // Outcome writes are fenced on still owning the claim: a tick that
+  // outlived STALE_WORKING_MS has had its rows handed to another tick, and
+  // its late status updates must not flip rows that tick (or a finished
+  // phase) already settled. Ownership = status still 'working' with our
+  // claim timestamp in the payload.
+  const ownershipFence = "AND status='working' AND json_extract(payload, '$.ts') = ?3";
   for (const o of outcomes) {
     if (o.kind !== "ok") {
       if (o.kind === "retry404") notFound++;
@@ -272,9 +305,9 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
           .prepare(
             `UPDATE scrape_queue
              SET status = CASE WHEN attempts >= ?2 THEN 'failed' ELSE 'pending' END
-             WHERE id = ?1`,
+             WHERE id = ?1 ${ownershipFence}`,
           )
-          .bind(o.item.id, MAX_ATTEMPTS),
+          .bind(o.item.id, MAX_ATTEMPTS, nowIso),
       );
       continue;
     }
@@ -299,6 +332,26 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
         const parsed = parseSchedule(o.payload);
         anomalies.push(...parsed.anomalies);
         deadSkips += parsed.deadSkips.length;
+        // The schedule page carries the owning team's CURRENT record; the
+        // rankings' overall field lags days behind. Overwrite the record
+        // harvested from the rankings pass earlier in this same run. Every
+        // tracked team gets a schedule fetch, so every board-visible record
+        // is refreshed (both teams of a qualifying game are tracked).
+        if (parsed.ownerRecord) {
+          const owner = JSON.parse(o.item.payload ?? "{}").schoolId as string | undefined;
+          if (owner) {
+            // updated_at must not go backwards: if a stale-claim retry of
+            // this page already wrote a fresher record, keep it.
+            statements.push(
+              db
+                .prepare(
+                  `UPDATE teams SET record=?2, updated_at=?3
+                   WHERE school_id=?1 AND (updated_at IS NULL OR updated_at <= ?3)`,
+                )
+                .bind(owner, parsed.ownerRecord, nowIso),
+            );
+          }
+        }
         for (const t of parsed.teamsSeen) {
           // Fill only missing identity fields: ranking rows are authoritative
           // and must not be clobbered by schedule-tuple data (a border school
@@ -343,7 +396,12 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
         }
       }
       statements.push(
-        db.prepare("UPDATE scrape_queue SET status='done' WHERE id=?1").bind(o.item.id),
+        db
+          .prepare(
+            `UPDATE scrape_queue SET status='done'
+             WHERE id=?1 AND status='working' AND json_extract(payload, '$.ts') = ?2`,
+          )
+          .bind(o.item.id, nowIso),
       );
       processed++;
     } catch (err) {
@@ -353,9 +411,9 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
           .prepare(
             `UPDATE scrape_queue
              SET status = CASE WHEN attempts >= ?2 THEN 'failed' ELSE 'pending' END
-             WHERE id = ?1`,
+             WHERE id = ?1 ${ownershipFence}`,
           )
-          .bind(o.item.id, MAX_ATTEMPTS),
+          .bind(o.item.id, MAX_ATTEMPTS, nowIso),
       );
     }
   }
@@ -372,7 +430,7 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
   // 404'd. Rewrite pending URLs and refund their attempts once per rotation.
   if (notFound >= 3 || (notFound > 0 && notFound === outcomes.length)) {
     try {
-      const fresh = await resolveBuildId();
+      const fresh = await resolveBuildId(env);
       if (fresh !== run.build_id) {
         await db.batch([
           db
