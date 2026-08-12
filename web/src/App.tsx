@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 interface TeamInfo {
   schoolId: string;
@@ -249,6 +249,24 @@ export default function App() {
     [games, stateFilter],
   );
 
+  // Right-edge fade on the state chip bar: shown only while more chips sit
+  // past the visible edge, so it reads as "scroll for more" and disappears
+  // at the end of the row.
+  const chipBarRef = useRef<HTMLDivElement | null>(null);
+  const [chipFade, setChipFade] = useState(false);
+  const updateChipFade = useCallback(() => {
+    const el = chipBarRef.current;
+    // 16 is the row's own px-4 trailing padding, which counts toward
+    // scrollWidth; below that only padding is left to scroll, so every chip
+    // is already fully visible and the fade must not show.
+    if (el) setChipFade(el.scrollWidth - el.clientWidth - el.scrollLeft > 16);
+  }, []);
+  useEffect(() => {
+    updateChipFade();
+    window.addEventListener("resize", updateChipFade);
+    return () => window.removeEventListener("resize", updateChipFade);
+  }, [updateChipFade, states]);
+
   const today = todayEt();
 
   return (
@@ -301,32 +319,44 @@ export default function App() {
 
       <main className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-4">
         {states.length > 1 && (
-          <div className="no-scrollbar -mx-4 flex gap-1.5 overflow-x-auto px-4">
-            <button
-              onClick={() => setStateFilter(null)}
-              className={
-                "shrink-0 rounded-full border px-3 py-1 text-xs font-medium " +
-                (stateFilter === null
-                  ? "border-amber-400/60 bg-amber-400/10 text-amber-300"
-                  : "border-zinc-800 bg-zinc-900 text-zinc-400")
-              }
+          <div className="relative -mx-4">
+            <div
+              ref={chipBarRef}
+              onScroll={updateChipFade}
+              className="chip-scroll flex flex-nowrap gap-1.5 overflow-x-auto px-4 pb-1.5"
             >
-              All {games?.length ?? 0}
-            </button>
-            {states.map(([st, n]) => (
               <button
-                key={st}
-                onClick={() => setStateFilter((cur) => (cur === st ? null : st))}
+                onClick={() => setStateFilter(null)}
                 className={
                   "shrink-0 rounded-full border px-3 py-1 text-xs font-medium " +
-                  (stateFilter === st
+                  (stateFilter === null
                     ? "border-amber-400/60 bg-amber-400/10 text-amber-300"
                     : "border-zinc-800 bg-zinc-900 text-zinc-400")
                 }
               >
-                {st} {n}
+                All {games?.length ?? 0}
               </button>
-            ))}
+              {states.map(([st, n]) => (
+                <button
+                  key={st}
+                  onClick={() => setStateFilter((cur) => (cur === st ? null : st))}
+                  className={
+                    "shrink-0 rounded-full border px-3 py-1 text-xs font-medium " +
+                    (stateFilter === st
+                      ? "border-amber-400/60 bg-amber-400/10 text-amber-300"
+                      : "border-zinc-800 bg-zinc-900 text-zinc-400")
+                  }
+                >
+                  {st} {n}
+                </button>
+              ))}
+            </div>
+            {chipFade && (
+              <div
+                aria-hidden
+                className="pointer-events-none absolute inset-y-0 right-0 w-10 bg-gradient-to-l from-zinc-950 to-transparent"
+              />
+            )}
           </div>
         )}
 
