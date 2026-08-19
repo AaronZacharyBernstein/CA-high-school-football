@@ -337,12 +337,14 @@ describe("parseSchedule", () => {
   });
 
   it("counts deleted-contest skips separately and keeps anomalies empty on the untouched fixtures", () => {
-    const deletedSkip = /^skip [0-9a-f-]{36}: contest state "ContestState is Deleted\."$/;
     expect(pa.anomalies).toEqual([]);
     expect(tx.anomalies).toEqual([]);
     expect(pa.deadSkips).toHaveLength(2);
     expect(tx.deadSkips).toHaveLength(1);
-    for (const s of [...pa.deadSkips, ...tx.deadSkips]) expect(s).toMatch(deletedSkip);
+    for (const s of [...pa.deadSkips, ...tx.deadSkips]) {
+      expect(s.contestId).toMatch(/^[0-9a-f-]{36}$/);
+      expect(s.state).toBe("ContestState is Deleted.");
+    }
   });
 });
 
@@ -424,10 +426,12 @@ describe("parseSchedule on the fresh Bay Port fixture (fetched 2026-08-10)", () 
       "0d11a1eb-1e90-462e-a696-1291f0947096",
     );
     expect(bp.anomalies).toEqual([]);
-    expect(bp.deadSkips).toHaveLength(1);
-    expect(bp.deadSkips[0]).toMatch(
-      /^skip 0d11a1eb-1e90-462e-a696-1291f0947096: contest state "ContestState is Deleted\."$/,
-    );
+    expect(bp.deadSkips).toEqual([
+      {
+        contestId: "0d11a1eb-1e90-462e-a696-1291f0947096",
+        state: "ContestState is Deleted.",
+      },
+    ]);
   });
 
   it("keeps the live Aug 20 Middleton game", () => {
@@ -441,5 +445,30 @@ describe("parseSchedule on the fresh Bay Port fixture (fetched 2026-08-10)", () 
     const oppId = middleton!.homeId === BAY_PORT_ID ? middleton!.awayId : middleton!.homeId;
     const opp = bp.teamsSeen.find((t) => t.schoolId === oppId);
     expect(opp?.name).toBe("Middleton");
+  });
+});
+
+describe("parseSchedule on the fresh Greenwood fixture (fetched 2026-08-18)", () => {
+  const gw = parseSchedule(fixture("schedule-ar-greenwood.json"));
+
+  it("skips both soft-deleted contests, including the production ghost, and keeps the ten live games", () => {
+    expect(gw.games).toHaveLength(10);
+    expect(gw.anomalies).toEqual([]);
+    const ids = gw.games.map((g) => g.contestId);
+    // The Aug 18 Greenwood at Fayetteville contest that ghosted the board:
+    // soft-deleted upstream after the Sunday sweep adopted it.
+    expect(ids).not.toContain("fff4c53f-f869-487b-9e98-02347162f406");
+    expect(ids).not.toContain("77fe2f11-df4a-434b-bb59-c94ac4893601");
+    expect(gw.deadSkips).toEqual([
+      {
+        contestId: "fff4c53f-f869-487b-9e98-02347162f406",
+        state: "ContestState is Deleted.",
+      },
+      {
+        contestId: "77fe2f11-df4a-434b-bb59-c94ac4893601",
+        state: "ContestState is Deleted.",
+      },
+    ]);
+    expect(gw.ownerRecord).toBe("0-0");
   });
 });

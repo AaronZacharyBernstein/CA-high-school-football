@@ -25,7 +25,7 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 | `GET /api/dates?from=&to=` | Per-date qualifying game counts for the date strip |
 | `GET /api/meta` | Recent runs |
 | `GET /admin/run?key=ADMIN_KEY` | Seed a full run if none is active, then drain one batch (~250 fetches). Hit repeatedly (~10x) for a full manual refresh |
-| `GET /admin/run?key=ADMIN_KEY&mode=patch` | Seed and drain a record patch (see Refresh mechanics). Optional `dates=YYYY-MM-DD[,YYYY-MM-DD]` overrides the seed window, e.g. to patch tonight's games before the ET day rolls over |
+| `GET /admin/run?key=ADMIN_KEY&mode=patch` | Seed and drain a daily patch: record refresh plus ghost sweep (see Refresh mechanics). Optional `dates=YYYY-MM-DD[,YYYY-MM-DD]` overrides the seed window, e.g. `dates=<today>` to force a same-day ghost check, or to patch tonight's records before the ET day rolls over |
 | `GET /admin/status?key=ADMIN_KEY` | Latest run and queue counts |
 
 `ADMIN_KEY` is a wrangler secret. Local dev reads it from `.dev.vars`
@@ -67,21 +67,30 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 - buildId rotates on every MaxPreps deploy. On 3+ data-route 404s in a batch
   (or a fully-404 tail batch), the worker re-resolves it, rewrites pending
   URLs, and refunds their attempts.
-- Daily record patch: a fourth cron window, `* 14-15 * * *` (~10am ET,
-  after West Coast and Hawaii scores post overnight), runs a lightweight
-  patch run instead of a full scrape (`scheduled()` routes on the exact
-  `event.cron` string; the expression in wrangler.jsonc and `PATCH_CRON` in
-  src/engine.ts must stay identical). It seeds the schedule pages of
-  tracked teams that played ET-yesterday or the day before (none played:
-  no run row is created and ticks exit immediately) and writes ONLY
-  `teams.record` and `updated_at`. Patch lifecycle:
-  `patch_seeding -> patch_active -> patch_done | patch_failed`. Two
-  invariants keep the board safe, both regression-tested in
-  test/engine.test.ts: a patch run never reaches status `done` (board
-  visibility keys on the latest done run), and the patch path never writes
-  games rows. Full and patch state machines match their own status strings
-  only and ignore each other; seed-time queue hygiene spares rows of any
-  live run of the other type.
+- Daily patch: a fourth cron window, `* 14-15 * * *` (~10am ET, after West
+  Coast and Hawaii scores post overnight), runs a lightweight patch run
+  instead of a full scrape (`scheduled()` routes on the exact `event.cron`
+  string; the expression in wrangler.jsonc and `PATCH_CRON` in src/engine.ts
+  must stay identical). It seeds the schedule pages of two windows, deduped:
+  tracked teams that played ET-yesterday or the day before (record refresh)
+  plus both teams of every board-visible game for ET-today through the day
+  after tomorrow (look-ahead ghost sweep). If neither window qualifies any
+  team, no run row is created and ticks exit immediately. Records: the
+  patch writes ONLY `teams.record` and `updated_at`. Ghost sweep: a fetched
+  payload whose contest is marked Deleted or Canceled while its games row
+  is still board-visible gets `games.hidden_at` stamped, removing it from
+  the read API immediately (MaxPreps soft-deletes between the three weekly
+  sweeps used to leave ghosts on the board for up to ~2 days). Patch
+  lifecycle: `patch_seeding -> patch_active -> patch_done | patch_failed`.
+  Invariants, regression-tested in test/engine.test.ts: a patch run never
+  reaches status `done` (board visibility keys on the latest done run); the
+  patch path's only games write is stamping hidden_at; it hides only
+  contests whose row is board-visible (`last_seen_run >=` the serving run,
+  the board's own join semantics) and never clears hidden_at. Only a
+  full-run finalize un-hides, and only contests that sweep re-saw alive.
+  Full and patch state machines match their own status strings only and
+  ignore each other; seed-time queue hygiene spares rows of any live run of
+  the other type.
 - Board visibility: the API serves the latest run with status done, with
   joins on `tracked_run >= run` and `last_seen_run >= run` so the board
   stays populated while a newer run is mid-flight and flips atomically when
@@ -130,8 +139,11 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   payload drift.
 - Ghost-game aging: a contest adopted while Pregame and soft-deleted later
   keeps its games row, but the row's last_seen_run stops advancing, so it
-  drops off the board as soon as the next run finalizes. Stale rows only
-  linger while no newer run has completed.
+  drops off the board as soon as the next full run finalizes. The daily
+  patch's look-ahead ghost sweep usually removes it sooner by stamping
+  hidden_at (board games for ET-today through the day after tomorrow are
+  checked every day); a later full sweep clears hidden_at if the contest
+  comes back alive upstream.
 - Known permanent 404: Fargo Shanley's co-op schedule page. Its qualifying
   games still arrive via opponents' schedules.
 - Cron DST drift: the cron windows are UTC, so after DST ends they land one

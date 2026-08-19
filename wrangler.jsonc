@@ -10,13 +10,15 @@
     //   MON 3-4 UTC = Sun ~11pm ET, digests the weekend
     //   THU 9-10 UTC = Thu ~5am ET, schedule freshness before Thursday games
     //   FRI 3-4 UTC = Thu ~11pm ET, catches Thursday's rankings rerun
-    // plus one daily record-patch window (routed to patchTick by exact
-    // event.cron match against PATCH_CRON in src/engine.ts; keep the two
-    // strings identical):
+    // plus one daily patch window (routed to patchTick by exact event.cron
+    // match against PATCH_CRON in src/engine.ts; keep the two strings
+    // identical):
     //   14-15 UTC daily = ~10am ET, refreshes teams.record for teams that
-    //   played the previous two ET days, after West Coast and Hawaii scores
-    //   post overnight. Patch runs never touch games rows and never reach
-    //   status 'done'.
+    //   played the previous two ET days (after West Coast and Hawaii scores
+    //   post overnight) and runs the look-ahead ghost sweep over board teams
+    //   for the next three ET days. Patch runs never reach status 'done';
+    //   their only games write is stamping hidden_at on contests whose
+    //   payload marks them Deleted or Canceled.
     // Cloudflare cron weekdays run 1=Sunday..7=Saturday, NOT standard
     // cron's 0=Sunday: numeric days here fired a day early until 2026-08-12.
     // Named days are unambiguous; keep them. Every tick within a window

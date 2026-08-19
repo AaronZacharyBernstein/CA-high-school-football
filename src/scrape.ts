@@ -224,6 +224,12 @@ export interface TeamSeen {
   mascotUrl: string | null;
 }
 
+// A contest whose c[28] marks it soft-removed, with the raw state string.
+export interface DeadContest {
+  contestId: string;
+  state: string;
+}
+
 export interface ParsedSchedule {
   games: ParsedGame[];
   teamsSeen: TeamSeen[];
@@ -237,8 +243,9 @@ export interface ParsedSchedule {
   // One entry per soft-removed (Deleted or Canceled) contest. Kept separate
   // from anomalies because these are routine (most schedules carry at least
   // one) and would flood the engine's bounded anomaly log window; the engine
-  // logs their count as a single line instead.
-  deadSkips: string[];
+  // logs their count as a single line instead. Patch runs also use the ids
+  // to hide board-visible ghosts (the engine's ghost sweep).
+  deadSkips: DeadContest[];
 }
 
 const CONTEST_STATE_RE = /^ContestState is (\w+)\./;
@@ -274,7 +281,7 @@ export function parseSchedule(payload: unknown): ParsedSchedule {
   const games: ParsedGame[] = [];
   const teamsSeen = new Map<string, TeamSeen>();
   const anomalies: string[] = [];
-  const deadSkips: string[] = [];
+  const deadSkips: DeadContest[] = [];
 
   for (const c of contests) {
     const contestId = String(c[C_ID] ?? "");
@@ -285,7 +292,7 @@ export function parseSchedule(payload: unknown): ParsedSchedule {
     }
     const stateRaw = String(c[C_STATE] ?? "");
     if (DEAD_STATE_RE.test(stateRaw)) {
-      deadSkips.push(`skip ${contestId}: contest state ${JSON.stringify(stateRaw)}`);
+      deadSkips.push({ contestId, state: stateRaw });
       continue;
     }
     const status = CONTEST_STATE_RE.exec(stateRaw)?.[1] ?? "Unknown";

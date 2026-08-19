@@ -4,7 +4,10 @@
 // exact-match joins would progressively empty the served board mid-scrape.
 // With >=, rows touched by the newer run keep qualifying; the board converges
 // to the new run the moment it finalizes, and a failed run leaves the
-// previous board intact.
+// previous board intact. Rows with hidden_at set never serve: the daily
+// patch stamps it on contests MaxPreps soft-deleted between full sweeps
+// (the ghost sweep in engine.ts), and a full-run finalize clears it for
+// contests it re-saw alive.
 
 import type { Env } from "./engine";
 import { addDays, todayEt } from "./util";
@@ -76,7 +79,7 @@ export async function apiGames(env: Env, dateParam: string | null): Promise<Resp
        FROM games g
        JOIN teams th ON th.school_id = g.home_id AND th.tracked_run >= ?2
        JOIN teams ta ON ta.school_id = g.away_id AND ta.tracked_run >= ?2
-       WHERE g.date_local = ?1 AND g.last_seen_run >= ?2
+       WHERE g.date_local = ?1 AND g.last_seen_run >= ?2 AND g.hidden_at IS NULL
        ORDER BY (g.matchup_score IS NULL) ASC, g.matchup_score DESC, g.kickoff_est ASC`,
     )
     .bind(date, runId)
@@ -121,7 +124,7 @@ export async function apiDates(
        FROM games g
        JOIN teams th ON th.school_id = g.home_id AND th.tracked_run >= ?3
        JOIN teams ta ON ta.school_id = g.away_id AND ta.tracked_run >= ?3
-       WHERE g.date_local BETWEEN ?1 AND ?2 AND g.last_seen_run >= ?3
+       WHERE g.date_local BETWEEN ?1 AND ?2 AND g.last_seen_run >= ?3 AND g.hidden_at IS NULL
        GROUP BY g.date_local ORDER BY g.date_local`,
     )
     .bind(from, to, runId)

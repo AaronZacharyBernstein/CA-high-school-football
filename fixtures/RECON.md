@@ -87,6 +87,13 @@ tuple of both schedules was checked mechanically.
   the played Aug 7 Waipahu game (empty c[28] on a completed contest) and
   the Aug 21 Moanalua matchup. Fixture for the owner-record harvest:
   standingsData reads 0-1 while lastYearStandingsData reads 9-3.
+- schedule-ar-greenwood.json: Greenwood (AR) schedule payload fetched
+  2026-08-18 with buildId 0571aa62-26b06c49. 12 contests: ten live plus two
+  soft-deleted, including the Aug 18 Greenwood at Fayetteville contest
+  fff4c53f-f869-487b-9e98-02347162f406 that ghosted the production board
+  (adopted alive by run 11 on 2026-08-17, soft-deleted upstream after).
+  Fixture for the daily patch's ghost sweep: the patch must stamp
+  games.hidden_at on it while its row is board-visible.
 - meta.json: fetch timestamp, buildId, chosen teams.
 
 ## Addendum (2026-08-12): current-season records in schedule payloads

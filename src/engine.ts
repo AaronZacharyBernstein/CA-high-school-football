@@ -57,8 +57,14 @@ const TRACKED_FLOOR = 1500;
 // last_seen_run >= joins:
 //   1. A patch run row must NEVER reach status 'done'. It would become the
 //      board's serving run and every game not re-seen by it would vanish.
-//   2. A patch must NEVER insert or update games rows. Half-updated games
-//      under the previous run's visibility would serve mixed states.
+//   2. A patch must NEVER insert games rows or update their scrape-derived
+//      columns. Half-updated games under the previous run's visibility
+//      would serve mixed states. The single sanctioned exception is the
+//      ghost sweep: stamping games.hidden_at (and nothing else) on a
+//      contest whose fetched payload marks it Deleted or Canceled while its
+//      row is still board-visible. Hiding only ever REMOVES a confirmed-
+//      dead game from the board, and a patch never clears hidden_at, so a
+//      patch cannot add to or alter what the serving run displays.
 // Patch lifecycle: patch_seeding -> patch_active -> patch_done or
 // patch_failed. tick() and patchTick() each match their own status strings
 // exactly, so the two state machines never adopt each other's runs.
@@ -91,6 +97,9 @@ export interface TickReport {
   failed?: number;
   notFound?: number;
   deadSkips?: number;
+  // Ghost sweep, patch ticks only: board-visible contests this tick hid
+  // because their payload marked them Deleted or Canceled.
+  hidden?: number;
   queue?: Record<string, number>;
   note?: string;
 }
@@ -602,12 +611,33 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
         db
           .prepare("UPDATE teams SET natl_rank=NULL WHERE natl_run IS NULL OR natl_run <> ?1")
           .bind(run.run_id),
+        // Ghost-sweep reversal: contests a daily patch hid that this sweep
+        // re-saw alive (the parser drops dead ones, so only live contests
+        // get re-stamped to this run) return to the board. Still-dead rows
+        // keep their stale last_seen_run, stay hidden, and age off the
+        // board as they always did. This is the ONLY place hidden_at is
+        // cleared; patch runs never un-hide. The EXISTS fence makes a
+        // duplicate finalize a no-op: a stale tick that outlived the claim
+        // window re-runs this whole batch after another tick already
+        // finalized the run, and without the fence it would wipe any hide a
+        // patch stamped in between. The other statements here were always
+        // idempotent on re-execution; this one is destructive, so it alone
+        // must check the run is still active.
+        db
+          .prepare(
+            `UPDATE games SET hidden_at=NULL
+             WHERE last_seen_run=?1 AND hidden_at IS NOT NULL
+               AND EXISTS (SELECT 1 FROM runs WHERE run_id=?1 AND status='active')`,
+          )
+          .bind(run.run_id),
+        // status='active' fence, mirroring the patch finalize: a duplicate
+        // finalize must not re-stamp finished_at/pages/notes either.
         db
           .prepare(
             `UPDATE runs SET status='done', finished_at=?1,
                pages=(SELECT COUNT(*) FROM scrape_queue WHERE run_id=?2 AND status='done'),
                notes=?3
-             WHERE run_id=?2`,
+             WHERE run_id=?2 AND status='active'`,
           )
           .bind(new Date().toISOString(), run.run_id, `failed items: ${failedCount?.n ?? 0}`),
       ]);
@@ -684,9 +714,16 @@ async function seedPatchRun(env: Env, teams: PatchTeam[]): Promise<RunRow | null
 
 // One patch tick: seed if eligible, drain one batch, finalize when drained.
 // See the PATCH_CRON block comment for the two invariants this path must
-// hold (no games writes, never status 'done'). seedDates lets the admin
-// trigger patch an explicit day or two (e.g. tonight's games before the ET
-// day rolls over); cron ticks always use ET-yesterday and the day before.
+// hold (no games writes beyond the hidden_at ghost sweep, never status
+// 'done'). Default seeding unions two windows: tracked teams that played
+// ET-yesterday or the day before (record refresh) plus both teams of every
+// board-visible game for ET-today through the day after tomorrow (the
+// look-ahead ghost sweep: those teams' payloads reveal contests MaxPreps
+// soft-deleted since the serving run adopted them, up to ~2 days before the
+// next full sweep would). seedDates lets the admin patch explicit days
+// instead, e.g. forcing a same-day ghost check or patching tonight's games
+// before the ET day rolls over; the ghost sweep runs on whatever payloads
+// get fetched either way.
 export async function patchTick(
   env: Env,
   trigger: "cron" | "admin",
@@ -755,18 +792,46 @@ export async function patchTick(
       .first<{ run_id: number }>();
     if (!base) return { state: "idle", runId: null, note: "no completed full run to patch" };
     const today = todayEt(nowMs);
-    const dates = seedDates ?? [addDays(today, -1), addDays(today, -2)];
-    const played = await db
-      .prepare(
-        `SELECT DISTINCT t.school_id, t.team_url FROM games g
-         JOIN teams t ON t.school_id IN (g.home_id, g.away_id)
-         WHERE g.date_local IN (?1, ?2) AND g.last_seen_run >= ?3
-           AND t.tracked_run >= ?3 AND t.team_url IS NOT NULL`,
-      )
-      .bind(dates[0], dates[1] ?? dates[0], base.run_id)
-      .all<PatchTeam>();
+    let played: { results: PatchTeam[] };
+    let windowNote: string;
+    if (seedDates) {
+      played = await db
+        .prepare(
+          `SELECT DISTINCT t.school_id, t.team_url FROM games g
+           JOIN teams t ON t.school_id IN (g.home_id, g.away_id)
+           WHERE g.date_local IN (?1, ?2) AND g.last_seen_run >= ?3
+             AND t.tracked_run >= ?3 AND t.team_url IS NOT NULL`,
+        )
+        .bind(seedDates[0], seedDates[1] ?? seedDates[0], base.run_id)
+        .all<PatchTeam>();
+      windowNote = seedDates.join(" or ");
+    } else {
+      // Both windows in one UNION (which dedupes): the record window keeps
+      // the explicit-dates semantics above (one tracked side is enough);
+      // the look-ahead window takes both teams of every not-yet-hidden
+      // board-visible game, and board-visible means BOTH sides tracked.
+      const record = [addDays(today, -1), addDays(today, -2)];
+      const ahead = [today, addDays(today, 1), addDays(today, 2)];
+      played = await db
+        .prepare(
+          `SELECT t.school_id, t.team_url FROM games g
+           JOIN teams t ON t.school_id IN (g.home_id, g.away_id)
+           WHERE g.date_local IN (?1, ?2) AND g.last_seen_run >= ?6
+             AND t.tracked_run >= ?6 AND t.team_url IS NOT NULL
+           UNION
+           SELECT t.school_id, t.team_url FROM games g
+           JOIN teams th ON th.school_id = g.home_id AND th.tracked_run >= ?6
+           JOIN teams ta ON ta.school_id = g.away_id AND ta.tracked_run >= ?6
+           JOIN teams t ON t.school_id IN (g.home_id, g.away_id)
+           WHERE g.date_local IN (?3, ?4, ?5) AND g.last_seen_run >= ?6
+             AND g.hidden_at IS NULL AND t.team_url IS NOT NULL`,
+        )
+        .bind(record[0], record[1], ahead[0], ahead[1], ahead[2], base.run_id)
+        .all<PatchTeam>();
+      windowNote = [...record, ...ahead].join(" or ");
+    }
     if (played.results.length === 0) {
-      return { state: "idle", runId: null, note: `no tracked teams played on ${dates.join(" or ")}` };
+      return { state: "idle", runId: null, note: `no tracked teams played on ${windowNote}` };
     }
     run = await seedPatchRun(env, played.results);
     if (!run) return { state: "idle", runId: null, note: "lost seed race" };
@@ -779,6 +844,18 @@ export async function patchTick(
   const anomalies: string[] = [];
   let processed = 0;
   let notFound = 0;
+  let deadCandidates = 0;
+
+  // The ghost sweep keys board visibility off the latest done full run.
+  // The hide guard below uses last_seen_run >= serving because that is the
+  // board's own join: an in-flight full run stamps rows ABOVE the serving
+  // id and those rows still display, so = would leak exactly them.
+  const serving =
+    outcomes.length > 0
+      ? await db
+          .prepare("SELECT run_id FROM runs WHERE status='done' ORDER BY run_id DESC LIMIT 1")
+          .first<{ run_id: number }>()
+      : null;
 
   for (const o of outcomes) {
     if (o.kind !== "ok") {
@@ -788,10 +865,11 @@ export async function patchTick(
     }
     try {
       const parsed = parseSchedule(o.payload);
-      // The patch path writes exactly one thing: the owning team's record
-      // (and its updated_at, monotonic like the full path's). games rows,
-      // teamsSeen identity fills, and every other full-path side effect are
-      // intentionally absent; see the PATCH_CRON block comment.
+      // Beyond the ghost sweep below, the patch path writes exactly one
+      // thing: the owning team's record (and its updated_at, monotonic like
+      // the full path's). games upserts, teamsSeen identity fills, and
+      // every other full-path side effect are intentionally absent; see the
+      // PATCH_CRON block comment.
       const owner = JSON.parse(o.item.payload ?? "{}").schoolId as string | undefined;
       if (owner && parsed.ownerRecord) {
         statements.push(
@@ -805,6 +883,25 @@ export async function patchTick(
       } else {
         anomalies.push(`no record harvested from ${o.item.url}`);
       }
+      // Ghost sweep: hide contests this payload marks Deleted or Canceled
+      // while their games row is still board-visible. Rows that are absent
+      // from games or already off the board fall through the WHERE and stay
+      // untouched, and hidden_at IS NULL keeps the first hide timestamp.
+      // Nothing in the patch path ever clears hidden_at; the next full
+      // sweep's finalize un-hides contests it re-saw alive.
+      if (serving) {
+        for (const dead of parsed.deadSkips) {
+          deadCandidates++;
+          statements.push(
+            db
+              .prepare(
+                `UPDATE games SET hidden_at=?2
+                 WHERE contest_id=?1 AND last_seen_run >= ?3 AND hidden_at IS NULL`,
+              )
+              .bind(dead.contestId, nowIso, serving.run_id),
+          );
+        }
+      }
       statements.push(settleDone(db, o.item, nowIso));
       processed++;
     } catch (err) {
@@ -815,6 +912,23 @@ export async function patchTick(
 
   await runBatch(db, statements);
   if (anomalies.length > 0) console.log(`patch run ${run.run_id} anomalies:`, anomalies.slice(0, 20));
+  // Only rows the hide guard actually transitioned carry this tick's
+  // timestamp, so the count (and log line) reflects real board removals,
+  // not the routine dead entries every schedule payload lists.
+  let hidden = 0;
+  if (deadCandidates > 0) {
+    const hid = await db
+      .prepare("SELECT contest_id FROM games WHERE hidden_at=?1")
+      .bind(nowIso)
+      .all<{ contest_id: string }>();
+    hidden = hid.results.length;
+    if (hidden > 0) {
+      console.log(
+        `patch run ${run.run_id} hid ${hidden} dead contest(s):`,
+        hid.results.slice(0, 20).map((r) => r.contest_id),
+      );
+    }
+  }
   await maybeRecoverBuildId(env, run, notFound, outcomes.length);
 
   let finalized = false;
@@ -853,6 +967,7 @@ export async function patchTick(
     processed,
     failed: outcomes.length - processed,
     notFound,
+    hidden,
     queue,
     // An adopted (not seeded) run means explicit admin dates had no effect.
     ...(seedDates && !seeded ? { note: "seed dates ignored; patch run was already active" } : {}),

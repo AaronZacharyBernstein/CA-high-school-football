@@ -3,20 +3,30 @@
 // Fetcher DO. These exist chiefly as regressions for the board-visibility
 // invariants: a patch run must never reach status 'done', the read API's
 // latest-done-run selection must ignore patch runs, and the patch path must
-// never write games rows (or anything else beyond teams.record/updated_at).
+// never write games rows beyond the ghost sweep's hidden_at stamp (or
+// anything else beyond teams.record/updated_at). The ghost sweep gets its
+// own invariants below: a patch hides only board-visible contests whose
+// payload marks them dead, never un-hides, and only a full-run finalize
+// clears hidden_at for contests that sweep re-saw alive.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiDates, apiGames } from "../src/api";
 import { patchTick, tick, type Env } from "../src/engine";
-import { BUILD_ID_SOURCE_URL, ORIGIN } from "../src/scrape";
+import worker from "../src/index";
+import { BUILD_ID_SOURCE_URL, ORIGIN, scheduleUrl } from "../src/scrape";
 import { addDays, todayEt } from "../src/util";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const MIGRATION = readFileSync(join(HERE, "..", "migrations", "0001_init.sql"), "utf8");
+const MIGRATIONS_DIR = join(HERE, "..", "migrations");
+const MIGRATION = readdirSync(MIGRATIONS_DIR)
+  .filter((f) => f.endsWith(".sql"))
+  .sort()
+  .map((f) => readFileSync(join(MIGRATIONS_DIR, f), "utf8"))
+  .join("\n");
 
 // The engine reads the clock itself (todayEt for the default seed window,
 // Date.now for sweeps and claims), so the suite pins time to a fixed midday
@@ -80,19 +90,22 @@ class FakeD1 {
 
 // ---------------------------------------------------------------------------
 // Fake Fetcher DO: resolves the proxied target URL against a routes table.
+// A route may return a promise, which lets a test interleave competing ticks
+// at a fetch boundary (see the straggler-finalize test).
 
 type RouteResult = { status: number; body: string };
-type Routes = (url: string) => RouteResult;
+type Routes = (url: string) => RouteResult | Promise<RouteResult>;
 
-function makeEnv(db: DatabaseSync, routes: Routes): Env {
+function makeEnv(db: DatabaseSync, routes: Routes, adminKey?: string): Env {
   return {
     DB: new FakeD1(db) as unknown as D1Database,
+    ADMIN_KEY: adminKey,
     FETCHER: {
       idFromName: (name: string) => name,
       get: () => ({
         fetch: async (proxyUrl: string) => {
           const target = new URL(proxyUrl).searchParams.get("url") ?? "";
-          const r = routes(target);
+          const r = await routes(target);
           return new Response(r.body, { status: r.status });
         },
       }),
@@ -148,6 +161,15 @@ function contestTuple(contestId: string, homeId: string, awayId: string, kickoff
   c[18] = `${ORIGIN}/box/${contestId}`;
   c[21] = "Game";
   c[28] = "ContestState is Active.";
+  return c;
+}
+
+// A soft-removed contest as MaxPreps serves them: full team data, a
+// plausible kickoff, but a dead c[28] and null box URL.
+function deadContestTuple(contestId: string, homeId: string, awayId: string, kickoff: string): unknown[] {
+  const c = contestTuple(contestId, homeId, awayId, kickoff);
+  c[18] = null;
+  c[28] = "ContestState is Deleted.";
   return c;
 }
 
@@ -582,5 +604,402 @@ describe("health sweeps and race backstops", () => {
     // The fixture's teams are tracked by run 1 only, so relative to run 3
     // nothing qualifies and the tick idles instead of reseeding.
     expect(report.state).toBe("idle");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Ghost sweep: the daily patch's look-ahead window fetches board teams for
+// the next three ET days, and any fetched payload whose contest is marked
+// Deleted or Canceled while its games row is still board-visible gets
+// hidden_at stamped. The invariant under test throughout: a patch never
+// changes games visibility for the serving run EXCEPT to remove confirmed
+// dead contests, and never un-hides.
+
+describe("ghost sweep (hidden_at)", () => {
+  const game = (db: DatabaseSync, id: string) =>
+    db.prepare("SELECT * FROM games WHERE contest_id=?").get(id) as
+      | Record<string, unknown>
+      | undefined;
+
+  it("hides a board-visible ghost surfaced by the look-ahead window, seeding exactly the union", async () => {
+    const f = seedBase();
+    const today = todayEt();
+    const tomorrow = addDays(today, 1);
+    const dayAfter = addDays(today, 2);
+    const insTeam = f.db.prepare(
+      `INSERT INTO teams (school_id, name, city, state, state_rank, rating, record, team_url, mascot_url, tracked_run, updated_at)
+       VALUES (?, ?, 'City', 'GA', 2, 40.0, '0-0', ?, NULL, 1, ?)`,
+    );
+    for (const id of ["lk1", "lk2", "lk3", "lk4"]) insTeam.run(id, `Team ${id}`, teamUrl(id), OLD_ISO);
+    const insGame = f.db.prepare(
+      `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral,
+                          venue_city, venue_state, box_url, status, matchup_score, last_seen_run, hidden_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, 'City', 'GA', NULL, 'Pregame', 40.0, 1, ?)`,
+    );
+    const kick = (d: string) => [`${d}T19:30:00`, `${d}T19:30:00-04:00`];
+    // gGhost: board-visible tomorrow. ng1 also played yesterday, so it
+    // qualifies through BOTH union arms and must still seed exactly once;
+    // lk1 can only arrive through the look-ahead arm.
+    insGame.run("gGhost", tomorrow, ...kick(tomorrow), "ng1", "lk1", null);
+    // gHalf: one side untracked, so it is not board-visible and must not
+    // seed lk2 (whose only game this is).
+    insGame.run("gHalf", tomorrow, ...kick(tomorrow), "ut1", "lk2", null);
+    // gHid: already hidden, so it is off the board and must not seed lk3
+    // or lk4 (whose only game this is).
+    insGame.run("gHid", dayAfter, ...kick(dayAfter), "lk3", "lk4", OLD_ISO);
+    const schedules = baseSchedules(f);
+    schedules[schedUrl("ng1")] = schedulePayload("1-0", [
+      deadContestTuple("gGhost", "ng1", "lk1", `${tomorrow}T19:30:00`),
+      contestTuple("gNEW", "brand9", "ng1", `${f.d1}T21:00:00`),
+    ]);
+    schedules[schedUrl("lk1")] = schedulePayload("1-1");
+    const env = makeEnv(f.db, makeRoutes(schedules));
+
+    const before = await bodyOf(await apiDates(env, f.d2, dayAfter));
+    expect((before.dates as Record<string, number>)[tomorrow]).toBe(1);
+
+    const report = await patchTick(env, "admin");
+    expect(report.state).toBe("done");
+    expect(report.hidden).toBe(1);
+
+    // Exactly the union, deduped: the five record-window teams plus lk1.
+    // ng1 once despite qualifying via both arms; nothing for the untracked-
+    // side game, the already-hidden game, or the out-of-window idle1.
+    const seeded = f.db
+      .prepare("SELECT url, COUNT(*) AS n FROM scrape_queue WHERE run_id=2 AND kind='patch' GROUP BY url")
+      .all() as { url: string; n: number }[];
+    expect(new Set(seeded.map((r) => r.url))).toEqual(
+      new Set(["ng1", "gr1", "la1", "sg1", "kx1", "lk1"].map((id) => schedUrl(id))),
+    );
+    expect(seeded.every((r) => r.n === 1)).toBe(true);
+
+    const ghost = game(f.db, "gGhost")!;
+    expect(ghost.hidden_at).not.toBeNull();
+    expect(ghost.last_seen_run).toBe(1);
+    // Look-ahead teams also get the routine record refresh.
+    expect(team(f.db, "ng1").record).toBe("1-0");
+    expect(team(f.db, "lk1").record).toBe("1-1");
+
+    // Both endpoints stop serving the ghost; every other date's output is
+    // exactly what it was, and no row beyond gGhost gained a hidden_at.
+    const games = await bodyOf(await apiGames(env, tomorrow));
+    expect(games.runId).toBe(1);
+    expect(games.games).toEqual([]);
+    const dates = await bodyOf(await apiDates(env, f.d2, dayAfter));
+    expect(dates.dates).toEqual({ [f.d1]: 1, [f.d2]: 1 });
+    const hiddenRows = f.db
+      .prepare("SELECT contest_id FROM games WHERE hidden_at IS NOT NULL ORDER BY contest_id")
+      .all() as { contest_id: string }[];
+    expect(hiddenRows).toEqual([{ contest_id: "gGhost" }, { contest_id: "gHid" }]);
+  });
+
+  it("hides using the board's >= join: a row re-stamped by an in-flight full run still hides", async () => {
+    const f = seedBase();
+    const today = todayEt();
+    // Full run 2 is mid-flight and re-saw this contest alive (stamping it
+    // ABOVE the serving run 1) before MaxPreps deleted it. The board's
+    // last_seen_run >= 1 join still serves the row, so the patch must hide
+    // it; an exact-match guard would leak exactly this case.
+    f.db
+      .prepare(
+        "INSERT INTO runs (run_id, started_at, status, build_id) VALUES (2, ?, 'active', ?)",
+      )
+      .run(new Date().toISOString(), BID);
+    f.db
+      .prepare(
+        `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral,
+                            venue_city, venue_state, box_url, status, matchup_score, last_seen_run)
+         VALUES ('gAhead', ?, ?, ?, 'ng1', 'gr1', 0, 'City', 'GA', NULL, 'Pregame', 50.0, 2)`,
+      )
+      .run(today, `${today}T19:30:00`, `${today}T19:30:00-04:00`);
+    const schedules = baseSchedules(f);
+    schedules[schedUrl("ng1")] = schedulePayload("1-0", [
+      deadContestTuple("gAhead", "ng1", "gr1", `${today}T19:30:00`),
+    ]);
+    const env = makeEnv(f.db, makeRoutes(schedules));
+
+    const before = await bodyOf(await apiGames(env, today));
+    expect((before.games as { contestId: string }[]).map((g) => g.contestId)).toContain("gAhead");
+
+    const report = await patchTick(env, "admin");
+    expect(report.state).toBe("done");
+    expect(report.hidden).toBe(1);
+    expect(game(f.db, "gAhead")!.hidden_at).not.toBeNull();
+    const after = await bodyOf(await apiGames(env, today));
+    expect(after.games).toEqual([]);
+    expect(run(f.db, 2)?.status).toBe("active");
+  });
+
+  it("never un-hides: alive re-listings and repeat deletions both keep the existing stamp", async () => {
+    const f = seedBase();
+    const firstHide = "2026-08-11T12:00:00.000Z";
+    // g2 is already hidden and la1's payload re-lists it ALIVE (an un-hide
+    // branch in the patch would clear it); gGone is already hidden and
+    // ng1's payload marks it Deleted AGAIN (a hide without the IS NULL
+    // guard would re-stamp it). Both must keep the original stamp exactly.
+    f.db.prepare("UPDATE games SET hidden_at=? WHERE contest_id='g2'").run(firstHide);
+    f.db
+      .prepare(
+        `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral,
+                            venue_city, venue_state, box_url, status, matchup_score, last_seen_run, hidden_at)
+         VALUES ('gGone', ?, ?, ?, 'ng1', 'gr1', 0, 'City', 'GA', NULL, 'Pregame', 50.0, 1, ?)`,
+      )
+      .run(f.d1, `${f.d1}T20:00:00`, `${f.d1}T20:00:00-04:00`, firstHide);
+    const schedules = baseSchedules(f);
+    schedules[schedUrl("ng1")] = schedulePayload("1-0", [
+      deadContestTuple("gGone", "ng1", "gr1", `${f.d1}T20:00:00`),
+    ]);
+    const env = makeEnv(f.db, makeRoutes(schedules));
+
+    const report = await patchTick(env, "admin");
+    expect(report.state).toBe("done");
+    expect(report.hidden).toBe(0);
+    expect(game(f.db, "g2")!.hidden_at).toBe(firstHide);
+    expect(game(f.db, "gGone")!.hidden_at).toBe(firstHide);
+  });
+
+  it("a stale straggler's duplicate finalize cannot un-hide a hide stamped in between", async () => {
+    const f = seedBase();
+    const patchIso = "2026-08-12T15:59:00.000Z";
+    // gLate is board-visible under run 2, the run about to finalize twice.
+    f.db
+      .prepare(
+        `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral,
+                            venue_city, venue_state, box_url, status, matchup_score, last_seen_run)
+         VALUES ('gLate', ?, ?, ?, 'la1', 'sg1', 0, 'City', 'GA', NULL, 'Pregame', 50.0, 2)`,
+      )
+      .run(f.d1, `${f.d1}T20:00:00`, `${f.d1}T20:00:00-04:00`);
+    f.db
+      .prepare(
+        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued) VALUES (2, ?, 'active', ?, 1)",
+      )
+      .run(new Date().toISOString(), BID);
+    f.db
+      .prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'sched', ?, ?)")
+      .run(schedUrl("ng1"), JSON.stringify({ schoolId: "ng1", name: "Team ng1" }));
+    const schedules = baseSchedules(f);
+    schedules[schedUrl("ng1")] = schedulePayload("1-0");
+    const inner = makeRoutes(schedules);
+    // Straggler tick A stalls at its one fetch long enough to go stale.
+    // While it is stalled: competing tick B reclaims the row, drains it,
+    // and finalizes run 2; then a patch hides gLate. When A resumes, its
+    // claim-fenced settles no-op, but it still reaches the finalize block
+    // (left=0) and re-runs the batch. The fences must make that a no-op:
+    // gLate stays hidden and the runs row keeps B's finalize.
+    let stalled = false;
+    let env: Env;
+    const routes: Routes = (url) => {
+      if (url === schedUrl("ng1") && !stalled) {
+        stalled = true;
+        vi.setSystemTime(new Date(Date.now() + 6 * 60 * 1000));
+        return (async () => {
+          const competing = await tick(env, "admin");
+          expect(competing.state).toBe("done");
+          expect(run(f.db, 2)?.status).toBe("done");
+          f.db.prepare("UPDATE games SET hidden_at=? WHERE contest_id='gLate'").run(patchIso);
+          return inner(url);
+        })();
+      }
+      return inner(url);
+    };
+    env = makeEnv(f.db, routes);
+
+    await tick(env, "admin");
+    expect(run(f.db, 2)?.status).toBe("done");
+    expect(game(f.db, "gLate")!.hidden_at).toBe(patchIso);
+  });
+
+  it("does nothing for Deleted contests that are off the board", async () => {
+    const f = seedBase();
+    const today = todayEt();
+    // In games but below the serving run: not board-visible.
+    f.db
+      .prepare(
+        `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral,
+                            venue_city, venue_state, box_url, status, matchup_score, last_seen_run)
+         VALUES ('gStale', ?, ?, ?, 'ng1', 'gr1', 0, 'City', 'GA', NULL, 'Pregame', 50.0, 0)`,
+      )
+      .run(today, `${today}T19:30:00`, `${today}T19:30:00-04:00`);
+    const schedules = baseSchedules(f);
+    // ng1's page reports two dead contests: the off-board row above and an
+    // id the games table has never seen.
+    schedules[schedUrl("ng1")] = schedulePayload("1-0", [
+      deadContestTuple("gStale", "ng1", "gr1", `${today}T19:30:00`),
+      deadContestTuple("gNever", "ng1", "gr1", `${today}T20:00:00`),
+    ]);
+    const env = makeEnv(f.db, makeRoutes(schedules));
+    const gamesBefore = dumpGames(f.db);
+
+    const report = await patchTick(env, "admin");
+    expect(report.state).toBe("done");
+    expect(report.hidden).toBe(0);
+    // Byte-identical games table: no hides, no inserts, no gNever row.
+    expect(dumpGames(f.db)).toEqual(gamesBefore);
+    expect(game(f.db, "gNever")).toBeUndefined();
+    expect(game(f.db, "gStale")!.hidden_at).toBeNull();
+  });
+
+  it("preserves hidden_at through a full sweep's re-adoption and clears it only at finalize", async () => {
+    const f = seedBase();
+    const hiddenIso = hoursAgo(20);
+    // g1 was hidden by an earlier patch; full run 2 is mid-flight and about
+    // to re-see it alive. gDead2 was hidden too but stays deleted upstream,
+    // so run 2 never re-stamps it.
+    f.db.prepare("UPDATE games SET hidden_at=? WHERE contest_id='g1'").run(hiddenIso);
+    f.db
+      .prepare(
+        `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral,
+                            venue_city, venue_state, box_url, status, matchup_score, last_seen_run, hidden_at)
+         VALUES ('gDead2', ?, ?, ?, 'la1', 'sg1', 0, 'City', 'GA', NULL, 'Pregame', 50.0, 1, ?)`,
+      )
+      .run(f.d1, `${f.d1}T20:00:00`, `${f.d1}T20:00:00-04:00`, hiddenIso);
+    // Run 2: active, schedule phase already enqueued, two pages to drain.
+    f.db
+      .prepare(
+        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued) VALUES (2, ?, 'active', ?, 2)",
+      )
+      .run(new Date().toISOString(), BID);
+    const insQueue = f.db.prepare(
+      "INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'sched', ?, ?)",
+    );
+    insQueue.run(schedUrl("ng1"), JSON.stringify({ schoolId: "ng1", name: "Team ng1" }));
+    insQueue.run(schedUrl("gr1"), JSON.stringify({ schoolId: "gr1", name: "Team gr1" }));
+    const schedules = baseSchedules(f);
+    schedules[schedUrl("ng1")] = schedulePayload("1-0", [
+      contestTuple("g1", "ng1", "gr1", `${f.d1}T19:30:00`),
+    ]);
+    // gr1's page fails once so the run stays mid-flight for a tick.
+    let gr1Calls = 0;
+    const inner = makeRoutes(schedules);
+    const routes: Routes = (url) => {
+      if (url === schedUrl("gr1")) {
+        gr1Calls++;
+        if (gr1Calls === 1) return { status: 500, body: "boom" };
+        return schedulePayload("0-1");
+      }
+      return inner(url);
+    };
+    const env = makeEnv(f.db, routes);
+
+    let report = await tick(env, "admin");
+    expect(report.state).toBe("working");
+    // Mid-flight: the upsert re-stamped g1 to run 2 but must NOT touch
+    // hidden_at; the still-serving run-1 board keeps excluding it.
+    const mid = game(f.db, "g1")!;
+    expect(mid.last_seen_run).toBe(2);
+    expect(mid.hidden_at).toBe(hiddenIso);
+    const midBoard = await bodyOf(await apiGames(env, f.d1));
+    expect(midBoard.runId).toBe(1);
+    expect(midBoard.games).toEqual([]);
+
+    report = await tick(env, "admin");
+    expect(report.state).toBe("done");
+    expect(run(f.db, 2)?.status).toBe("done");
+    // Finalize un-hid exactly the contest the sweep re-saw.
+    const g1 = game(f.db, "g1")!;
+    expect(g1.last_seen_run).toBe(2);
+    expect(g1.hidden_at).toBeNull();
+    const dead2 = game(f.db, "gDead2")!;
+    expect(dead2.hidden_at).toBe(hiddenIso);
+    expect(dead2.last_seen_run).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The live fixture behind the ghost sweep: Greenwood's schedule payload
+// fetched 2026-08-18, holding the soft-deleted Aug 18 Greenwood at
+// Fayetteville (AR) contest that ghosted the production board (still listed
+// with full team data, but ContestState is Deleted and the game page 404s).
+
+describe("ghost sweep against the live Greenwood fixture", () => {
+  const GREENWOOD = "48fe03f8-71b5-4ade-849a-fb954175c89c";
+  const FAYETTEVILLE = "136c5ec1-2298-46b9-94bf-56f6a566ef57";
+  const GHOST = "fff4c53f-f869-487b-9e98-02347162f406";
+  const NOV_DEAD = "77fe2f11-df4a-434b-bb59-c94ac4893601";
+  const GREENWOOD_URL = "https://www.maxpreps.com/ar/greenwood/greenwood-bulldogs/football/";
+  const FAYETTEVILLE_URL =
+    "https://www.maxpreps.com/ar/fayetteville/fayetteville-purple-bulldogs/football/";
+
+  it("a phone-triggered /admin/run?mode=patch&dates= request hides the deleted contest and nothing else", async () => {
+    const f = seedBase();
+    const insTeam = f.db.prepare(
+      `INSERT INTO teams (school_id, name, city, state, state_rank, rating, record, team_url, mascot_url, tracked_run, updated_at)
+       VALUES (?, ?, ?, 'AR', ?, 70.0, ?, ?, NULL, 1, ?)`,
+    );
+    // Greenwood's seeded record deliberately differs from the fixture's
+    // "0-0" so the record-refresh write is observable, not vacuous.
+    insTeam.run(GREENWOOD, "Greenwood", "Greenwood", 3, "9-9", GREENWOOD_URL, OLD_ISO);
+    insTeam.run(FAYETTEVILLE, "Fayetteville", "Fayetteville", 2, "9-9", FAYETTEVILLE_URL, OLD_ISO);
+    f.db
+      .prepare(
+        `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral,
+                            venue_city, venue_state, box_url, status, matchup_score, last_seen_run)
+         VALUES (?, '2026-08-18', '2026-08-18T18:30:00', '2026-08-18T19:30:00-04:00', ?, ?, 0,
+                 'Fayetteville', 'AR', NULL, 'Pregame', 73.36, 1)`,
+      )
+      .run(GHOST, FAYETTEVILLE, GREENWOOD);
+    const schedules = baseSchedules(f);
+    schedules[scheduleUrl(BID, GREENWOOD_URL)] = {
+      status: 200,
+      body: readFileSync(join(HERE, "..", "fixtures", "schedule-ar-greenwood.json"), "utf8"),
+    };
+    schedules[scheduleUrl(BID, FAYETTEVILLE_URL)] = schedulePayload("0-0");
+    const env = makeEnv(f.db, makeRoutes(schedules), "test-key");
+
+    const before = await bodyOf(await apiGames(env, "2026-08-18"));
+    expect((before.games as { contestId: string }[]).map((g) => g.contestId)).toContain(GHOST);
+    const countBefore = (f.db.prepare("SELECT COUNT(*) AS n FROM games").get() as { n: number }).n;
+
+    // Through the real worker routing, exactly as a phone would hit it.
+    const res = await worker.fetch(
+      new Request("https://hs-slate.test/admin/run?key=test-key&mode=patch&dates=2026-08-18"),
+      env,
+    );
+    expect(res.status).toBe(200);
+    const report = (await res.json()) as { state: string; hidden: number };
+    expect(report.state).toBe("done");
+    expect(report.hidden).toBe(1);
+
+    const ghost = f.db.prepare("SELECT * FROM games WHERE contest_id=?").get(GHOST) as Record<
+      string,
+      unknown
+    >;
+    expect(ghost.hidden_at).not.toBeNull();
+    const after = await bodyOf(await apiGames(env, "2026-08-18"));
+    expect(after.games).toEqual([]);
+
+    // The payload's ten live contests must not materialize as games rows,
+    // and its second Deleted contest (Nov 6, never adopted) must not
+    // either: the ghost sweep hides, only.
+    expect((f.db.prepare("SELECT COUNT(*) AS n FROM games").get() as { n: number }).n).toBe(
+      countBefore,
+    );
+    const novRow = f.db.prepare("SELECT COUNT(*) AS n FROM games WHERE contest_id=?").get(NOV_DEAD) as {
+      n: number;
+    };
+    expect(novRow.n).toBe(0);
+    expect(team(f.db, GREENWOOD).record).toBe("0-0");
+  });
+
+  it("rejects bad admin patch requests before touching the engine", async () => {
+    const f = seedBase();
+    const env = makeEnv(f.db, makeRoutes(baseSchedules(f)), "test-key");
+    const url = "https://hs-slate.test/admin/run";
+
+    expect((await worker.fetch(new Request(`${url}?key=wrong&mode=patch`), env)).status).toBe(401);
+    expect(
+      (await worker.fetch(new Request(`${url}?key=test-key&mode=patch&dates=2026-8-18`), env)).status,
+    ).toBe(400);
+    expect(
+      (
+        await worker.fetch(
+          new Request(`${url}?key=test-key&mode=patch&dates=2026-08-18,2026-08-19,2026-08-20`),
+          env,
+        )
+      ).status,
+    ).toBe(400);
+    // Nothing seeded by any of the rejected requests.
+    const runs = f.db.prepare("SELECT COUNT(*) AS n FROM runs").get() as { n: number };
+    expect(runs.n).toBe(1);
   });
 });
