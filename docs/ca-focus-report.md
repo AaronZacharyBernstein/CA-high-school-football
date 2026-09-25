@@ -1,0 +1,1119 @@
+# hs-slate: California-first sizing report
+
+Prepared 2026-09-25. Discovery only: no code, schema, deploy, or remote write
+changes were made. D1 was read with remote SELECTs only, and MaxPreps was hit
+with 93 live GETs (ledger in the appendix).
+
+## Contents
+
+- [Sources, definitions, verification](#sources-definitions-verification)
+- [Decisions captured](#decisions-captured)
+- [Headline numbers](#headline-numbers)
+- [A. Baseline (current config)](#a-baseline-current-config)
+- [B. Proposed config](#b-proposed-config)
+- [C. Non-CA candidate pool analysis](#c-non-ca-candidate-pool-analysis)
+- [D. Delta table](#d-delta-table)
+- [E. Operational impact](#e-operational-impact)
+- [F. Frontend implications (options only)](#f-frontend-implications-options-only)
+- [G. Phased implementation plan (not implemented)](#g-phased-implementation-plan-not-implemented)
+- [Appendix](#appendix)
+
+## Sources, definitions, verification
+
+**D1 snapshot.** Remote SELECT exports taken 2026-09-25 at about 19:15 UTC.
+Serving run 67 (full sweep, started 2026-09-25 03:01 UTC); latest run 68 (daily
+patch, 706 pages). Tables: teams 7,845 rows, games 18,195 rows (12,962 live,
+157 hidden, none of the hidden ones currently board-visible), runs 68,
+scrape_queue 706. Database size 11.6 MB.
+
+**Live MaxPreps data.** 93 sequential GETs on 2026-09-25 between 19:20 and
+19:44 UTC, at least 1.1 s apart, using the production User-Agent (buildId
+f9f02208-6222a4aa):
+
+- all 43 pages of the California 11-man rankings list;
+- all 4 pages of the Nevada list;
+- 9 California scoreboard pages;
+- 28 team schedule payloads (an 18-team stratified CA sample plus targeted checks);
+- 6 game pages, used only to discover team links;
+- 1 HTML page for the buildId;
+- 2 failed attempts at 8-man division lists.
+
+**Definitions.**
+
+- **Board-visible** means the `src/api.ts` join: `last_seen_run >= serving
+  run`, `hidden_at IS NULL`, and both teams `tracked_run >= serving run`.
+- **Season** means `date_local` from 2026-08-01 through 2027-01-31. That
+  excludes 24 live junk-dated rows (1900-01-01 placeholders, 2025
+  prior-season contests, one 2026-06-25 row); 13 of them are board-visible
+  today.
+- **A California school** is one whose MaxPreps URL or rankings `stateCode`
+  is CA. `teams.state` is not enough, because it stores the ranking list's
+  state: Truckee, a CA school, is stored as NV.
+- **Friday** means the weekday of `date_local`. In-season Fridays are the 11
+  Fridays from 2026-08-21 through 2026-10-30.
+- **Medians** are true medians: the average of the middle pair for even
+  counts.
+
+**Independent verification.** Four separate agents rebuilt sections A, B, C
+and E from the raw exports with their own code, not reusing the analysis
+scripts, and a fifth agent critiqued completeness against the brief. What
+their corrections changed:
+
+- Even-count medians were fixed.
+- One dropped scoreboard tile was restored, so 2,601 unique contests, not
+  2,600.
+- The CA sample mean is 10.00 games per team, not 10.06: a 1900-01-01
+  placeholder had been counted.
+- The CA volume estimate was corrected upward, because the scoreboard gap had
+  been counted twice (B.3).
+- Per-sweep D1 writes were recounted to include queue and finalize writes.
+- The "top 40/50 per state" labels were clarified (C.2).
+- The definition gaps they raised were taken to Q&A and resolved: the
+  NIAA schools, crossovers, placeholder opponents, the time zone, the
+  national rank, and the patch redundancy.
+
+**What is measured versus estimated.**
+
+- Measured: section A, all of section C, the California list facts, and the
+  crawl-shape counts in B.2.
+- Estimated: the proposed CA game volume, taken from the MaxPreps scoreboard
+  calendar and independently from per-team schedule counts (they agree
+  within about 3%); and the proposed patch sizes, from a re-implementation
+  of the patch seeding rule that reproduces run 68 exactly (706 of 706
+  teams).
+- Not yet measurable: CIF playoffs. No 2026 playoff contest exists in any
+  payload yet.
+
+## Decisions captured
+
+Answers to the questions asked during this discovery pass.
+
+| Topic | Decision |
+|---|---|
+| Non-CA pool | Fixed-size top 350 non-CA teams by rating, recomputed every sweep; widened to 500 from November 1 |
+| Days with fewer than N national games | Show whatever qualifies, labelled "Top games", no filler |
+| CA sort order | Average of the two teams' ratings (the national list keeps MIN) |
+| CA sub-filters | CIF section chips, division filter, league filter, team search |
+| Out-of-state opponents of CA teams | Fetch their state rank, record and rating |
+| 11-man vs 8-man crossover games | Exclude only when the unlisted CA opponent is confirmed 8-man by its own payload (one cached check per school per season) |
+| CA schools in Nevada's association | Treat as California |
+| Layout | Tabs: California and National |
+| Daily patch record refresh | Only teams in displayed games (all CA games plus the displayed national list) |
+| Patch items fetched by a full sweep within 6 hours | Skip them |
+| Record refresh for a team already refreshed after its game | Skip it (refreshed later than kickoff plus about 6 hours) |
+| Default date and kickoff display | Pacific time (game dates stay venue-local `date_local`) |
+| Placeholder opponents ("Tournament Opponent", "Varsity Opponent", empty) | Hide |
+| National rank shown | Keep the editorial MaxPreps Top 100 (the payloads' computer national rank was offered and declined) |
+
+## Headline numbers
+
+| Metric | Current | Proposed | Change |
+|---|---|---|---|
+| Tracked teams | 1,760 | 1,406 (1,556 from Nov 1) | -354 (-20%) |
+| Requests per full sweep | 1,872 | about 1,535 (about 1,690 from Nov 1) | about -337 (-18%) |
+| MaxPreps requests per in-season week | about 11,000 (measured 10,240 to 11,337) | about 6,900 to 7,900 | about -32% |
+| Board games per regular season | 3,554 | about 5,600 (about 5,250 CA + 340 national) | about +57% |
+| Board games per in-season Friday (mean) | 254.9 | about 408 (388 CA + 20 national) | about +60% |
+| Peak Friday | 334 | about 455 | about +36% |
+| Largest daily patch | 1,608 | about 1,070 | about -33% |
+| Thursday 14 UTC patch | median 693.5, max 862 | near zero (look-ahead set about 760 to 1,065 teams, nearly all fetched 5 hours earlier by the THU sweep) | about -99% |
+
+**The CA-first pivot needs fewer requests than today.** Pulling every
+California team (+955 schedules) costs less than the non-CA pool saves by
+shrinking from 1,659 teams to 350 (-1,309 schedules). Three patch decisions cut
+about another 2,000 to 2,500 requests a week.
+
+**Friday national top 20.** A fixed top 350 by rating reproduces all 11
+in-season Friday lists exactly, and those lists are provably complete even
+against teams nobody tracks.
+
+**Thursday and Saturday top 10.** No lean pool can reproduce these. Even
+today's 1,659-team pool cannot prove them complete. The chosen pool keeps
+34% of those slots, so those days show a short "Top games" list.
+
+**California is roughly 390 games on a typical Friday.** No rated 11-man CA
+program appears to be missing from the 1,052-team list. One program is
+mis-tagged: it is marked 8-man but plays an 11-man schedule (Central West,
+Fresno). The chosen crossover rule keeps its games and checks unlisted
+schools automatically from now on.
+
+**Required code changes found along the way:**
+
+- **Tracked floor.** Today's `TRACKED_FLOOR` (1,500) would fail every
+  proposed sweep.
+- **CA cutoff.** The CA rankings cutoff is hard-coded at 100.
+- **Visibility join.** The board and patch queries require both teams to be
+  tracked, which would hide every CA game against an untracked out-of-state
+  opponent.
+- **Stale ranks.** 765 teams keep stale ranks after dropping out, so
+  opponents' ranks need a freshness guard.
+
+## A. Baseline (current config)
+
+### A.1 Crawl shape
+
+| Metric | Value | Source |
+|---|---|---|
+| Tracked teams | 1,760 (CA/TX/FL/GA top 100, DC top 10, 45 other states top 30; Alaska excluded) | teams, run 67 |
+| Ranking pages per sweep | 111 (107 state pages + 4 national) | src/scrape.ts |
+| Schedule fetches per sweep | 1,760 | runs.schedules_enqueued |
+| Requests per full sweep | 1,872 (1,871 queue items + 1 buildId HTML fetch), plus 2 extra attempts per failed item and a buildId re-resolve on 404 bursts | runs.pages |
+| Full sweeps per week | 3 (MON 3-4 UTC, THU 9-10 UTC, FRI 3-4 UTC) | wrangler.jsonc, runs |
+| Daily patches per week | 7 (14-15 UTC) | wrangler.jsonc, runs |
+| Full sweep drain time | mean 7.71 min, max 8.16 min (runs 15 to 67); 9 cron ticks (1 rankings tick + 7 x 250 + 10) | runs |
+
+### A.2 Daily patch sizes
+
+These are the actual patch runs since the look-ahead ghost sweep shipped (runs
+14 to 68, n = 38, pages per run).
+
+| Statistic | Pages |
+|---|---|
+| Median | 675 |
+| p90 (nearest rank) | 1,508 |
+| Max | 1,608 (Saturday 2026-09-12, run 49) |
+| Min | 21 |
+
+| Start day (UTC = ET day at 14 UTC) | n | Median | Max |
+|---|---|---|---|
+| Saturday | 5 | 1,536 | 1,608 |
+| Sunday | 5 | 1,379 | 1,508 |
+| Friday | 6 | 748 | 943 |
+| Thursday | 6 | 693.5 | 862 |
+| Wednesday | 6 | 654 | 834 |
+| Monday | 5 | 72 | 117 |
+| Tuesday | 5 | 63 | 127 |
+
+Saturday and Sunday are the peaks because their record window covers the
+Thursday and Friday slates.
+
+### A.3 Weekly request volume (measured, full Mon-Sun weeks)
+
+| Week of | Patch pages | Total requests (3 x 1,872 + patch pages + 7 patch buildIds) |
+|---|---|---|
+| 2026-08-24 | 4,617 | 10,240 |
+| 2026-08-31 | 5,714 | 11,337 |
+| 2026-09-07 | 5,686 | 11,309 |
+| 2026-09-14 | 5,334 | 10,957 |
+
+That is a mean of 10,961 requests a week. The README's "~5,600 per week" and
+"~3 req/s" predate the daily patch and are stale. Run 68 shows two
+overlapping cron invocations (fired 19 ms apart) draining 456 items in 27.6
+s. That is about 16.5 req/s at the burst peak, although traffic is idle for
+most of each minute.
+
+### A.4 Board games
+
+Current board, season dates only:
+
+| Slice | Dates with games | Games | Mean per date | Median | Max |
+|---|---|---|---|---|---|
+| Whole season | 56 | 3,554 | 63.5 | | |
+| Fridays | 16 | 2,910 | 181.9 | 245 | 334 (2026-09-04) |
+| In-season Fridays | 11 | 2,804 | 254.9 | 264 | 334 |
+| Non-Fridays | 40 | 644 | 16.1 | 16 | 56 (Thu 2026-09-10) |
+| Thursdays | 15 | 315 | 21.0 | | |
+| Saturdays | 15 | 307 | 20.5 | | |
+| Mon/Tue/Wed | 10 | 22 | 2.2 | | |
+
+Caveats on these counts:
+
+- **Zero-game dates are excluded from the means.** Over every non-Friday
+  calendar day from Aug 7 to Nov 26, the mean is 6.7 games per day.
+- **3,554 is a lower bound.** November only has the regular-season games
+  already scheduled (Nov 6: 73, Nov 13: 14, Nov 20: 1), and playoff contests
+  do not exist yet.
+- **Past dates use today's tracked set.** They are recomputed against the
+  teams tracked now, not the teams tracked on those dates.
+
+## B. Proposed config
+
+### B.1 Definition used for sizing
+
+- **California list.** Every game where at least one team is a California
+  11-man school, with contests deduplicated by contest_id.
+  - California schools: the 1,052 teams on the CA 11-man rankings list (all
+    teamSize 11, all rated, ratings -22.24 to 101.98), plus the 4 CA schools
+    ranked in Nevada's list (Truckee NV #18, Needles NV #62, North Tahoe NV
+    #76, and South Tahoe, whose NV-list rank is bogus; see B.5).
+  - Out-of-state opponents are included.
+  - Games against confirmed 8-man CA schools are excluded.
+  - Games against placeholder opponents are hidden.
+  - The list is sorted by the average of the two ratings.
+- **National list.** Games where neither team is a California school and both
+  teams are in the national pool: the top 350 non-CA teams by rating,
+  recomputed every sweep (floor 66.02 today), rising to 500 from November 1
+  (floor 62.15 today). The list is sorted by MIN rating. It shows the top 20
+  on Fridays and the top 10 on other days, or fewer when fewer qualify.
+- **Display.** State rank and national (editorial Top 100) rank stay on both
+  lists, with a dash when absent. The default date and kickoff times are
+  Pacific. The day a game belongs to stays its venue-local `date_local`.
+
+### B.2 Crawl shape
+
+| Metric | Value | Notes |
+|---|---|---|
+| Tracked teams | 1,406 | 1,052 CA list + 4 NIAA CA schools + 350 national pool; 1,556 from Nov 1 |
+| Ranking pages per sweep | 102 (105 from Nov 1) | see breakdown below |
+| Schedule fetches per sweep | 1,406 (1,556 from Nov 1) | |
+| Out-of-state enrichment per sweep | about 5 to 55, typically about 25 | see below |
+| Crossover checks | about 20 to 40 per season in total, cached per school | about 0 to 5 per sweep |
+| Requests per full sweep | about 1,535 (range 1,514 to 1,564); about 1,690 from Nov 1 | 1 buildId + ranking pages + schedules + enrichment |
+| Full sweeps per week | 3 | unchanged |
+| Daily patches per week | 7 | unchanged |
+
+The 102 ranking pages break down as follows:
+
+- 43 CA pages;
+- 52 non-CA pages: page 1 for 49 slugs, plus page 2 for TX, FL and GA, which
+  have 46, 39 and 36 teams above today's 350th rating;
+- 4 national pages;
+- NV pages 2 to 4, for the NIAA schools' and NV opponents' ratings.
+
+At 500, TX and FL need a third page, which is where the three extra
+November pages come from.
+
+**Out-of-state enrichment** means one schedule fetch per out-of-state
+opponent that is in neither scope, plus one ranking page per (state, page)
+needed for its rating. Each opponent is refreshed at most weekly, for CA
+games from ET-today minus 7 days onward. Enrichment is busiest in August and
+near zero from October.
+
+Daily patches, weekly volume and drain times are in section E; the totals are
+in section D.
+
+### B.3 California board games per season and per Friday
+
+**Method.** The CA scoreboard page embeds a season calendar with a
+`data-contest-count` per date. That calendar is the complete count of unique
+CA contests. The scoreboard page itself is not: on Sep 18, Sep 24 and Sep 26
+the page listed exactly the calendar's count, and on Sep 18 it contained
+61 of 61 CA-list games that D1 knows about. On the other sampled dates the
+page falls 28 to 55 contests short, which matches the Central Section tiles
+it drops.
+
+The CA volume is the calendar count times the qualifying share (games with
+at least one CA-list team):
+
+- **Fridays:** 0.934, measured on 7 Fridays with 2,542 listed contests. The
+  Central Section's lower 0.852 share (it has more 8-man teams) is weighted
+  in for its missing tiles.
+- **Other days:** between 0.71 (measured on Thu Sep 24 and Sat Sep 26, only
+  59 contests) and 0.91 (implied by the per-team method below).
+
+**Independent per-team method.** Every sampled CA team plays exactly 10 dated
+regular-season games: 18 of 18 in the stratified sample, and a 10.0 average
+for the tracked top 100. So 1,052 x 10 team-games plus about 135 games
+against an unlisted or out-of-state opponent, halved, gives about 5,330.
+
+**Estimates, deduped by contest_id:**
+
+| Slice | Estimated CA games |
+|---|---|
+| Regular season (Aug 13 to Nov 7) | about 5,250 (range 5,100 to 5,400): 5,110 to 5,300 by calendar, 5,330 per team |
+| All Fridays | about 4,430 (84%) |
+| In-season Friday (mean) | about 388 |
+| Peak Friday (Oct 23) | about 435 |
+| Lightest in-season Friday (Aug 21) | about 256 |
+| In-season Thursday (mean) | about 40 to 51 |
+| In-season Saturday (mean) | about 19 to 24 |
+| All non-Friday dates | about 680 to 870 |
+| CIF playoffs (mid-November to mid-December) | not measurable yet. A rough bracket-size estimate is 450 to 750 more games; re-measure from the scoreboard calendar once brackets post. |
+
+What the 9 sampled scoreboard dates listed, with counts from the page and
+ratios over the page's contests:
+
+| Date | Unique contests on page | Calendar count | Qualifying | Both teams listed | vs out-of-state | Listed vs unlisted CA | Neither listed (8-man) |
+|---|---|---|---|---|---|---|---|
+| Fri Aug 21 | 232 | 274 | 225 | 211 | 13 | 1 | 7 |
+| Fri Aug 28 | 407 | 456 | 391 | 368 | 22 | 1 | 16 |
+| Fri Sep 4 | 365 | 409 | 347 | 329 | 18 | 0 | 18 |
+| Fri Sep 11 | 392 | 436 | 368 | 357 | 9 | 2 | 24 |
+| Fri Sep 18 | 419 | 419 | 392 | 379 | 8 | 5 | 27 |
+| Thu Sep 24 | 26 | 26 | 20 | 19 | 0 | 1 | 6 |
+| Fri Sep 25 (today) | 321 | 349 | 296 | 290 | 3 | 3 | 25 |
+| Sat Sep 26 | 33 | 33 | 22 | 20 | 1 | 1 | 11 |
+| Fri Oct 30 | 406 | 461 | 377 | 372 | 1 | 4 | 29 |
+| **Total** | **2,601** | **2,863** | **2,438** | **2,345** | **75** | **18** | **163** |
+
+### B.4 Out-of-state opponents
+
+**How many.** On the 9 sampled dates, 75 of 2,438 qualifying CA games (3.1%)
+were against out-of-state teams. They cluster in the non-league weeks: 22 on
+Aug 28, 18 on Sep 4, then 1 to 3 per week in league play. Combining the
+scoreboards with the full-season schedules in D1:
+
+- **Games:** at least 95 in the season, best estimate 100 to 110, about 2% of
+  CA games.
+- **Distinct opponents:** at least 76, best estimate 80 to 90.
+
+They also cluster by program:
+
+- The tracked top 100 play 4.4% of their games out of state (44 of 1,000
+  team-games), mostly against national powers.
+- The 18-team sample from ranks 110 to 1046 played none (0 of 180).
+- Lower-ranked CA teams' opponents are mostly small border schools (Galena,
+  Wooster, CIVICA, Ashland, Mazama, Yuma Catholic, Westwood).
+
+**Who.** Of the 75 games on the sampled dates, the opponents' states were NV
+35, AZ 11, HI 6, UT 6, OR 5, TX 4, FL 2, ID 2, AK 1, NM 1, PA 1 and CO 1.
+Today's national config tracks 40 of the 63 distinct opponents seen. Under
+the proposal:
+
+- Only 15 are in the top-350 national pool: Bishop Gorman, Mountain Ridge,
+  Chandler, Basha, Centennial AZ, Pinnacle, Valor Christian, American Fork,
+  West UT, Mililani, Argyle, Westlake TX, Central FL, Jones FL and Roman
+  Catholic.
+- The remaining roughly 65 to 75 opponents a season need enrichment.
+
+**Display data for an out-of-state opponent.**
+
+| Source | Fields | Cost |
+|---|---|---|
+| The CA team's own schedule payload | name, city, state, mascot, team link, home or away | free (already fetched) |
+| The opponent's own schedule payload | state rank (rankingsData type 1), record, league, division, association | 1 request per opponent |
+| The opponent's state rankings page, page ceil(rank / 25) | rating (for the average sort) | 1 request per (state, page); Nevada's whole list is 4 pages and is fetched anyway |
+| National Top 100 pages (already fetched) | national rank | free |
+
+Example: North Valleys (Reno, NV) is untracked today. Its payload gives NV
+#57, record 1-4, and league "4A Northern", and the NV list gives rating
+19.21. With enrichment (the chosen option), every CA game gets two ratings
+for the average sort.
+
+**Fallback.** If an enrichment fetch fails, sort by the CA team's own rating
+and show a dash for the opponent's rank and record.
+
+**Stale-data hazard.** 765 teams in D1 still carry the `state_rank` and
+`rating` from the last run that tracked them. Today these never display,
+because both teams must be tracked. For example, Galena (NV) shows rank 15
+from run 27, and Newman (LA) shows 28 from run 47. Once untracked opponents
+appear on the CA list, the API must show their rank only when it was
+refreshed by the serving run or a recent enrichment (G, Phase 4).
+
+### B.5 Are any CA 11-man programs missing from the rankings list?
+
+No rated 11-man program appears to be missing, but one program is
+mis-tagged, and coverage of unlisted schools is partial.
+
+1. **D1 sweep.** D1 has seen 394 California-located schools as opponents of
+   the 1,760 tracked teams nationwide. All but 4 are in the 1,052-team list.
+   Those 4 (Truckee, North Tahoe, South Tahoe, Needles) belong to Nevada's
+   association (NIAA). The Nevada list carries them with stateCode CA and
+   teamSize 11, and the "treat as California" decision covers them.
+2. **Scoreboard sweep (9 dates, 2,601 contests).**
+   - 163 contests had neither team in the list. They involve about 105
+     distinct unlisted CA-located schools, the CA 8-man field (Branson,
+     Laguna Blanca, Hayfork, Trona, Calistoga, Tulelake and others).
+   - 18 contests paired a listed team with an unlisted CA school (0.7% of
+     qualifying games). The listed side is usually bottom-tier (most ranked
+     790 or lower), with exceptions such as Kerman #130 and McFarland #602.
+3. **Payload checks of unlisted CA schools.**
+   - 8 of the 9 checked are teamSize 8 and play in 8-man leagues or
+     divisions, each with its own 8-man ranking: Sierra (Tollhouse), Delta
+     (Clarksburg), Florin, Foresthill, Mira Loma, Encina, Valley
+     (Sacramento), Elsie Allen.
+   - The ninth is the exception. **Central West (Fresno)** is tagged teamSize
+     8, has no league and no ranking, and sits in Central Section
+     **Division V**, an 11-man division. It plays an 11-man schedule: Dos
+     Palos, Washington Union, Roosevelt, Caruthers, Kerman, Madera South,
+     Sanger West, Fresno.
+   - So a school can be missing from the 11-man list because MaxPreps tags
+     it 8-man, not because it is unrated. The chosen crossover rule keeps its
+     roughly 9 games. It excludes a game only when the opponent's payload
+     shows an 8-man league or division.
+4. **Coverage limit.** Only 9 of the roughly 105 unlisted CA schools were
+   checked. Crossover games only arise with schools that play listed teams.
+   On the sampled dates, 11 such schools remain unchecked: East Valley, New
+   Designs University Park, Sherman Oaks CES, TEACH Tech Charter, Valley
+   Oaks Charter, Julian, Maricopa, Borrego Springs, River Springs Charter,
+   Pinewood and South Fork. Most are known 8-man programs.
+   - In production the crossover check turns this into a continuous audit.
+     Every unlisted CA opponent of a listed team is checked once per season,
+     and any one sitting in an 11-man division is logged.
+   - Games between two unlisted schools are 8-man in every case checked. A
+     pair of mis-tagged 11-man schools playing each other would still be
+     invisible, and nothing short of crawling unlisted schools would find it.
+5. **Rank quirk.** South Tahoe appears in Nevada's 79-team list at rank #597.
+   The California list's ranks run 1 to 1,053 with exactly one gap, at 597.
+   MaxPreps ranks South Tahoe inside the California ordering but lists it
+   under Nevada. Displaying list ranks blindly would show "NV #597". Guard:
+   if a rank exceeds the list's totalCount, show a dash or the team's
+   position by rating within that list.
+6. **Cannot be checked cheaply.** The per-section 8-man ranking pages linked
+   from the CA payload return 404 on both the data route and the HTML page.
+7. **Games without a kickoff are invisible.** `parseSchedule` skips any
+   contest whose kickoff is null (TBD). Such a game cannot be bucketed by date
+   and appears only once MaxPreps sets a time. This matters most for
+   newly added and playoff games. Contests with a known date but a T00:00:00
+   time are stored and shown.
+
+### B.6 Other CA data facts relevant to the build
+
+- **Filter fields come free with every CA schedule fetch**
+  (`pageProps.teamContext.data`). In the 18-team sample:
+  - `sectionName`: 18 of 18 teams, with 7 of the 10 CIF sections
+    represented (the rankings footer and the scoreboard list all 10);
+  - `sectionDivisionName`: 13 of 18 (blank for four Central Coast Section
+    teams and one Southern Section team so far this season);
+  - `leagueName`: 18 of 18;
+  - `teamSize`: 18 of 18.
+- **Scheduling mix.** Friday carries about 81% to 86% of CA team-games,
+  Thursday about 10% to 14%, and Saturday most of the rest.
+- **The scoreboard is not a safe primary data source.** It drops most
+  Central Section games on most dates. Its calendar is a good one-request
+  completeness check per date.
+
+## C. Non-CA candidate pool analysis
+
+### C.1 Method
+
+**Truth list.** For each of the 56 season dates with non-CA board games
+(3,262 games), the truth list is the current board's non-CA games, sorted by
+matchup_score (MIN) descending, then kickoff_est, then contest_id, and cut at
+20 on Fridays and 10 on other days. That makes 552 truth slots. 20 dates have
+fewer games than N, including 4 Fridays: Aug 7, Aug 14, Nov 13 and Nov 20.
+Stored matchup_score equals MIN of the two ratings on every row, and no ties
+straddle a cutoff.
+
+**Exactness test.** A pool reproduces a date exactly when every truth game has
+both teams in the pool. Filtering by pool keeps the order, so the pool's top
+N then equals the truth list. Slot recall is the share of truth games whose
+teams are both in the pool.
+
+### C.2 Accuracy versus pool size
+
+| Pool | Non-CA teams | Ranking pages | Exact dates (of 56) | Fridays (of 16) | In-season Fridays (of 11) | Thu+Sat (of 30) | Slot recall |
+|---|---|---|---|---|---|---|---|
+| Top 5 per state | 245 | 53 | 2 | 0 | 0 | 1 | 21.6% |
+| Top 10 per state | 490 | 53 | 3 | 0 | 0 | 1 | 47.8% |
+| Top 15 per state | 730 | 53 | 3 | 0 | 0 | 1 | 63.6% |
+| Top 20 per state | 969 | 53 | 9 | 2 | 1 | 3 | 74.6% |
+| Top 30 per state | 1,449 | 101 | 28 | 9 | 5 | 12 | 90.4% |
+| Top 30, but TX/FL/GA top 50 (*) | 1,509 | 101 | 41 | 16 | 11 | 16 | 95.7% |
+| Today's pool (top 30, TX/FL/GA top 100) | 1,659 | 107 | 56 | 16 | 11 | 30 | 100% |
+| National editorial Top 100 only | 89 | 4 | 1 | 0 | 0 | 0 | 13.4% |
+| Rating >= 75 | 159 | 53 | 0 | 0 | 0 | 0 | 27.9% |
+| Rating >= 70 | 280 | 56 | 7 | 6 | 6 | 0 | 53.1% |
+| Top 300 by rating (floor 69.66) | 300 | 56 | 11 | 9 | 9 | 0 | 55.6% |
+| Rating >= 68 | 334 | 56 | 13 | 11 | 11 | 0 | 58.9% |
+| **Top 350 by rating (floor 66.02)** | **350** | **56** | **13** | **11** | **11** | **0** | **59.6%** |
+| Rating >= 65 | 392 | 56 | 13 | 11 | 11 | 0 | 62.9% |
+| Top 400 by rating (floor 64.65) | 400 | 56 | 14 | 11 | 11 | 1 | 63.4% |
+| Top 450 by rating (floor 63.54) | 450 | 56 | 16 | 11 | 11 | 1 | 67.4% |
+| **Top 500 by rating (floor 62.15)** | **500+** | **59** | **19** | **12** | **11** | **3** | **71.4%** |
+| Rating >= 60 | 542+ | 60 | 19 | 12 | 11 | 3 | 73.4% |
+| Rating >= 55 | 847+ | 74+ | 29 | 12 | 11 | 13 | 84.4% |
+| Rating >= 50 | 1,176+ | 88+ | 39 | 12 | 11 | 21 | 92.0% |
+| Top 5 per state or rating >= 65 | 486 | | 15 | 11 | 11 | 1 | 66.1% |
+| Top 10 per state or rating >= 60 | 762+ | | 25 | 12 | 11 | 8 | 78.8% |
+| Oracle, all dates (hindsight lower bound) | 543 | | 56 | 16 | 11 | 30 | 100% |
+| Oracle, Fridays only | 302 | | 17 | 16 | 11 | 0 | 61.1% |
+
+Notes on the table:
+
+- **Ranking pages** include the 4 national pages.
+- **"+" marks a lower bound.** At floors below about 62.6, some states' counts
+  run past today's cutoffs (OH first, then IL, TX and 18 more), so the true
+  pool is larger. Every pool at 65 or above is exact, because no non-CA
+  state's cutoff team is rated 65 or higher.
+- **(*) "Top 40/50 per state" is not a true per-state cut.** Today's data only
+  goes past #30 in TX, FL and GA, so that row really means "TX/FL/GA deeper,
+  others 30". A literal top 50 in every state would be about 2,409 non-CA
+  teams, and a literal top 100 about 4,809.
+- **The national Top 100 fails** because it is an editorial list of 89 non-CA
+  powers. They rarely play each other midweek, and it covers only 20.5% of
+  in-season Friday slots.
+
+### C.3 Why Fridays are easy and Thursdays and Saturdays are not
+
+- **Fridays.** The 20th-best in-season Friday game scores between 69.37 and
+  72.91. The highest rating any untracked non-CA team can have is 62.61 (OH
+  #30, Austintown-Fitch), because ranks follow ratings with 0 violations
+  across all 1,760 tracked teams. So on in-season Fridays, no game involving
+  an untracked team can reach the top 20. The truth lists are complete
+  against the whole country, not just the current pool, and the Friday
+  oracle needs only 302 teams. Nov 6, a 66-game Friday, is also provably
+  complete (its 20th is 62.88).
+- **Thursdays and Saturdays.** The 10th-best score is at or below 62.61 on 22
+  of 30 dates, and 6 more dates have fewer than 10 games. Even today's
+  1,659-team pool therefore cannot prove its Thursday or Saturday list is the
+  national top 10, because unranked teams could beat it. Reproducing those
+  lists needs the whole current pool, and a truly exact list would need
+  depth past today's cutoffs.
+- **Sun to Wed.** These days have 0 to 8 non-CA board games even today.
+
+The proof has limits. It relies on ranks following ratings below each cutoff,
+it cannot bound Alaska (not scraped) or schools in no state list, and it
+holds for today's ratings only.
+
+### C.4 Recommendation: top 350 non-CA teams by rating, 500 from November 1
+
+This was chosen during Q&A.
+
+- **Reproduces every in-season Friday top 20 exactly**, 11 of 11, with 0 of
+  220 games missed, and those lists are provably complete. The weakest team
+  in any in-season Friday top 20 is rated 69.37 (Archer GA, Sep 25). Today's
+  350th team is at 66.02, a 3.35-point margin. Live ratings also have a
+  natural gap between about 67.2 and 69.1, so the cut is not sitting on a
+  crowded band.
+- **A fixed size rather than a fixed floor.** Ratings drift week to week.
+  Stale August values still in D1 show teams rated 81 to 86 (Liberty Center
+  OH 86.3, Kirtland OH 83.5, Byron IL 81.1) that now rank outside their
+  state's top 30, so they are rated at most 62.6 today. A fixed count keeps
+  the fetch cost constant as the scale moves. Log the implied floor each
+  sweep so drift is visible.
+- **Cost.** 350 schedules plus 52 non-CA ranking pages, against 1,659
+  schedules and 103 non-CA ranking pages today.
+- **What it gives up.** Thursday and Saturday lists keep 89 of 259 truth
+  slots (34%). In-season they show 1 to 7 games, which becomes the "Top
+  games" list. At 500 this rises to 53% of slots.
+- **November.** Widening to 500 (floor 62.15 today) makes Nov 6 exact, for
+  about +150 schedules and +3 ranking pages per sweep. 450 would not be
+  enough: Bentonville West (63.0) and Holy Cross (62.9) sit below its 63.54
+  floor.
+
+### C.5 Top-20 Friday games the recommended pool misses
+
+**In-season Fridays (Aug 21 to Oct 30).** None.
+
+**Fridays outside that window, at 350:**
+
+- **Aug 7** (2-game truth list). Misses both. Hawaii opened early:
+  Campbell at Waipahu (HI #6, 63.0); Farrington (HI #19) at Kamehameha
+  Kapalama (HI #5, 63.5).
+- **Aug 14** (14-game truth list). Misses 10. These are Utah, Nevada and
+  Hawaii openers involving teams rated 38.7 to 65.9, for example Arbor View
+  (NV #3, 65.9) at West (UT #13), and Ridgeline (UT #16) at Morgan (UT #17).
+- **Nov 6** (66 games). Misses 9 of 20 (slots 12 to 20). Each involves one
+  team rated 62.9 to 65.5:
+  - Conway at Bryant (AR #4, 65.5);
+  - North Cobb at Marietta (GA #38, 65.5);
+  - Williams Field (AZ #16, 65.3) at Mesa;
+  - Peachtree Ridge (GA #41, 64.5) at Brookwood;
+  - Parkview (GA #42, 64.5) at North Gwinnett;
+  - Higley (AZ #17, 63.8) at Brophy;
+  - Mount St. Joseph (MD #8, 63.6) at Calvert Hall;
+  - Bentonville West (AR #5, 63.0) at Bentonville;
+  - Holy Cross (LA #17, 62.9) at Brother Martin.
+
+  The November widening to 500 recovers all nine.
+- **Nov 13** (14 games). Misses 13, even at 500: CT and DE regular-season
+  finales between teams rated 28 to 60.
+- **Nov 20** (1 game). Misses Pomperaug (CT #29) at Notre Dame Prep (CT #22).
+
+**What the thin November Fridays mean.** They are thin because playoff
+contests are not scheduled yet. Once brackets post, playoff games between
+strong teams should dominate those lists. That cannot be verified until
+November.
+
+**For comparison: today's shape without TX/FL/GA depth.** Top 30 per state
+misses 9 in-season Friday games, every one involving a TX, FL or GA team
+ranked 31 to 39:
+
+- Hawthorne (FL #34) at Bishop Moore (FL #35), Aug 21;
+- Cedar Park (TX #31) at Midway (TX #32), Sep 11;
+- Lone Star at Melissa (TX #35), Sep 25;
+- Carrollton at Archer (GA #34), Sep 25;
+- Lovejoy (TX #33) at Argyle, Oct 9;
+- North Shore at Summer Creek (TX #34), Oct 9;
+- DeLand at Mainland (FL #36), Oct 23;
+- Pleasant Grove (TX #39) at Carthage, Oct 23;
+- St. Augustine (FL #32) at Mandarin, Oct 30.
+
+That is why a rating-based pool beats a per-state cut.
+
+## D. Delta table
+
+Current values are measured. Proposed values use every decision above, for a
+regular in-season week; November adds about +150 schedules and +3 pages per
+sweep. The per-date board rows use the calendar method (5,206 CA games),
+which is the low side of the season range; the season row uses the midpoint
+of both methods.
+
+| Metric | Current | Proposed | Absolute | Percent |
+|---|---|---|---|---|
+| Tracked teams | 1,760 | 1,406 | -354 | -20.1% |
+| Ranking pages per sweep | 111 | 102 | -9 | -8.1% |
+| Schedule fetches per sweep | 1,760 | 1,406 | -354 | -20.1% |
+| Out-of-state enrichment per sweep | 0 | about 25 (5 to 55) | about +25 | new |
+| Requests per full sweep | 1,872 | about 1,535 | about -337 | about -18.0% |
+| Full sweep drain | 9 ticks, 7.7 min | about 10 ticks (6.3 min of fetching plus added phases), about 9 to 10 min | about +1 tick | about +5% to +30% |
+| Full sweeps per week | 3 | 3 | 0 | 0% |
+| Daily patches per week | 7 | 7 | 0 | 0% |
+| Median daily patch | 675 | about 80 to 90 (only Wed, Fri and Sat are large, at about 700 to 1,070) | about -590 | about -87% |
+| Peak daily patch | 1,608 | about 1,070 | about -540 | about -33% |
+| Thursday 14 UTC patch | 693.5 median, 862 max | near zero with the freshness skip | about -690 | about -99% |
+| Thursday look-ahead set (before the skip) | 693.5 median | about 760 to 1,065 teams | about +70 to +370 | about +10% to +54% |
+| Patch pages per week | 4,617 to 5,714 (mean 5,338) | about 2,300 to 3,250 | about -2,560 at the midpoint | about -48% |
+| Requests per week | 10,240 to 11,337 (mean 10,961) | about 6,900 to 7,900 | about -3,560 at the midpoint | about -32% |
+| Board games per regular season | 3,554 | about 5,600 (about 5,250 CA + 340 national) | about +2,040 | about +57% |
+| Board games, all Fridays | 2,910 over 16 dates (mean 181.9) | about 4,680 over 14 dates (mean 334) | about +1,770 | about +61% |
+| Board games, in-season Friday mean | 254.9 | about 408 | about +153 | about +60% |
+| Board games, peak Friday | 334 | about 455 | about +121 | about +36% |
+| Board games, non-Fridays | 644 over 40 dates (mean 16.1) | about 870 over 34 dates (mean 25.6) | about +225 | about +35% |
+| Thursday mean (dates with games) | 21.0 | about 40 (in-season about 49) | about +19 | about +90% |
+| Saturday mean (dates with games) | 20.5 | about 24 (in-season about 26) | about +3 | about +15% |
+| National-scope games per season | 3,554 (the whole board) | 340 (246 on Fridays, 94 on other days) | about -3,210 | about -90% |
+| D1 teams rows | 7,845 | about 8,550 | about +700 | about +9% |
+| D1 games rows (end of regular season) | 18,195 | about 22,600 | about +4,400 | about +24% |
+| D1 size | 11.6 MB | about 13.7 MB | about +2.1 MB | about +18% |
+| D1 rows written per full sweep (base rows, excluding index rows) | about 66,600 | about 55,000 | about -11,600 | about -18% |
+
+## E. Operational impact
+
+### E.1 Throughput model
+
+Every tick claims at most 250 queue items (`BATCH_LIMIT`) and fetches them
+through the Fetcher DO with 6 workers. Run 68 shows a 250-item batch settling
+in under about 28 s, even with a second overlapping invocation. Throughput is
+therefore bounded by cron cadence (one tick per minute, so about 243 to 250
+items per minute observed), not by the DO or MaxPreps latency. Each two-hour
+window has about 120 ticks, or about 30,000 items of capacity.
+
+Cron jitter is real: recent patches start at 14:01 to 14:03 UTC, and run 68
+had two invocations 19 ms apart. The claim-ownership fences in `engine.ts`
+already handle that overlap.
+
+### E.2 Can each window drain?
+
+| Window (UTC) | Current load | Proposed load | Ticks needed (proposed) | Ticks spare of about 120 |
+|---|---|---|---|---|
+| MON 3-4 (Sun night ET) | 1,872 | about 1,535 (1,690 in November) | about 10 (7 fetch ticks plus about 3 phase boundaries) | about 110 |
+| THU 9-10 (Thu 5am ET) | 1,872 | same | same | about 110 |
+| FRI 3-4 (Thu 11pm ET) | 1,872 | same | same | about 110 |
+| Daily 14-15 | 21 to 1,608 | near 0 to about 1,070; worst case about 1,270 if the skip rules are ever disabled | at most 6 | about 114 |
+
+Every window drains with more than 100 ticks to spare, and none needs a batch
+size change.
+
+The new run phases each cost a tick boundary: adaptive ranking pages,
+out-of-state enrichment, and rating pages for enriched opponents. So a full
+sweep takes about 10 ticks instead of 9. The THU 9-10 sweep finishes by about
+09:12, long before the 14 UTC patch.
+
+### E.3 Daily patch look-ahead with all CA teams playing Friday
+
+**How it was simulated.** The patch seeding rule in `engine.ts` was
+re-implemented; the rebuild reproduces run 68 exactly. It then ran against
+the proposed board:
+
+- every CA game is visible;
+- the national list shows its displayed top N;
+- CA team sets for the week of Sep 21 come from the actual scoreboards;
+- the heavy week uses Oct 22 to 24 volumes (Thu about 46, Fri about 435, Sat
+  about 22 CA games).
+
+Figures are pages (teams). "Lean" means records only for displayed
+games, "6h skip" means skipping teams a full sweep fetched within 6 hours, and
+"record skip" means skipping a record refresh when the team was already
+refreshed after its game (kickoff plus about 6 hours).
+
+| Patch day | Light week, all decisions | Heavy week, all decisions | Heavy week, lean + 6h skip only | Heavy week, current rule | Current median |
+|---|---|---|---|---|---|
+| Monday | about 10 | about 10 | about 50 | about 60 | 72 |
+| Tuesday | about 45 | about 90 | about 90 | about 90 | 63 |
+| Wednesday | about 705 | about 1,020 | about 1,020 | about 1,010 | 654 |
+| **Thursday** | **about 10 (look-ahead set about 760)** | **about 10 (look-ahead set about 1,065)** | **about 10** | **about 1,065** | **693.5** |
+| Friday | about 760 | about 1,070 | about 1,070 | about 1,080 | 748 |
+| Saturday | about 720 | about 960 | about 1,050 | about 1,270 | 1,536 |
+| Sunday | about 80 | about 90 | about 960 | about 1,170 | 1,379 |
+| Week | about 2,330 | about 3,250 | about 4,250 | about 5,745 | 5,338 (mean) |
+
+**Thursday 14 UTC.** With all CA teams playing Friday, the look-ahead covers
+ET Thursday, Friday and Saturday. In a heavy week that is about 1,000 CA-side
+teams (every CA team with a game those days plus their out-of-state
+opponents) and about 66 national teams: about 1,065 in total, against 693.5
+median and 862 max today. The THU 9 UTC full sweep fetched all of them 5
+hours earlier, so the 6-hour freshness skip leaves only a handful: new
+opponents, or anything that sweep failed on. If the Thursday sweep ever fails,
+the skip does not apply and the patch fetches the full 1,065. That drains in
+about 5 ticks, so the window has room for this fallback.
+
+**Where the remaining patch volume sits.**
+
+- **Wednesday and Friday** carry the look-ahead ghost check for every CA
+  Friday game. Wednesday is the first check after the Monday sweep, and
+  Friday re-checks on game day.
+- **Saturday** is the first record refresh for Friday players.
+- **Sunday and Monday** nearly vanish: Friday and Saturday players were
+  already refreshed after their games.
+- **Record-skip threshold.** The threshold must be about kickoff plus 6
+  hours, not 12 (the figure first floated in Q&A). A 7:30 PM PT Friday
+  kickoff is 02:30 UTC Saturday, and the Saturday patch runs at about 14:01
+  UTC, 11.5 hours later. A 12-hour rule would never skip those teams on
+  Sunday.
+- **Late score corrections** made after the Saturday refresh wait for the
+  MON 3 UTC sweep.
+
+### E.4 D1 growth
+
+**Rows.**
+
+- **Games.** About +4,400 rows for the rest of this season: CA contests not
+  yet stored, since D1 already holds the roughly 1,000 involving CA-list
+  teams. Playoffs will add several hundred more. The table ends the regular
+  season at about 22,600 rows.
+- **Teams.** About +700 rows: 662 CA list schools not yet in D1, plus about
+  25 to 40 unlisted and out-of-state opponents. That makes about 8,550.
+- **No cleanup needed.** The board filters by run, so no pruning is
+  required. Rows of non-CA teams that leave the pool simply stop advancing
+  last_seen_run.
+- **Queue.** The queue peaks at about 1,550 rows during a sweep, against
+  1,871 today.
+
+**Size.** At a measured 421 bytes per games row and 364 bytes per teams row
+(indexes included), the database grows about +2.1 MB, to about 13.7 MB. The
+D1 limit is 10 GB per database, and 5 GB of account storage is included on
+Workers Paid.
+
+**Writes per sweep, counted from today's data:**
+
+| Write | Rows today |
+|---|---|
+| Game upserts (9.4 per payload) | 16,529 |
+| Team-seen upserts (10.4 per payload) | 18,217 |
+| Record updates | 1,760 |
+| Ranking upserts | 1,860 |
+| Queue writes (4 per item) | 7,484 |
+| Finalize matchup_score updates | 12,962 |
+| natl_rank resets | 7,745 |
+| **Total (base rows)** | **about 66,600** |
+
+That is about 107,000 counting index rows. The proposal comes to about
+55,000 base rows (about 89,000 with indexes), about -18%. The resets touch
+every team with an old natl_run, even ones already NULL; a `WHERE natl_rank
+IS NOT NULL` guard would save about 7,700 writes per sweep.
+
+Monthly totals sit far inside Workers Paid's included 50 million rows written
+and 25 billion rows read. D1 reported 113,804 rows written and 3.9 million
+read in the last 24 hours.
+
+### E.5 Platform limits
+
+Checked against Cloudflare's docs on 2026-09-25:
+
+| Limit | Value | Proposed use per tick |
+|---|---|---|
+| Subrequests per invocation (Workers Paid default) | 10,000 | about 250 DO fetches plus about 140 D1 batch calls |
+| CPU time per invocation | 30 s by default; configurable up to 5 min, and up to 15 min for Cron Trigger invocations | small: the work is I/O-bound (a batch takes under 30 s of wall time), mostly JSON parsing of about 250 payloads |
+| Durable Object soft limit | about 1,000 requests/s | about 9 to 17 requests/s at the burst peak |
+| D1 database size | 10 GB | about 14 MB |
+
+None of these binds. The batch size stays at 250, so per-tick work is
+unchanged. Only the number of ticks per window changes, and every window has
+more than 100 spare.
+
+### E.6 MaxPreps blocking risk
+
+- **Volume goes down.** The proposal makes about 32% fewer requests a week
+  and about 18% fewer per sweep.
+- **Burst shape is unchanged.** It is still 6 concurrent fetches per tick,
+  with occasional overlapping ticks. The observed burst peak was about 16.5
+  req/s for under 30 s.
+- **Routes are the same.** Rankings data routes, team schedule data routes,
+  and buildId HTML are all in use today. The scoreboard, game pages and the
+  8-man division pages used for this report are not needed in production.
+- **The new traffic pattern is concentrated CA fetching.** About 700 to
+  1,070 CA schedule fetches go out on Wednesday, Friday and Saturday
+  mornings, plus the three sweeps. Each is a few minutes of 250-per-minute
+  bursts.
+- **Residual risk: one egress location.** Every request leaves from a single
+  Fetcher DO pinned with `locationHint: "enam"`. MaxPreps already 403s other
+  Cloudflare egress (2026-08-11/12). If it ever rate-limits that location,
+  the whole crawl fails together.
+- **Residual risk: no backoff on 403/429.** Failed items simply retry up to 3
+  times, which burns requests against a server that is refusing them. G,
+  Phase 3, adds a circuit breaker.
+- **Mitigations that already exist:** failed runs keep the previous board,
+  and buildId recovery handles MaxPreps deploys.
+
+### E.7 Ranking freshness on Thursdays
+
+The THU 9-10 UTC sweep reads rankings before MaxPreps' Thursday publish. The
+live CA list's lastUpdated reads 2026-09-24T09:16. Run 65 (Thursday 09:01
+UTC) stored four CA teams that the FRI 3 UTC run 67 then dropped past #100:
+
+| Team | Rank in run 65 | Rank today |
+|---|---|---|
+| Villa Park | #77 | #101 |
+| Simi Valley | #86 | #109 |
+| Carson | #99 | #123 |
+| Laguna Beach | #95 | #107 |
+
+The cron comment already expects the Friday sweep to catch "Thursday's
+rankings rerun". The consequence for the CA list is small: Thursday-night
+games sort by the previous publish's ratings for about 18 hours. If that
+matters, the THU window can start at 10 UTC instead of 9, still well before
+Thursday games. Either change the cron or accept it; flagged, not decided.
+
+## F. Frontend implications (options only)
+
+Chosen baseline: **two tabs, California and National**, with California as
+the default.
+
+**Tab bar and date strip**
+
+1. Date strip counts follow the active tab. Alternative: show both counts
+   stacked, as "CA 388 / N 20".
+2. "Today" is the Pacific date, and kickoffs display in PT, as "Fri 7:00 PM
+   PT". A national game in the East then reads "Fri 4:00 PM PT". Consider a
+   small local-time hint on national cards.
+3. Persist the active tab, date and filters in the URL
+   (`?tab=ca&date=2026-10-23&section=southern`) so a slate can be shared.
+
+**California tab (about 390 games on a typical Friday, 40 to 50 on Thursday,
+about 25 on Saturday)**
+
+1. **Density.**
+   - (a) Today's card layout: about 110 px each, which is a long scroll at
+     400 cards.
+   - (b) Compact two-line rows: away/home names, records, ranks, kickoff and
+     average badge. About 3 times denser.
+   - (c) A featured block of the top 10 by average in cards, then compact
+     rows for the rest.
+2. **Grouping.** (a) One flat list sorted by average rating. (b) Section
+   headers when "All sections" is selected, sorted by average within each.
+   (c) Group by kickoff hour.
+3. **Filters (all chosen).**
+   - Section chips replace today's state chips: 10 CIF sections plus
+     "NIAA", with counts.
+   - A division select scoped to the chosen section. Division is blank for
+     some teams early in the season (all Central Coast Section teams in the
+     sample), so include an "Unassigned" bucket.
+   - A league select scoped to the section.
+   - A type-ahead team search that matches either side and jumps to or
+     highlights the game.
+   - Everything filters client side. At most about 460 rows per date with
+     joined team fields is a small payload.
+4. **Badges.**
+   - An "OOS" tag on out-of-state opponents, with their state rank shown as
+     "#57 NV".
+   - An "NIAA" tag for the four Nevada-association schools.
+   - The average rating as the sort badge, with the MIN available on hover
+     or in a detail view.
+5. **Rendering.** Render the first 60 to 100 rows and add "show more", or use
+   `content-visibility: auto` on rows. Mascot images are already lazy-loaded.
+6. **Empty states.** Distinguish "no CA games on this date" from "filters hid
+   everything".
+
+**National tab (20 or fewer)**
+
+1. A numbered list, 1 to 20, labelled "Top games". Mon-Wed and most Thursday
+   or Saturday dates show 0 to 7 entries. Consider a one-line note such as
+   "Only games between the nation's top 350 rated teams outside California
+   qualify."
+2. State chips are not needed for 20 rows. A small state tag on each card is
+   enough.
+3. The MIN matchup score badge stays as today.
+
+**Shared**
+
+1. Keep the "state rank / national rank" line with a dash when absent.
+   Guard stale and bogus ranks (B.4 stale data, B.5 item 5).
+2. Optional helpers for the Instagram workflow, out of scope unless wanted:
+   copy a game line as text, or export the day's top N as an image.
+
+## G. Phased implementation plan (not implemented)
+
+Every remote step is gated: nothing is deployed, migrated, or written remotely
+without explicit approval, and remote D1 changes are shown as exact SQL with a
+SELECT preview first. All product decisions are captured above; no open
+decisions remain.
+
+**Phase 1: parsers and config (pure code, fixture-tested, no behavior
+change).**
+
+- Rankings rows: keep `stateCode` (physical state) and `teamSize`.
+- Rankings cutoff and pages: drop `CUTOFF_OVERRIDES.ca = 100` and take every
+  row of every page, with pages computed from the list's `totalCount` (1,052
+  today, 43 pages).
+  - Do not use a rank cutoff equal to totalCount. The list's ranks run to
+    1,053 because rank 597 is missing (South Tahoe), so `rank > cutoff` would
+    silently drop the last team.
+- Schedule payloads: parse `teamContext.data` (sectionName,
+  sectionDivisionName, stateDivisionName, leagueName, teamSize) and
+  `teamContext.rankingsData` (type 1 = state rank) for enrichment and
+  crossover checks.
+- Filters:
+  - placeholder opponents ("Tournament Opponent", "Varsity Opponent", "Non
+    Varsity Opponent", empty school id or state);
+  - kickoffs outside the season window, since `KICKOFF_RE` accepts
+    1900-01-01 placeholders and 2025 contests today.
+- Rank sanity guard for the South Tahoe case: a rank above totalCount is not
+  displayed.
+- Timezone fallback: `tzForVenue` falls back to America/New_York for unknown
+  home states (placeholder, foreign, blank). A CA-area game would then be 3
+  hours off. Fall back to the CA team's own zone instead.
+- TBD kickoffs: contests with a null kickoff stay skipped, since they cannot
+  be dated. Log a per-run count of skipped CA contests, so playoff games
+  waiting on a time are visible.
+- New fixtures:
+  - a CA rankings page and NV page 4 (the #597 row);
+  - a CA team payload with section, division and league;
+  - an 8-man payload (Sierra);
+  - Central West (8-man tag, 11-man division).
+
+**Phase 2: schema migration 0003. NEEDS APPROVAL before remote apply.**
+
+Proposed, all additive:
+
+- `teams`:
+  - `home_state TEXT` (physical state);
+  - `section TEXT`, `section_division TEXT`, `league TEXT`;
+  - `team_size INTEGER`;
+  - `natl_pool_run INTEGER` (top-N pool membership);
+  - `enriched_at TEXT` (out-of-state rank, record and rating harvest);
+  - `size_checked_at TEXT` (the per-season crossover check cache).
+- `games`:
+  - `is_ca INTEGER`;
+  - `avg_score REAL`;
+  - index `(date_local, is_ca)`.
+- `runs.notes` keeps each sweep's pool size and implied floor.
+- Applied locally first, then remotely only after approval. It is additive
+  ALTER TABLE and CREATE INDEX, with no data rewrite.
+
+**Phase 3: engine.**
+
+1. **Seed.** 43 CA pages (read totalCount from page 1 so growth is
+   automatic), 4 NV pages, page 1 for the other 49 non-CA slugs, and 4
+   national pages.
+2. **Adaptive ranking round.** Compute the provisional Nth non-CA rating
+   (N = 350, or 500 from November 1, as a config constant) and enqueue the
+   next page for any state whose last fetched row is still above it. Today
+   that is TX, FL and GA; TX and FL need two extra pages in November. Repeat
+   until stable.
+3. **Scopes.**
+   - CA scope: any rankings row with stateCode CA, from any list, which picks
+     up the NIAA four automatically.
+   - National pool: the top N non-CA by rating.
+4. **Schedules.** Enqueue one per CA-scope and pool team.
+5. **Enrichment phase.**
+   - Out-of-state opponents of CA games dated ET-today minus 7 onward that
+     are in neither scope and not enriched in the last 6 days: one schedule
+     fetch each (state rank, record, league), then one ranking page per
+     missing (state, page) for the rating.
+   - Unlisted CA-school opponents of listed teams, not yet checked this
+     season: one schedule fetch. The game is excluded only if the league or
+     section division says 8 Man. Log any unlisted school sitting in an
+     11-man division; this is the continuous missing-program audit.
+6. **Finalize.**
+   - Compute `matchup_score` (MIN, national), `avg_score` (CA), and `is_ca`
+     with the crossover rule applied.
+   - Null `state_rank` and `rating` for teams neither tracked nor enriched by
+     this run, or gate display in the API (Phase 4).
+   - Add `WHERE natl_rank IS NOT NULL` to the natl reset.
+   - Keep the existing active-status fences.
+7. **Replace `TRACKED_FLOOR = 1500`.** The proposed sweep tracks 1,406, so
+   the first run would fail today's floor. Replace it with two floors: CA
+   scope at least 1,000 and national pool at least 0.9 x N.
+8. **Circuit breaker.** If a batch sees more than a few 403 or 429
+   responses, stop claiming for the rest of the window instead of burning
+   retries. The failed run keeps the previous board, as today.
+
+**Phase 4: API.**
+
+- `/api/games?date=&scope=ca|natl`:
+  - CA: every `is_ca` game, sorted by `avg_score` descending then kickoff,
+    with section, division, league and home_state on each team.
+  - National: non-CA games with both teams in the pool, sorted by MIN
+    descending, cut at 20 on Fridays and 10 otherwise.
+- **Visibility join change.** The CA scope must NOT require both teams
+  tracked. The current join (`th.tracked_run >= run AND ta.tracked_run >=
+  run`) would silently hide every CA game against an untracked out-of-state
+  opponent (5% to 6% of CA games in August). It needs one CA-scope side, the
+  other side existing in teams, and the stale-rank guard on the opponent.
+- `/api/dates` returns per-scope counts.
+- The default date becomes today in Pacific time (`todayPt`), replacing
+  `todayEt`, in both the API and the frontend. Kickoffs are formatted in
+  America/Los_Angeles from the stored ET ISO time; no new column is needed.
+- `last_seen_run >=` and `hidden_at` semantics stay unchanged.
+
+**Phase 5: frontend.** Tabs, filters, compact rows and badges as chosen in F.
+
+**Phase 6: patch path.**
+
+- Look-ahead covers all CA games plus the displayed national lists, with a
+  small margin below the national cutoff (top N + 10) so a hidden ghost is
+  replaced by a checked game.
+- The look-ahead UNION has the same both-tracked join as the API, and needs
+  the same change, or games against out-of-state opponents are never
+  ghost-swept.
+- Records: displayed games only.
+- Skip teams whose schedule a full run fetched within the last 6 hours.
+- Skip a record refresh when the team's record was already refreshed later
+  than its game's kickoff plus about 6 hours. `teams.updated_at` already
+  records the refresh time.
+- Patch day windows can stay ET: at 14 UTC the ET and PT dates are the same
+  day.
+- Keep both patch invariants: never reach 'done', and only stamp hidden_at.
+
+**Phase 7: rehearsal and rollout.**
+
+1. Full local run with `wrangler dev` against live MaxPreps (about 1,550
+   requests). NEEDS APPROVAL, since it is a live crawl.
+2. Deploy. NEEDS APPROVAL.
+3. First production run seeded manually via `/admin/run`.
+4. Compare the board against this report (for example, Friday CA count
+   against the scoreboard calendar times 0.934), then watch the first
+   Sunday-night, Thursday-5am, Thursday-night and daily windows.
+
+**Phase 8: docs.**
+
+- README: correct the stale "~5,600 per week", "~3 req/s" and "~1,750
+  teams", and document the two scopes, the pool size and the patch rules.
+- engine.ts: correct the stale "a few hundred pages at most" patch comment
+  (patches reach 1,608 today).
+- RECON addendum, covering the facts found here:
+  - teamSize and stateCode on rankings rows;
+  - the teamContext filter fields;
+  - the NV #597 and CA rank-597 gap;
+  - the scoreboard's Central Section gap and its complete calendar;
+  - the 8-man division pages that return 404;
+  - Central West's tagging.
+
+## Appendix
+
+### Data quality findings (current production data)
+
+These are independent of the pivot and worth fixing anyway.
+
+- **Junk-dated rows.** 13 board-visible rows sit on junk dates and the API
+  serves them if asked for those dates:
+  - 1900-01-01: Green Valley at Foothill, NV;
+  - 12 rows dated 2025: Shanley and Oak Grove Lutheran ND, and Poultney VT.
+  - Across all live rows there are 24 such rows.
+- **Placeholder opponents.** 16 live rows have an empty home or away id, and
+  placeholder teams ("Tournament Opponent" and similar) exist in teams. They
+  never reach today's board because they are untracked. A one-side-tracked
+  CA rule would let them through without a filter.
+- **Missing team rows.** 20 games rows reference a school_id with no teams
+  row.
+- **TBD kickoffs.** 5 board games have a T00:00:00 kickoff.
+- **Possible duplicate bookings.** Same-team same-date double bookings exist
+  in NH: Gilford and Monadnock on Oct 10, Somersworth on Oct 30.
+- **`games.status` never reads Final.** Past games read "Unknown" and future
+  games "Pregame", so status cannot separate played from upcoming games.
+- **Stale ranks.** 765 untracked teams keep a stale `state_rank` and
+  `rating`. Finalize nulls `natl_rank` but never these.
+- **Hidden rows.** None of the 157 hidden rows is on the current board. The
+  ghost sweep is working and nothing is waiting on a full sweep to age off.
+- **No retention.** 5,233 of 18,195 games rows are no longer re-seen by the
+  serving run, including 2,841 future-dated ones: moved, deleted, or from
+  teams that left the tracked set. They never display, but nothing prunes
+  them. Harmless at this size; pruning would be a remote DELETE needing
+  approval.
+- **Wasted finalize writes.** The finalize natl_rank reset rewrites about
+  7,700 rows per sweep that are already NULL.
+
+### Live request ledger (2026-09-25, 19:20:58 to 19:44:48 UTC, minimum gap 1.1 s)
+
+| Purpose | Requests | Status |
+|---|---|---|
+| CA rankings HTML (buildId) | 1 | 200 |
+| CA rankings data pages 1 to 43 | 43 | 200 |
+| CA scoreboard HTML (Aug 21, Aug 28, Sep 4, Sep 11, Sep 18, Sep 24, Sep 25, Sep 26, Oct 30) | 9 | 200 |
+| 8-man division rankings (data route, then HTML) | 2 | 404 |
+| Game pages, used only to find team links | 6 | 200 |
+| Team schedule payloads: 18-team stratified CA sample, 9 unlisted CA schools, 1 NV opponent | 28 | 200 |
+| NV rankings data pages 1 to 4 | 4 | 200 |
+| **Total** | **93** | |
