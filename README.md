@@ -134,18 +134,27 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   the feed; the first-listed team supplies the venue and timezone. Off-site
   venues that MaxPreps assigns a home team (e.g. Cotton Bowl) are NOT
   flagged neutral.
-- Skipped contests: TBD kickoffs (null), non-Game types, and contests whose
-  ContestState contains Deleted or Canceled, matched case-insensitively on
-  the raw string (soft-removed ghost games keep team data and a kickoff but
-  their game pages 404). Skips are routine (most schedules carry at least
-  one), so each tick logs their aggregate count and reports it as deadSkips
-  in the tick report; the bounded anomaly log window stays reserved for
-  payload drift.
+- Skipped contests: contests whose ContestState contains Deleted or
+  Canceled, matched case-insensitively on the raw string (soft-removed ghost
+  games keep team data and a kickoff but their game pages 404). Skips are
+  routine (most schedules carry at least one), so each tick logs their
+  aggregate count and reports it as deadSkips in the tick report; the
+  bounded anomaly log window stays reserved for payload drift, which
+  includes non-Game contest types. Undated contests are counted the same way: tbaSkips for
+  MaxPreps' 1900-01-01 "Date is TBA" kickoff and tbdSkips for a null one
+  (not yet observed). They cannot be bucketed on a day, so a game appears
+  once MaxPreps dates it. A non-null kickoff that fails the format check is
+  still logged as an anomaly.
+- Unknown venue locations: when the home team's state and zip are blank or
+  foreign, the venue timezone falls back to the schedule owner's own zone
+  if it hosts, then the away team's, then the owner's, and Eastern only
+  when none is known.
 - Junk contests: kickoffs dated outside the season window (August 1 through
   January 31, keyed on the run's ET start date and rolling to the upcoming
-  season each February 1) are skipped as dateSkips. That covers 1900-01-01
-  "Date is TBA" placeholders, prior-season contests that a few team pages
-  still serve, and stray summer dates. Contests against a stand-in opponent
+  season each February 1) are skipped as dateSkips. That covers
+  prior-season contests that a few team pages still serve and stray summer
+  dates (1900-01-01 "Date is TBA" contests are counted as tbaSkips
+  instead). Contests against a stand-in opponent
   ("Tournament Opponent", "Varsity Opponent", "Non Varsity Opponent") or an
   empty one (no id, an all-zero id, or no name) are skipped as
   placeholderSkips, and the stand-in gets no teams row. Both counts sit next

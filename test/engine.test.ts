@@ -1072,7 +1072,10 @@ describe("full sweep junk filters and the natl_rank reset", () => {
     expect(report.state).toBe("done");
     expect(report.processed).toBe(3);
     expect(report.deadSkips).toBe(2);
-    expect(report.dateSkips).toBe(1);
+    // Vista del Lago's 1900-01-01 "Date is TBA" contest is undated, not junk.
+    expect(report.dateSkips).toBe(0);
+    expect(report.tbaSkips).toBe(1);
+    expect(report.tbdSkips).toBe(0);
     expect(report.placeholderSkips).toBe(2);
 
     const stamped = f.db
@@ -1125,6 +1128,33 @@ describe("full sweep junk filters and the natl_rank reset", () => {
     expect(seen("gOct")).toBe(2);
     expect(seen("gJan")).toBe(2);
     expect(seen("gNext")).toBeUndefined();
+  });
+
+  it("counts null-kickoff (TBD) contests per tick and stores none of them", async () => {
+    const f = seedBase();
+    f.db
+      .prepare(
+        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued) VALUES (2, ?, 'active', ?, 1)",
+      )
+      .run(new Date().toISOString(), BID);
+    f.db
+      .prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'sched', ?, ?)")
+      .run(schedUrl("ng1"), JSON.stringify({ schoolId: "ng1", name: "Team ng1" }));
+    const tbd = contestTuple("gTbd", "ng1", "gr1", "2026-11-13T19:00:00");
+    tbd[11] = null;
+    const schedules = baseSchedules(f);
+    schedules[schedUrl("ng1")] = schedulePayload("9-0", [
+      tbd,
+      contestTuple("gDated", "gr1", "ng1", "2026-10-02T19:00:00"),
+    ]);
+
+    const report = await tick(makeEnv(f.db, makeRoutes(schedules)), "admin");
+    expect(report.state).toBe("done");
+    expect(report.tbdSkips).toBe(1);
+    expect(f.db.prepare("SELECT 1 FROM games WHERE contest_id='gTbd'").get()).toBeUndefined();
+    expect(f.db.prepare("SELECT last_seen_run FROM games WHERE contest_id='gDated'").get()).toEqual({
+      last_seen_run: 2,
+    });
   });
 
   it("finalize nulls stale national ranks without rewriting rows already NULL", async () => {

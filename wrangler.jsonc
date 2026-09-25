@@ -8,7 +8,8 @@
     // ranking processing (they drift one hour earlier ET after DST ends,
     // which is acceptable):
     //   MON 3-4 UTC = Sun ~11pm ET, digests the weekend
-    //   THU 9-10 UTC = Thu ~5am ET, schedule freshness before Thursday games
+    //   THU 11-12 UTC = Thu ~7am ET, after MaxPreps' Thursday rankings
+    //     publish (with DST margin); schedule freshness before Thursday games
     //   FRI 3-4 UTC = Thu ~11pm ET, catches Thursday's rankings rerun
     // plus one daily patch window (routed to patchTick by exact event.cron
     // match against PATCH_CRON in src/engine.ts; keep the two strings

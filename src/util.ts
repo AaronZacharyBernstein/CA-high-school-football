@@ -89,14 +89,28 @@ export const ZIP3_TZ: Record<string, string> = {
   "838": "America/Los_Angeles",
 };
 
-export function tzForVenue(state: string | null | undefined, zip?: string | null): string {
-  const zip3 = zip?.match(/^(\d{3})/)?.[1];
+// The zone for a US location, or null when neither the zip3 overrides nor
+// the state table knows it (blank, placeholder, or foreign states).
+export function knownZone(state: string | null | undefined, zip?: string | null): string | null {
+  // Tuple values are untyped payload data, so guard the string methods.
+  const zip3 = typeof zip === "string" ? /^(\d{3})/.exec(zip)?.[1] : undefined;
   if (zip3 && ZIP3_TZ[zip3]) return ZIP3_TZ[zip3];
-  if (state) {
-    const zone = STATE_TZ[state.toUpperCase()];
+  if (typeof state === "string") {
+    const zone = STATE_TZ[state.trim().toUpperCase()];
     if (zone) return zone;
   }
-  return ET_ZONE;
+  return null;
+}
+
+// Callers that know a better guess than Eastern for an unknown venue supply
+// it as the fallback (the schedule parser resolves the away team's location
+// and falls back to the page owner's zone).
+export function tzForVenue(
+  state: string | null | undefined,
+  zip?: string | null,
+  fallback: string = ET_ZONE,
+): string {
+  return knownZone(state, zip) ?? fallback;
 }
 
 const dtfCache = new Map<string, Intl.DateTimeFormat>();

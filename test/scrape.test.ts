@@ -4,21 +4,31 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   BUILD_ID_SOURCE_URL,
+  FULL_LIST_SLUGS,
+  NATL_POOL_SIZE,
+  NATL_POOL_SIZE_LATE,
   STATE_SLUGS,
   buildIdSourceUrl,
   cityFromFormattedName,
   cutoffFor,
   extractBuildId,
+  isEightManProgram,
+  isForeignOrderRank,
+  natlPoolSize,
   natlRankingsUrl,
   pagesFor,
+  pagesForTotal,
   parseNatlRankings,
+  parseRankingsList,
   parseSchedule,
   parseStateRankings,
   rankingQueueItems,
   scheduleUrl,
   seasonWindow,
   stateRankingsUrl,
+  type TeamContext,
 } from "../src/scrape";
+import { toEtIso } from "../src/util";
 
 const FIXTURES_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "fixtures");
 
@@ -338,16 +348,34 @@ describe("parseSchedule", () => {
     expect(parsed.anomalies.some((a) => a.includes("neutral"))).toBe(true);
   });
 
-  it("skips TBD kickoffs and non-Game contest types with anomalies", () => {
+  it("counts null (TBD) kickoffs apart from anomalies and flags malformed ones and non-Game types", () => {
     const payload = structuredClone(fixture("schedule-tx.json")) as {
       pageProps: { contests: unknown[][] };
     };
-    payload.pageProps.contests[0][11] = null; // TBD kickoff
-    payload.pageProps.contests[1][21] = "Scrimmage"; // non-Game
+    const live = payload.pageProps.contests.filter((c) => !/deleted/i.test(String(c[28])));
+    live[0][11] = null; // TBD kickoff: routine, counted
+    live[1][21] = "Scrimmage"; // non-Game
+    live[2][11] = "TBD"; // non-null but unparseable: payload drift
     const parsed = parseSchedule(payload, SEASON);
-    expect(parsed.games).toHaveLength(8);
-    expect(parsed.anomalies.some((a) => a.includes("TBD"))).toBe(true);
+    expect(parsed.games).toHaveLength(7);
+    expect(parsed.tbdSkips).toEqual([live[0][1]]);
+    expect(parsed.anomalies).toHaveLength(2);
     expect(parsed.anomalies.some((a) => a.includes("Scrimmage"))).toBe(true);
+    expect(parsed.anomalies.some((a) => a.includes(`${live[2][1]}: malformed kickoff`))).toBe(true);
+    expect(parsed.anomalies.some((a) => a.includes(String(live[0][1])))).toBe(false);
+  });
+
+  it("counts a TBD contest once, before the date and placeholder checks", () => {
+    const payload = structuredClone(fixture("schedule-tx.json")) as {
+      pageProps: { contests: unknown[][] };
+    };
+    const c = payload.pageProps.contests.find((x) => !/deleted/i.test(String(x[28])))!;
+    c[11] = null;
+    (c[0] as unknown[][])[0][14] = "Tournament Opponent";
+    const parsed = parseSchedule(payload, SEASON);
+    expect(parsed.tbdSkips).toEqual([c[1]]);
+    expect(parsed.placeholderSkips).toEqual([]);
+    expect(parsed.dateSkips).toEqual([]);
   });
 
   it("counts deleted-contest skips separately and keeps anomalies empty on the untouched fixtures", () => {
@@ -518,8 +546,9 @@ describe("junk-date and placeholder-opponent filters on the live 2026-09-25 CA f
   const VARSITY_OPP_SCHOOL = "23bae8a4-95f3-4f43-99bb-9c0a28566b66";
   const NULL_OPP = "f2a4f47c-af4e-4166-afd8-5a38bec20949";
 
-  it("skips Vista del Lago's 1900-01-01 'Date is TBA' contest and keeps the real Oct 2 Liberty game", () => {
-    expect(vdl.dateSkips).toEqual([TBA]);
+  it("counts Vista del Lago's 1900-01-01 'Date is TBA' contest as undated and keeps the real Oct 2 Liberty game", () => {
+    expect(vdl.tbaSkips).toEqual([TBA]);
+    expect(vdl.dateSkips).toEqual([]);
     expect(vdl.placeholderSkips).toEqual([]);
     expect(vdl.anomalies).toEqual([]);
     expect(vdl.games).toHaveLength(10);
@@ -567,6 +596,8 @@ describe("junk-date and placeholder-opponent filters on the live 2026-09-25 CA f
       const parsed = parseSchedule(fixture(name), SEASON);
       expect(parsed.dateSkips).toEqual([]);
       expect(parsed.placeholderSkips).toEqual([]);
+      expect(parsed.tbaSkips).toEqual([]);
+      expect(parsed.tbdSkips).toEqual([]);
     }
   });
 });
@@ -623,10 +654,446 @@ describe("junk-date and placeholder-opponent filters on mutated TX fixture conte
 
   it("checks the date before the teams, so a contest is counted once", () => {
     const { payload, live } = liveContests();
-    live[0][11] = "1900-01-01T19:00:00";
+    live[0][11] = "2025-10-10T19:00:00";
     opponent(live[0])[14] = "Tournament Opponent";
     const parsed = parseSchedule(payload, SEASON);
     expect(parsed.dateSkips).toEqual([live[0][1]]);
     expect(parsed.placeholderSkips).toEqual([]);
+  });
+
+  it("counts a 1900-01-01 date-TBA contest once, before the season window and team checks", () => {
+    const { payload, live } = liveContests();
+    live[0][11] = "1900-01-01T19:00:00";
+    live[1][11] = "1900-01-01T00:00:00";
+    opponent(live[1])[14] = "Tournament Opponent";
+    const parsed = parseSchedule(payload, SEASON);
+    expect(parsed.tbaSkips).toEqual([live[0][1], live[1][1]]);
+    expect(parsed.dateSkips).toEqual([]);
+    expect(parsed.placeholderSkips).toEqual([]);
+    expect(parsed.games).toHaveLength(8);
+  });
+
+  it("leaves dead contests in deadSkips whatever their kickoff, so the ghost sweep still sees them", () => {
+    const { payload, live } = liveContests();
+    live[0][28] = "ContestState is Deleted.";
+    live[0][11] = null;
+    live[1][28] = "ContestState is Canceled.";
+    live[1][11] = "1900-01-01T19:00:00";
+    const parsed = parseSchedule(payload, SEASON);
+    expect(parsed.deadSkips.map((d) => d.contestId)).toContain(live[0][1]);
+    expect(parsed.deadSkips.map((d) => d.contestId)).toContain(live[1][1]);
+    expect(parsed.tbdSkips).toEqual([]);
+    expect(parsed.tbaSkips).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// California-first parsing (docs/ca-focus-report.md, Phase 1). Rankings
+// fixtures fetched live 2026-09-25 with buildId a4e854e7-33dacbb4: CA
+// page 1, CA page 43 (the list's last page), and NV page 4 (the NIAA
+// California schools, including South Tahoe's foreign-order rank).
+
+describe("California-first config", () => {
+  it("reads California and Nevada in full", () => {
+    expect([...FULL_LIST_SLUGS]).toEqual(["ca", "nv"]);
+    for (const slug of FULL_LIST_SLUGS) expect(STATE_SLUGS).toContain(slug);
+  });
+
+  it("sizes whole lists from totalCount", () => {
+    expect(pagesForTotal(1052)).toBe(43);
+    expect(pagesForTotal(79)).toBe(4);
+    expect(pagesForTotal(25)).toBe(1);
+    expect(pagesForTotal(26)).toBe(2);
+    expect(pagesForTotal(0)).toBe(0);
+  });
+
+  it("widens the national pool from November 1 through the end of the season", () => {
+    expect(NATL_POOL_SIZE).toBe(350);
+    expect(NATL_POOL_SIZE_LATE).toBe(500);
+    expect(natlPoolSize("2026-08-01")).toBe(350);
+    expect(natlPoolSize("2026-10-31")).toBe(350);
+    expect(natlPoolSize("2026-11-01")).toBe(500);
+    expect(natlPoolSize("2026-12-31")).toBe(500);
+    expect(natlPoolSize("2027-01-31")).toBe(500);
+    expect(natlPoolSize("2027-02-01")).toBe(350);
+  });
+
+  it("leaves today's seeding untouched: CA still stops at 100, 111 queue items", () => {
+    expect(cutoffFor("ca")).toBe(100);
+    expect(pagesFor("ca")).toBe(4);
+    expect(rankingQueueItems(BID)).toHaveLength(111);
+  });
+});
+
+describe("parseRankingsList", () => {
+  it("keeps every row of California page 1 with physical state and team size", () => {
+    const { rows, totalCount } = parseRankingsList(fixture("rankings-ca-1.json"), "ca");
+    expect(totalCount).toBe(1052);
+    expect(rows).toHaveLength(25);
+    expect(rows.map((r) => r.stateRank)).toEqual([...Array(25)].map((_, i) => i + 1));
+    expect(rows.every((r) => r.state === "CA" && r.homeState === "CA" && r.teamSize === 11)).toBe(true);
+    expect(rows[0]).toMatchObject({
+      schoolId: "229cf8e5-737c-418e-8f4e-f3ac3d566af4",
+      name: "St. John Bosco",
+      city: "Bellflower",
+      rating: 101.98,
+      record: "4-1",
+    });
+  });
+
+  it("keeps the last California rows past both the old cutoff and totalCount", () => {
+    const { rows, totalCount } = parseRankingsList(fixture("rankings-ca-43.json"), "ca");
+    expect(totalCount).toBe(1052);
+    expect(pagesForTotal(totalCount)).toBe(43);
+    // Ranks skip 597 (South Tahoe, listed under Nevada), so the list's last
+    // team is #1,053 of 1,052. A rank <= totalCount cut would drop it.
+    expect(rows.map((r) => r.stateRank)).toEqual([1052, 1053]);
+    const shandon = rows[1];
+    expect(shandon.schoolId).toBe("e3016cba-1d16-4956-8136-50337b9c39c1");
+    expect(shandon.name).toBe("Shandon");
+    expect(shandon.homeState).toBe("CA");
+    expect(shandon.rating).toBe(-22.24);
+    // The legacy parser still applies CA's cutoff of 100.
+    expect(parseStateRankings(fixture("rankings-ca-43.json"), "ca").rows).toEqual([]);
+  });
+
+  it("tags the NIAA California schools on Nevada's list and blanks South Tahoe's foreign-order rank", () => {
+    const { rows, totalCount } = parseRankingsList(fixture("rankings-nv-4.json"), "nv");
+    expect(totalCount).toBe(79);
+    expect(rows).toHaveLength(4);
+    const byName = Object.fromEntries(rows.map((r) => [r.name, r]));
+    expect(byName["North Tahoe"]).toMatchObject({
+      schoolId: "15a3c4cb-ffcb-491c-b386-37341e158c66",
+      state: "NV",
+      homeState: "CA",
+      stateRank: 76,
+      rating: -10.79,
+    });
+    expect(byName["South Tahoe"]).toMatchObject({
+      schoolId: "3e96bb5d-954a-44eb-943d-dc39000479a0",
+      state: "NV",
+      homeState: "CA",
+      stateRank: null,
+      rating: 29.36,
+    });
+    expect(byName["Yerington"]).toMatchObject({ state: "NV", homeState: "NV", stateRank: 77 });
+    expect(rows.filter((r) => r.homeState === "CA").map((r) => r.name)).toEqual(["North Tahoe", "South Tahoe"]);
+  });
+
+  it("matches the legacy parser row for row where the cutoff does not bite", () => {
+    const cases: [string, string][] = [
+      ["rankings-pa-1.json", "pa"],
+      ["rankings-tx-1.json", "tx"],
+      ["rankings-ca-1.json", "ca"],
+    ];
+    for (const [name, slug] of cases) {
+      expect(parseRankingsList(fixture(name), slug)).toEqual(parseStateRankings(fixture(name), slug));
+    }
+  });
+
+  it("carries physical state and size on the legacy parser's rows too", () => {
+    const { rows } = parseStateRankings(fixture("rankings-pa-1.json"), "pa");
+    expect(rows.every((r) => r.homeState === "PA" && r.teamSize === 11)).toBe(true);
+  });
+
+  it("drops rows without a numeric rank, a school id, or a team link", () => {
+    const payload = structuredClone(fixture("rankings-pa-1.json")) as {
+      pageProps: { rankingsListData: { rankings: Record<string, unknown>[] } };
+    };
+    const rows = payload.pageProps.rankingsListData.rankings;
+    rows[0].rank = "1";
+    rows[1].schoolId = "";
+    rows[2].teamLink = null;
+    const parsed = parseRankingsList(payload, "pa").rows;
+    expect(parsed).toHaveLength(22);
+    expect(parsed[0].stateRank).toBe(4);
+  });
+
+  it("tolerates rows without stateCode or teamSize", () => {
+    const payload = structuredClone(fixture("rankings-pa-1.json")) as {
+      pageProps: { rankingsListData: { rankings: Record<string, unknown>[] } };
+    };
+    const [first, second] = payload.pageProps.rankingsListData.rankings;
+    delete first.stateCode;
+    delete first.teamSize;
+    second.stateCode = "  ";
+    const { rows } = parseRankingsList(payload, "pa");
+    expect(rows[0]).toMatchObject({ homeState: null, teamSize: null, stateRank: 1 });
+    expect(rows[1]).toMatchObject({ homeState: null, stateRank: 2 });
+  });
+});
+
+describe("isForeignOrderRank", () => {
+  it("fires only for another state's school ranked past the list's count", () => {
+    expect(isForeignOrderRank(597, 79, "NV", "CA")).toBe(true); // South Tahoe
+    expect(isForeignOrderRank(76, 79, "NV", "CA")).toBe(false); // North Tahoe
+    expect(isForeignOrderRank(1053, 1052, "CA", "CA")).toBe(false); // Shandon
+    expect(isForeignOrderRank(597, 79, "NV", null)).toBe(false);
+    expect(isForeignOrderRank(80, 79, "NV", "CA")).toBe(true);
+    expect(isForeignOrderRank(79, 79, "NV", "CA")).toBe(false);
+  });
+});
+
+describe("schedule owner context (teamContext.data and rankingsData)", () => {
+  const ctx = (name: string): TeamContext => {
+    const owner = parseSchedule(fixture(name), SEASON).owner;
+    if (!owner) throw new Error(`no owner context in ${name}`);
+    return owner;
+  };
+
+  it("reads section, division, league, size and state rank for an 11-man CA program", () => {
+    expect(ctx("schedule-ca-vista-del-lago.json")).toEqual({
+      schoolId: "e384a4ce-117d-4115-bca1-c2069c5ce362",
+      name: "Vista del Lago",
+      homeState: "CA",
+      zip: "92551",
+      teamSize: 11,
+      section: "Southern Section",
+      sectionDivision: "Division 7",
+      stateDivision: null,
+      league: "Ivy",
+      stateRank: 220,
+      stateRankList: "CA",
+    });
+  });
+
+  it("takes the rankingType 1 entry even when another type is listed first", () => {
+    // St. Joseph's Prep lists rankingType 7 ("Xcellent", rank 32) first.
+    expect(ctx("schedule-pa1.json")).toMatchObject({
+      stateRank: 1,
+      stateRankList: "PA",
+      section: "Pennsylvania",
+      stateDivision: "Division AAAAAA",
+    });
+    expect(ctx("schedule-tx.json")).toMatchObject({
+      stateRank: 1,
+      stateRankList: "TX",
+      league: "6A Region II District 11",
+    });
+  });
+
+  it("matches the owner id to the school id contests use", () => {
+    for (const name of ["schedule-ca-vista-del-lago.json", "schedule-ca-sierra.json", "schedule-hi-campbell.json"]) {
+      const parsed = parseSchedule(fixture(name), SEASON);
+      expect(parsed.teamsSeen.map((t) => t.schoolId)).toContain(parsed.owner?.schoolId);
+    }
+  });
+
+  it("classifies 8-man programs by league or division, not by the teamSize tag", () => {
+    const sierra = ctx("schedule-ca-sierra.json");
+    expect(sierra).toMatchObject({
+      schoolId: "60dd1299-82f2-47be-a5f0-94b008ba30c9",
+      teamSize: 8,
+      section: "Central Section",
+      sectionDivision: "Division 8 Man",
+      league: "8-Man Freelance (8 Man)",
+      stateRank: null,
+    });
+    expect(isEightManProgram(sierra)).toBe(true);
+
+    const florin = ctx("schedule-ca-florin.json");
+    // Its only type-1 entry is #83 in California's ?teamsize=8 list (and
+    // the type-0 "National" #1612 is MaxPreps' 8-man national list), so no
+    // 11-man state rank is reported.
+    expect(florin).toMatchObject({
+      teamSize: 8,
+      stateRank: null,
+      stateRankList: null,
+      league: "Northern Pacific Athletic (8 Man)",
+    });
+    expect(isEightManProgram(florin)).toBe(true);
+
+    // Tagged 8, but no league and an 11-man division: its games stay.
+    const centralWest = ctx("schedule-ca-central-west.json");
+    expect(centralWest).toMatchObject({ teamSize: 8, sectionDivision: "Division V", league: null, stateRank: null });
+    expect(isEightManProgram(centralWest)).toBe(false);
+
+    expect(isEightManProgram(ctx("schedule-ca-vista-del-lago.json"))).toBe(false);
+  });
+
+  it("matches 8-man spellings without false positives", () => {
+    const base = ctx("schedule-ca-vista-del-lago.json");
+    const withLeague = (league: string) => isEightManProgram({ ...base, league });
+    for (const yes of ["8 Man", "8-Man", "8man", "Eight Man", "Valley (8-man)"]) expect(withLeague(yes)).toBe(true);
+    for (const no of ["Division 8", "18 Man", "11-Man", "Human League", "Eighth Street", "8 Manor League"]) {
+      expect(withLeague(no)).toBe(false);
+    }
+  });
+
+  it("reads 8-man evidence from either division field alone", () => {
+    const base = { ...ctx("schedule-ca-vista-del-lago.json"), league: null };
+    expect(isEightManProgram({ ...base, sectionDivision: "Division 8 Man" })).toBe(true);
+    expect(isEightManProgram({ ...base, sectionDivision: null, stateDivision: "8-Man Division I" })).toBe(true);
+    expect(isEightManProgram({ ...base, sectionDivision: null, stateDivision: null })).toBe(false);
+  });
+
+  it("takes the state rank's list from the entry, not from the school's state", () => {
+    type Entry = { rankingType: number; rank: unknown; contextId: string; canonicalUrl: string };
+    const load = () =>
+      structuredClone(fixture("schedule-ca-vista-del-lago.json")) as {
+        pageProps: { teamContext: { data: Record<string, unknown>; rankingsData: { data: Entry[] } } };
+      };
+    const stateEntry = (p: ReturnType<typeof load>) =>
+      p.pageProps.teamContext.rankingsData.data.find((e) => e.rankingType === 1)!;
+
+    const nv = load();
+    stateEntry(nv).contextId = "nv"; // a NIAA school ranked on Nevada's list
+    expect(parseSchedule(nv, SEASON).owner).toMatchObject({ homeState: "CA", stateRank: 220, stateRankList: "NV" });
+
+    const explicit11 = load();
+    stateEntry(explicit11).canonicalUrl += "?teamsize=11";
+    expect(parseSchedule(explicit11, SEASON).owner?.stateRank).toBe(220);
+
+    const eightMan = load();
+    stateEntry(eightMan).canonicalUrl += "?teamsize=8";
+    expect(parseSchedule(eightMan, SEASON).owner).toMatchObject({ stateRank: null, stateRankList: null });
+
+    const casing = load();
+    stateEntry(casing).canonicalUrl += "?TeamSize=8";
+    expect(parseSchedule(casing, SEASON).owner?.stateRank).toBeNull();
+
+    const lookalike = load();
+    stateEntry(lookalike).canonicalUrl += "?maxteamsize=8";
+    expect(parseSchedule(lookalike, SEASON).owner?.stateRank).toBe(220);
+
+    // No canonicalUrl means no evidence of a smaller-roster list.
+    for (const url of [undefined, null]) {
+      const bare = load();
+      (stateEntry(bare) as { canonicalUrl?: unknown }).canonicalUrl = url;
+      expect(parseSchedule(bare, SEASON).owner).toMatchObject({ stateRank: 220, stateRankList: "CA" });
+    }
+
+    const textRank = load();
+    stateEntry(textRank).rank = "220";
+    expect(parseSchedule(textRank, SEASON).owner?.stateRank).toBeNull();
+  });
+
+  it("trims text fields to null and ignores a non-numeric teamSize", () => {
+    const p = structuredClone(fixture("schedule-ca-vista-del-lago.json")) as {
+      pageProps: { teamContext: { data: Record<string, unknown> } };
+    };
+    const d = p.pageProps.teamContext.data;
+    d.leagueName = "  Ivy  ";
+    d.sectionDivisionName = "   ";
+    d.stateCode = " ca ";
+    d.teamSize = "11";
+    expect(parseSchedule(p, SEASON).owner).toMatchObject({
+      league: "Ivy",
+      sectionDivision: null,
+      homeState: "CA",
+      teamSize: null,
+    });
+  });
+
+  it("is null without a teamContext.data block and drops all-zero ids", () => {
+    const bare = structuredClone(fixture("schedule-tx.json")) as { pageProps: { teamContext?: unknown } };
+    delete bare.pageProps.teamContext;
+    expect(parseSchedule(bare, SEASON).owner).toBeNull();
+
+    const zeroed = structuredClone(fixture("schedule-tx.json")) as {
+      pageProps: { teamContext: { data: Record<string, unknown>; rankingsData?: unknown } };
+    };
+    zeroed.pageProps.teamContext.data.teamId = "00000000-0000-0000-0000-000000000000";
+    delete zeroed.pageProps.teamContext.rankingsData;
+    expect(parseSchedule(zeroed, SEASON).owner).toMatchObject({
+      schoolId: null,
+      stateRank: null,
+      stateRankList: null,
+    });
+  });
+
+  it("parses the Sierra fixture cleanly, including its crossover with listed McFarland", () => {
+    const sierra = parseSchedule(fixture("schedule-ca-sierra.json"), SEASON);
+    expect(sierra.anomalies).toEqual([]);
+    expect(sierra.deadSkips.map((d) => d.contestId)).toEqual(["5965cb18-936d-4f0b-abfe-97a6bfed52d5"]);
+    expect(sierra.games).toHaveLength(10);
+    expect(sierra.ownerRecord).toBe("2-3");
+    const crossover = sierra.games.find((g) => g.contestId === "846a0f1c-a0ab-4a77-9afb-bc1e2b62fb31")!;
+    expect(crossover.dateLocal).toBe("2026-09-18");
+    const name = (id: string) => sierra.teamsSeen.find((t) => t.schoolId === id)?.name;
+    expect([name(crossover.homeId), name(crossover.awayId)]).toEqual(["Sierra", "McFarland"]);
+  });
+});
+
+describe("venue timezone fallback for unknown home locations", () => {
+  type Payload = { pageProps: { contests: unknown[][]; teamContext?: unknown } };
+  const VDL = "e384a4ce-117d-4115-bca1-c2069c5ce362";
+  const load = () => structuredClone(fixture("schedule-ca-vista-del-lago.json")) as Payload;
+  const original = parseSchedule(fixture("schedule-ca-vista-del-lago.json"), SEASON);
+  const liveGames = (p: Payload) =>
+    p.pageProps.contests.filter((c) => original.games.some((g) => g.contestId === c[1]));
+  const sideOf = (c: unknown[], home: boolean) => (c[0] as unknown[][]).find((t) => (t[11] === 1) !== home)!;
+  const blank = (t: unknown[]) => {
+    t[16] = "  ";
+    t[18] = null;
+  };
+  const kickoffEt = (p: Payload, id: unknown) =>
+    parseSchedule(p, SEASON).games.find((g) => g.contestId === id)!.kickoffEt;
+  const expected = (id: unknown) => original.games.find((g) => g.contestId === id)!.kickoffEt;
+
+  it("uses the away team's zone when an opponent hosts from an unknown state", () => {
+    const p = load();
+    const c = liveGames(p).find((x) => sideOf(x, false)[1] === VDL)!;
+    blank(sideOf(c, true));
+    const got = kickoffEt(p, c[1]);
+    expect(got).toBe(expected(c[1]));
+    // The old Eastern default would have put it three hours off.
+    expect(got).not.toBe(toEtIso(String(c[11]), "America/New_York"));
+  });
+
+  it("uses the owner's own context when the owner hosts and both tuples are blank", () => {
+    const p = load();
+    const c = liveGames(p).find((x) => sideOf(x, true)[1] === VDL)!;
+    blank(sideOf(c, true));
+    blank(sideOf(c, false));
+    expect(kickoffEt(p, c[1])).toBe(expected(c[1]));
+  });
+
+  it("prefers the owner's context over a known visitor when the owner hosts from a blank tuple", () => {
+    const p = load();
+    const c = liveGames(p).find((x) => sideOf(x, true)[1] === VDL)!;
+    blank(sideOf(c, true));
+    sideOf(c, false)[16] = "TX";
+    sideOf(c, false)[18] = "75116";
+    expect(kickoffEt(p, c[1])).toBe(expected(c[1]));
+    expect(kickoffEt(p, c[1])).not.toBe(toEtIso(String(c[11]), "America/Chicago"));
+  });
+
+  it("uses the owner's context when an unknown-state opponent hosts an unknown-state visitor", () => {
+    const p = load();
+    const c = liveGames(p).find((x) => sideOf(x, false)[1] === VDL)!;
+    blank(sideOf(c, true));
+    blank(sideOf(c, false));
+    expect(kickoffEt(p, c[1])).toBe(expected(c[1]));
+  });
+
+  it("falls back to Eastern only when nothing locates the game", () => {
+    const p = load();
+    delete p.pageProps.teamContext;
+    const c = liveGames(p)[0];
+    blank(sideOf(c, true));
+    blank(sideOf(c, false));
+    expect(kickoffEt(p, c[1])).toBe(toEtIso(String(c[11]), "America/New_York"));
+  });
+
+  it("still lets the home tuple decide when it is known", () => {
+    const p = load();
+    const c = liveGames(p).find((x) => sideOf(x, false)[1] === VDL)!;
+    // Texas, not Arizona: Arizona matches Pacific time until November, so
+    // it could not tell the home tuple from the owner fallback.
+    sideOf(c, true)[16] = "TX";
+    sideOf(c, true)[18] = "75116";
+    expect(kickoffEt(p, c[1])).toBe(toEtIso(String(c[11]), "America/Chicago"));
+  });
+
+  it("prefers the away tuple over the owner's context when the owner is not the host", () => {
+    const p = load();
+    const c = liveGames(p).find((x) => sideOf(x, false)[1] === VDL)!;
+    blank(sideOf(c, true));
+    // The visitor's tuple disagrees with the owner's context (CA), so the
+    // result shows which one the fallback consulted first.
+    sideOf(c, false)[16] = "TX";
+    sideOf(c, false)[18] = "75116";
+    expect(kickoffEt(p, c[1])).toBe(toEtIso(String(c[11]), "America/Chicago"));
   });
 });

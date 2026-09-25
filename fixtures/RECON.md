@@ -107,7 +107,20 @@ tuple of both schedules was checked mechanically.
   fields (school id, link, name, city, state, zip, mascot) are all null
   while t[11] still says away (c[28] "Game has multi teams or invalid dual
   teams."); the old parser stored it with away_id ''.
-  Fixtures for the junk-date and placeholder-opponent filters.
+  Fixtures for the junk-date and placeholder-opponent filters. Since the
+  California-first Phase 1 parser, Vista del Lago's 1900-01-01 contest is
+  counted as undated (tbaSkips) rather than junk-dated; the 1900-01-01
+  kickoff plus "Date is TBA." is how MaxPreps marks an unset date.
+- rankings-ca-1.json, rankings-ca-43.json, rankings-nv-4.json,
+  schedule-ca-sierra.json: fetched 2026-09-25 23:07 UTC with buildId
+  a4e854e7-33dacbb4 (5 GETs including the buildId page) for the
+  California-first parsers. CA page 1 carries totalCount 1052; page 43 is
+  the list's last page, 2 rows, ending with Shandon at rank 1053 because
+  California's ranks skip 597. NV page 4 holds North Tahoe (#76) and South
+  Tahoe (#597, its California-ordering rank) with stateCode CA among
+  Nevada's 79 teams. Sierra (Tollhouse) is an 8-man program: teamSize 8,
+  "Division 8 Man", league "8-Man Freelance (8 Man)", empty rankingsData,
+  and a Sep 18 home game against listed 11-man McFarland (a crossover).
 - meta.json: fetch timestamp, buildId, chosen teams.
 
 ## Addendum (2026-08-12): current-season records in schedule payloads

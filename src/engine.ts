@@ -101,6 +101,11 @@ export interface TickReport {
   deadSkips?: number;
   dateSkips?: number;
   placeholderSkips?: number;
+  // Undated contests (see ParsedSchedule.tbaSkips and tbdSkips). Raw
+  // per-payload diagnostics like the other skip counts: a contest both
+  // tracked teams list counts twice.
+  tbaSkips?: number;
+  tbdSkips?: number;
   // Ghost sweep, patch ticks only: board-visible contests this tick hid
   // because their payload marked them Deleted or Canceled.
   hidden?: number;
@@ -423,6 +428,8 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
   let deadSkips = 0;
   let dateSkips = 0;
   let placeholderSkips = 0;
+  let tbaSkips = 0;
+  let tbdSkips = 0;
   // Keyed on the run's start so every tick of a run filters identically.
   const season = seasonWindow(todayEt(Date.parse(run.started_at)));
 
@@ -455,6 +462,8 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
         deadSkips += parsed.deadSkips.length;
         dateSkips += parsed.dateSkips.length;
         placeholderSkips += parsed.placeholderSkips.length;
+        tbaSkips += parsed.tbaSkips.length;
+        tbdSkips += parsed.tbdSkips.length;
         // The schedule page carries the owning team's CURRENT record; the
         // rankings' overall field lags days behind. Overwrite the record
         // harvested from the rankings pass earlier in this same run. Every
@@ -535,6 +544,9 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
     console.log(
       `run ${run.run_id} junk-date skips: ${dateSkips}, placeholder-opponent skips: ${placeholderSkips}`,
     );
+  }
+  if (tbaSkips + tbdSkips > 0) {
+    console.log(`run ${run.run_id} undated skips: ${tbaSkips} date-TBA, ${tbdSkips} null-kickoff`);
   }
   if (anomalies.length > 0) console.log(`run ${run.run_id} anomalies:`, anomalies.slice(0, 20));
 
@@ -679,6 +691,8 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
     deadSkips,
     dateSkips,
     placeholderSkips,
+    tbaSkips,
+    tbdSkips,
     queue,
   };
 }

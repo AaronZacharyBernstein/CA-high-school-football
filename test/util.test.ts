@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { toEtIso, todayEt, tzForVenue, utcToZonedIso, wallTimeToUtcMs } from "../src/util";
+import { knownZone, toEtIso, todayEt, tzForVenue, utcToZonedIso, wallTimeToUtcMs } from "../src/util";
 
 describe("tzForVenue", () => {
   it("uses zip3 overrides ahead of state defaults", () => {
@@ -27,6 +27,25 @@ describe("tzForVenue", () => {
     expect(tzForVenue("TX", "79936-1234")).toBe("America/Denver");
     expect(tzForVenue("CA", null)).toBe("America/Los_Angeles");
     expect(tzForVenue(null, null)).toBe("America/New_York");
+  });
+
+  it("returns null from knownZone for blank, placeholder, and foreign states", () => {
+    expect(knownZone(null, null)).toBeNull();
+    expect(knownZone("", "")).toBeNull();
+    expect(knownZone("  ", null)).toBeNull();
+    expect(knownZone("BC", "V5K")).toBeNull();
+    expect(knownZone("ca", null)).toBe("America/Los_Angeles");
+    expect(knownZone(" CA ", null)).toBe("America/Los_Angeles");
+    // Payload tuples are untyped: non-string values locate nothing.
+    expect(knownZone(6 as unknown as string, 79936 as unknown as string)).toBeNull();
+    // A zip3 override locates the venue even without a state.
+    expect(knownZone(null, "79936")).toBe("America/Denver");
+  });
+
+  it("takes a caller-supplied fallback for unknown venues", () => {
+    expect(tzForVenue("  ", null, "America/Los_Angeles")).toBe("America/Los_Angeles");
+    expect(tzForVenue(null, null, "Pacific/Honolulu")).toBe("Pacific/Honolulu");
+    expect(tzForVenue("TX", "79936", "America/Los_Angeles")).toBe("America/Denver");
   });
 });
 

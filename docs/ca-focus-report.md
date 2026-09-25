@@ -4,6 +4,10 @@ Prepared 2026-09-25. Discovery only: no code, schema, deploy, or remote write
 changes were made. D1 was read with remote SELECTs only, and MaxPreps was hit
 with 93 live GETs (ledger in the appendix).
 
+Plan corrections were folded in on 2026-09-25 as implementation began (the
+headline table, sections A.1, B.5, E and G, and the appendix), and section
+H holds dated follow-ups.
+
 ## Contents
 
 - [Sources, definitions, verification](#sources-definitions-verification)
@@ -15,7 +19,8 @@ with 93 live GETs (ledger in the appendix).
 - [D. Delta table](#d-delta-table)
 - [E. Operational impact](#e-operational-impact)
 - [F. Frontend implications (options only)](#f-frontend-implications-options-only)
-- [G. Phased implementation plan (not implemented)](#g-phased-implementation-plan-not-implemented)
+- [G. Phased implementation plan](#g-phased-implementation-plan)
+- [H. Dated follow-ups](#h-dated-follow-ups)
 - [Appendix](#appendix)
 
 ## Sources, definitions, verification
@@ -103,7 +108,7 @@ Answers to the questions asked during this discovery pass.
 | Record refresh for a team already refreshed after its game | Skip it (refreshed later than kickoff plus about 6 hours) |
 | Default date and kickoff display | Pacific time (game dates stay venue-local `date_local`) |
 | Placeholder opponents ("Tournament Opponent", "Varsity Opponent", empty) | Hide |
-| National rank shown | Keep the editorial MaxPreps Top 100. The schedule payloads' computer national rank was offered and declined; it appears only in 8-man payloads (`teamContext.rankingsData` rankingType 0, "National", MaxPreps' 8-man national list, e.g. Delta #1696 and Florin #1612 in fixtures/schedule-ca-florin.json), never in 11-man payloads |
+| National rank shown | Keep the editorial MaxPreps Top 100. The schedule payloads' computer national rank was offered and declined; it appears only in 8-man payloads (`teamContext.rankingsData` rankingType 0, "National", MaxPreps' 8-man national list, e.g. Florin #1612 in fixtures/schedule-ca-florin.json, and Delta #1696 in its live payload during discovery), never in 11-man payloads |
 
 ## Headline numbers
 
@@ -116,7 +121,7 @@ Answers to the questions asked during this discovery pass.
 | Board games per in-season Friday (mean) | 254.9 | about 408 (388 CA + 20 national) | about +60% |
 | Peak Friday | 334 | about 455 | about +36% |
 | Largest daily patch | 1,608 | about 1,070 | about -33% |
-| Thursday 14 UTC patch | median 693.5, max 862 | near zero (look-ahead set about 760 to 1,065 teams, nearly all fetched 5 hours earlier by the THU sweep) | about -99% |
+| Thursday 14 UTC patch | median 693.5, max 862 | near zero (look-ahead set about 760 to 1,065 teams, nearly all fetched about 3 hours earlier by the THU 11 UTC sweep) | about -99% |
 
 **The CA-first pivot needs fewer requests than today.** Pulling every
 California team (+955 schedules) costs less than the non-CA pool saves by
@@ -158,7 +163,7 @@ schools automatically from now on.
 | Ranking pages per sweep | 111 (107 state pages + 4 national) | src/scrape.ts |
 | Schedule fetches per sweep | 1,760 | runs.schedules_enqueued |
 | Requests per full sweep | 1,872 (1,871 queue items + 1 buildId HTML fetch), plus 2 extra attempts per failed item and a buildId re-resolve on 404 bursts | runs.pages |
-| Full sweeps per week | 3 (MON 3-4 UTC, THU 9-10 UTC, FRI 3-4 UTC) | wrangler.jsonc, runs |
+| Full sweeps per week | 3 (MON 3-4 UTC, THU 9-10 UTC, FRI 3-4 UTC); the THU window moved to 11-12 UTC in 868d569, after these measurements | wrangler.jsonc, runs |
 | Daily patches per week | 7 (14-15 UTC) | wrangler.jsonc, runs |
 | Full sweep drain time | mean 7.71 min, max 8.16 min (runs 15 to 67); 9 cron ticks (1 rankings tick + 7 x 250 + 10) | runs |
 
@@ -270,8 +275,9 @@ The 102 ranking pages break down as follows:
 - 4 national pages;
 - NV pages 2 to 4, for the NIAA schools' and NV opponents' ratings.
 
-At 500, TX and FL need a third page, which is where the three extra
-November pages come from.
+At 500, TX and FL need a third page and OH a second (its #30,
+Austintown-Fitch at 62.61, is above the 62.15 floor), which is where the
+three extra November pages come from.
 
 **Out-of-state enrichment** means one schedule fetch per out-of-state
 opponent that is in neither scope, plus one ranking page per (state, page)
@@ -409,9 +415,11 @@ mis-tagged, and coverage of unlisted schools is partial.
      790 or lower), with exceptions such as Kerman #130 and McFarland #602.
 3. **Payload checks of unlisted CA schools.**
    - 8 of the 9 checked are teamSize 8 and play in 8-man leagues or
-     divisions, each with its own 8-man ranking: Sierra (Tollhouse), Delta
-     (Clarksburg), Florin, Foresthill, Mira Loma, Encina, Valley
-     (Sacramento), Elsie Allen.
+     divisions: Sierra (Tollhouse), Delta (Clarksburg), Florin, Foresthill,
+     Mira Loma, Encina, Valley (Sacramento), Elsie Allen. Most carry a rank
+     on MaxPreps' separate 8-man lists (Florin is #83 in California's
+     `?teamsize=8` list), but not all: Sierra ("8-Man Freelance") had an
+     empty rankingsData on 2026-09-25.
    - The ninth is the exception. **Central West (Fresno)** is tagged teamSize
      8, has no league and no ranking, and sits in Central Section
      **Division V**, an 11-man division. It plays an 11-man schedule: Dos
@@ -437,15 +445,23 @@ mis-tagged, and coverage of unlisted schools is partial.
    The California list's ranks run 1 to 1,053 with exactly one gap, at 597.
    MaxPreps ranks South Tahoe inside the California ordering but lists it
    under Nevada. Displaying list ranks blindly would show "NV #597". Guard:
-   if a rank exceeds the list's totalCount, show a dash or the team's
-   position by rating within that list.
+   show a dash when a school from another state carries a rank above the
+   list's totalCount. The guard must not apply to home-state rows: because
+   of the gap, California's last team (Shandon) is legitimately #1,053 of
+   1,052 (corrected 2026-09-25 in Phase 1; the first draft of this guard
+   would have blanked it).
 6. **Cannot be checked cheaply.** The per-section 8-man ranking pages linked
    from the CA payload return 404 on both the data route and the HTML page.
-7. **Games without a kickoff are invisible.** `parseSchedule` skips any
-   contest whose kickoff is null (TBD). Such a game cannot be bucketed by date
-   and appears only once MaxPreps sets a time. This matters most for
-   newly added and playoff games. Contests with a known date but a T00:00:00
-   time are stored and shown.
+7. **Undated games are invisible.** MaxPreps gives a contest whose date is
+   not set the kickoff 1900-01-01 with c[28] "Date is TBA.", and
+   `parseSchedule` skips it (counted as `tbaSkips` since Phase 1). Some are
+   stale leftovers of a game dated in a separate contest (Vista del Lago's
+   is). A null kickoff would be skipped the same way (`tbdSkips`), but no
+   payload has shown one. Such a game cannot be bucketed by date and appears
+   only once MaxPreps sets a date. This matters most for newly added and
+   playoff games. Contests with a known date but a T00:00:00 time are stored
+   and shown. (Corrected 2026-09-25 in Phase 1: this item first described
+   the null form only.)
 
 ### B.6 Other CA data facts relevant to the build
 
@@ -679,7 +695,7 @@ already handle that overlap.
 | Window (UTC) | Current load | Proposed load | Ticks needed (proposed) | Ticks spare of about 120 |
 |---|---|---|---|---|
 | MON 3-4 (Sun night ET) | 1,872 | about 1,535 (1,690 in November) | about 10 (7 fetch ticks plus about 3 phase boundaries) | about 110 |
-| THU 9-10 (Thu 5am ET) | 1,872 | same | same | about 110 |
+| THU 11-12 (Thu about 7am ET, 4am PT; 9-10 before 868d569) | 1,872 | same | same | about 110 |
 | FRI 3-4 (Thu 11pm ET) | 1,872 | same | same | about 110 |
 | Daily 14-15 | 21 to 1,608 | near 0 to about 1,070; worst case about 1,270 if the skip rules are ever disabled | at most 6 | about 114 |
 
@@ -688,8 +704,8 @@ size change.
 
 The new run phases each cost a tick boundary: adaptive ranking pages,
 out-of-state enrichment, and rating pages for enriched opponents. So a full
-sweep takes about 10 ticks instead of 9. The THU 9-10 sweep finishes by about
-09:12, long before the 14 UTC patch.
+sweep takes about 10 ticks instead of 9. The THU 11-12 sweep finishes by about
+11:12, well before the 14 UTC patch.
 
 ### E.3 Daily patch look-ahead with all CA teams playing Friday
 
@@ -723,8 +739,8 @@ refreshed after its game (kickoff plus about 6 hours).
 ET Thursday, Friday and Saturday. In a heavy week that is about 1,000 CA-side
 teams (every CA team with a game those days plus their out-of-state
 opponents) and about 66 national teams: about 1,065 in total, against 693.5
-median and 862 max today. The THU 9 UTC full sweep fetched all of them 5
-hours earlier, so the 6-hour freshness skip leaves only a handful: new
+median and 862 max today. The THU 11 UTC full sweep fetched all of them
+about 3 hours earlier, so the 6-hour freshness skip leaves only a handful: new
 opponents, or anything that sweep failed on. If the Thursday sweep ever fails,
 the skip does not apply and the patch fetches the full 1,065. That drains in
 about 5 ticks, so the window has room for this fallback.
@@ -780,9 +796,9 @@ Workers Paid.
 | **Total (base rows)** | **about 66,600** |
 
 That is about 107,000 counting index rows. The proposal comes to about
-55,000 base rows (about 89,000 with indexes), about -18%. The resets touch
-every team with an old natl_run, even ones already NULL; a `WHERE natl_rank
-IS NOT NULL` guard would save about 7,700 writes per sweep.
+55,000 base rows (about 89,000 with indexes), about -18%. The resets touched
+every team with an old natl_run, even ones already NULL; the `WHERE natl_rank
+IS NOT NULL` guard, shipped in b1c9fe7, saves about 7,700 writes per sweep.
 
 Monthly totals sit far inside Workers Paid's included 50 million rows written
 and 25 billion rows read. D1 reported 113,804 rows written and 3.9 million
@@ -829,6 +845,9 @@ more than 100 spare.
 
 ### E.7 Ranking freshness on Thursdays
 
+**Resolved in 868d569:** the THU window now runs 11-12 UTC, after the
+Thursday publish with DST margin. The analysis below is kept as the reason.
+
 The THU 9-10 UTC sweep reads rankings before MaxPreps' Thursday publish. The
 live CA list's lastUpdated reads 2026-09-24T09:16. Run 65 (Thursday 09:01
 UTC) stored four CA teams that the FRI 3 UTC run 67 then dropped past #100:
@@ -842,9 +861,14 @@ UTC) stored four CA teams that the FRI 3 UTC run 67 then dropped past #100:
 
 The cron comment already expects the Friday sweep to catch "Thursday's
 rankings rerun". The consequence for the CA list is small: Thursday-night
-games sort by the previous publish's ratings for about 18 hours. If that
-matters, the THU window can start at 10 UTC instead of 9, still well before
-Thursday games. Either change the cron or accept it; flagged, not decided.
+games sort by the previous publish's ratings for about 18 hours. The options
+at the time were to start the THU window later or to accept the lag, and
+868d569 moved it to 11-12 UTC rather than 10. On 2026-09-24 the publish
+landed between 09:16 and 09:29 UTC (the rankings fixtures' lastUpdated), so
+there is margin even if it lands an hour later in UTC after DST ends on
+November 1. 11 UTC is about 7am ET and 4am PT now, 6am ET and 3am PT after
+November 1. Whether the FRI 3-4 UTC sweep's "rankings rerun" role still
+holds is G, Phase 3 item 10.
 
 ## F. Frontend implications (options only)
 
@@ -913,12 +937,17 @@ about 25 on Saturday)**
 2. Optional helpers for the Instagram workflow, out of scope unless wanted:
    copy a game line as text, or export the day's top N as an image.
 
-## G. Phased implementation plan (not implemented)
+## G. Phased implementation plan
 
 Every remote step is gated: nothing is deployed, migrated, or written remotely
 without explicit approval, and remote D1 changes are shown as exact SQL with a
-SELECT preview first. All product decisions are captured above; no open
-decisions remain.
+SELECT preview first. The discovery Q&A decisions are captured above. Three
+items are still open, and none of them changes without approval: the F
+layout options (density, grouping and rendering, plus F's smaller choices:
+stacked date-strip counts, a local-time hint on national cards, where the
+MIN badge shows, the national-tab note and the optional helpers), settled
+at the start of Phase 5 from local mockups; the FRI 3-4 UTC sweep, pending
+the Phase 3 cron review (item 10); and the H.1 playoff follow-ups.
 
 **Phase 1: parsers and config (pure code, fixture-tested, no behavior
 change).**
@@ -934,24 +963,69 @@ change).**
   sectionDivisionName, stateDivisionName, leagueName, teamSize) and
   `teamContext.rankingsData` (type 1 = state rank) for enrichment and
   crossover checks.
-- Filters:
-  - placeholder opponents ("Tournament Opponent", "Varsity Opponent", "Non
-    Varsity Opponent", empty school id or state);
+- Filters (both shipped early, in b1c9fe7):
+  - placeholder opponents: a team whose name is "Tournament Opponent",
+    "Varsity Opponent" or "Non Varsity Opponent" (case and spacing aside),
+    whose name is empty, or whose school id is empty or all zeros. A blank
+    state does not make a team a placeholder (the stand-ins' blank "  "
+    state is not what catches them; their name is);
   - kickoffs outside the season window, since `KICKOFF_RE` accepts
-    1900-01-01 placeholders and 2025 contests today.
+    1900-01-01 placeholders and 2025 contests today (since Phase 1 the
+    1900-01-01 "Date is TBA" contests are counted apart as undated; see
+    B.5 item 7).
 - Rank sanity guard for the South Tahoe case: a rank above totalCount is not
-  displayed.
+  displayed when the school is from another state (B.5 item 5; home-state
+  rows past totalCount, such as Shandon's #1,053, keep their rank).
 - Timezone fallback: `tzForVenue` falls back to America/New_York for unknown
   home states (placeholder, foreign, blank). A CA-area game would then be 3
   hours off. Fall back to the CA team's own zone instead.
-- TBD kickoffs: contests with a null kickoff stay skipped, since they cannot
-  be dated. Log a per-run count of skipped CA contests, so playoff games
-  waiting on a time are visible.
+- Undated kickoffs: contests MaxPreps has not dated (the observed
+  1900-01-01 "Date is TBA" form, or a null kickoff) stay skipped, since they
+  cannot be bucketed on a day. Log a per-run count of skipped CA contests,
+  so playoff games waiting on a date are visible (built as raw per-tick
+  counts in Phase 1; the distinct per-run count is Phase 3 item 9; see B.5
+  item 7).
 - New fixtures:
   - a CA rankings page and NV page 4 (the #597 row);
   - a CA team payload with section, division and league;
   - an 8-man payload (Sierra);
   - Central West (8-man tag, 11-man division).
+
+Phase 1 as built (2026-09-25):
+
+- `parseRankingsList` reads every row of a page with `homeState` and
+  `teamSize`; `pagesForTotal`, `FULL_LIST_SLUGS` (CA and NV) and
+  `natlPoolSize` (350, or 500 from November 1 through January) are config
+  for Phase 3. The engine still calls the cutoff-enforcing
+  `parseStateRankings` and seeds 111 pages: dropping the CA override on its
+  own would shrink today's crawl, so the override and `pagesFor` retire with
+  the new seeding in Phase 3.
+- `parseSchedule` returns the owner's `TeamContext` (section, divisions,
+  league, size, and the type-1 rank with its list's state code) and
+  `isEightManProgram` implements the crossover rule by league or division
+  (Sierra and Florin true, Central West false). The rank is kept only from
+  an 11-man list: a type-1 entry whose canonicalUrl carries `?teamsize=8`
+  (Florin, California 8-man #83) would read as an 11-man rank and index the
+  wrong rankings page, so it is dropped.
+- `isForeignOrderRank` nulls `stateRank` at parse time for a row from
+  another state ranked past the list's totalCount (South Tahoe, Nevada list
+  #597 of 79). Home-state rows keep their rank (Shandon, California #1,053
+  of 1,052), so `StateRankRow.stateRank` is `number | null`. Both rankings
+  parsers apply it, but today's cutoffs (NV 30, CA 100) drop both rows
+  first, so no stored rank changes until Phase 3 reads Nevada in full.
+- The venue zone falls back to the owner's context when the owner hosts,
+  then the away team, then the owner, then Eastern. Unlike the rest of
+  Phase 1 this is live in today's sweeps: it re-times games whose home
+  location is blank or unknown (10 live rows in the 2026-09-25 snapshot,
+  venue_state null, "PS" or blank; none board-visible).
+- Undated contests are counted per tick: `tbaSkips` for the observed
+  1900-01-01 "Date is TBA" form (formerly lumped into `dateSkips`) and
+  `tbdSkips` for a null kickoff. Malformed non-null kickoffs stay
+  anomalies. These are raw per-payload counts; the distinct per-run count
+  of undated CA contests lands in Phase 3 (item 9).
+- New fixtures: rankings-ca-1, rankings-ca-43 (the list's last page,
+  Shandon #1,053), rankings-nv-4 and schedule-ca-sierra, fetched with 5
+  GETs. Vista del Lago and Central West were already fixtures.
 
 **Phase 2: schema migration 0003. NEEDS APPROVAL before remote apply.**
 
@@ -968,26 +1042,37 @@ Proposed, all additive:
   - `is_ca INTEGER`;
   - `avg_score REAL`;
   - index `(date_local, is_ca)`.
-- `runs.notes` keeps each sweep's pool size and implied floor.
+- `runs.notes` keeps each sweep's pool size, implied floor and distinct
+  count of undated CA contests.
+- A small table of undated CA contests (contest id, first seen, last seen
+  run) for Phase 3 item 9, so the count is distinct across ticks and across
+  both teams' payloads, and H.1 can tell how long a game has waited.
 - Applied locally first, then remotely only after approval. It is additive
-  ALTER TABLE and CREATE INDEX, with no data rewrite.
+  ALTER TABLE, CREATE TABLE (the undated-contest table) and CREATE INDEX,
+  with no data rewrite.
 
 **Phase 3: engine.**
 
-1. **Seed.** 43 CA pages (read totalCount from page 1 so growth is
-   automatic), 4 NV pages, page 1 for the other 49 non-CA slugs, and 4
-   national pages.
-2. **Adaptive ranking round.** Compute the provisional Nth non-CA rating
+1. **Circuit breaker, built first** (before the new seeding and fetch
+   logic, so every new request path runs behind it). If a batch sees more
+   than a few 403 or 429 responses, stop claiming for the rest of the
+   window instead of burning retries. The failed run keeps the previous
+   board, as today.
+2. **Seed.** 43 CA pages (read totalCount from page 1 so growth is
+   automatic), 4 NV pages, page 1 for the other 48 slugs (the 49 states and
+   DC in STATE_SLUGS, less CA and NV), and 4 national pages: 99 pages before
+   the adaptive round.
+3. **Adaptive ranking round.** Compute the provisional Nth non-CA rating
    (N = 350, or 500 from November 1, as a config constant) and enqueue the
    next page for any state whose last fetched row is still above it. Today
-   that is TX, FL and GA; TX and FL need two extra pages in November. Repeat
-   until stable.
-3. **Scopes.**
+   that is TX, FL and GA; in November TX and FL need a third page and OH a
+   second. Repeat until stable.
+4. **Scopes.**
    - CA scope: any rankings row with stateCode CA, from any list, which picks
      up the NIAA four automatically.
    - National pool: the top N non-CA by rating.
-4. **Schedules.** Enqueue one per CA-scope and pool team.
-5. **Enrichment phase.**
+5. **Schedules.** Enqueue one per CA-scope and pool team.
+6. **Enrichment phase.**
    - Out-of-state opponents of CA games dated ET-today minus 7 onward that
      are in neither scope and not enriched in the last 6 days: one schedule
      fetch each (state rank, record, league), then one ranking page per
@@ -996,19 +1081,31 @@ Proposed, all additive:
      season: one schedule fetch. The game is excluded only if the league or
      section division says 8 Man. Log any unlisted school sitting in an
      11-man division; this is the continuous missing-program audit.
-6. **Finalize.**
+7. **Finalize.**
    - Compute `matchup_score` (MIN, national), `avg_score` (CA), and `is_ca`
      with the crossover rule applied.
    - Null `state_rank` and `rating` for teams neither tracked nor enriched by
      this run, or gate display in the API (Phase 4).
-   - Add `WHERE natl_rank IS NOT NULL` to the natl reset.
+   - Add `WHERE natl_rank IS NOT NULL` to the natl reset (shipped early, in
+     b1c9fe7).
    - Keep the existing active-status fences.
-7. **Replace `TRACKED_FLOOR = 1500`.** The proposed sweep tracks 1,406, so
+8. **Replace `TRACKED_FLOOR = 1500`.** The proposed sweep tracks 1,406, so
    the first run would fail today's floor. Replace it with two floors: CA
    scope at least 1,000 and national pool at least 0.9 x N.
-8. **Circuit breaker.** If a batch sees more than a few 403 or 429
-   responses, stop claiming for the rest of the window instead of burning
-   retries. The failed run keeps the previous board, as today.
+9. **Undated CA contests per run.** Summing the ticks' per-payload
+   `tbaSkips` and `tbdSkips` would count most CA games twice (both teams'
+   payloads list them) and mix in national-pool payloads. Instead, for each
+   payload whose owner is California (`owner.homeState`, which covers the
+   NIAA four), upsert its undated contest ids into the Phase 2 table, keeping
+   the first-seen time, and write the distinct count for the run into its
+   notes at finalize.
+10. **Cron review (recommendation only).** Audit every window against
+    Pacific time on both sides of the November 1 DST change: MON 3-4 UTC,
+    THU 11-12 UTC, FRI 3-4 UTC and the daily 14-15 UTC patch. Recommend
+    whether the FRI 3-4 UTC sweep is still needed now that the THU 11 UTC
+    sweep reads MaxPreps' Thursday rankings publish and the daily patch
+    covers ghosts and records. Do not change the cron schedule without
+    approval.
 
 **Phase 4: API.**
 
@@ -1028,7 +1125,9 @@ Proposed, all additive:
   America/Los_Angeles from the stored ET ISO time; no new column is needed.
 - `last_seen_run >=` and `hidden_at` semantics stay unchanged.
 
-**Phase 5: frontend.** Tabs, filters, compact rows and badges as chosen in F.
+**Phase 5: frontend.** Tabs, filters and the chosen badges as in F. Density,
+grouping, rendering and the remaining F options are settled at the start of
+this phase, from local mockups.
 
 **Phase 6: patch path.**
 
@@ -1055,7 +1154,9 @@ Proposed, all additive:
 3. First production run seeded manually via `/admin/run`.
 4. Compare the board against this report (for example, Friday CA count
    against the scoreboard calendar times 0.934), then watch the first
-   Sunday-night, Thursday-5am, Thursday-night and daily windows.
+   MON 3-4 UTC (Sunday night), THU 11-12 UTC (Thursday morning, after
+   MaxPreps' Thursday rankings publish), FRI 3-4 UTC (Thursday night, if
+   the Phase 3 cron review keeps it) and daily 14-15 UTC windows.
 
 **Phase 8: docs.**
 
@@ -1071,24 +1172,59 @@ Proposed, all additive:
   - the 8-man division pages that return 404;
   - Central West's tagging.
 
+## H. Dated follow-ups
+
+**H.1 CIF playoff brackets. Revisit on 2026-11-08,** the first Sunday after
+the regular season ends (B.3 dates it Aug 13 to Nov 7), when section
+brackets should be posted, and again as each round posts through the
+December state bowl games.
+
+- **Volume.** Re-measure playoff games from the CA scoreboard calendar
+  (`data-contest-count` per date, one request per date) against B.3's rough
+  450 to 750 estimate. Check that full sweeps and the Wednesday, Friday and
+  Saturday patches still drain with the spare ticks E.2 assumes, and
+  re-check D1 growth (E.4).
+- **Undated newly posted bracket games.** `parseSchedule` skips a
+  contest until MaxPreps dates it (B.5 item 7), so bracket games can stay
+  off the board for days after they post. Check which form new bracket
+  games take: the 1900-01-01 "Date is TBA" sentinel seen so far, a null
+  kickoff, or a real date with a T00:00:00 time (which is stored and
+  shown). Then read the distinct undated CA contests and their first-seen
+  times (G, Phase 3 item 9) to see how many are waiting and for how long,
+  and decide whether undated playoff games need a display path. The raw
+  per-tick `tbaSkips` and `tbdSkips` log counts are per payload and count
+  a CA-vs-CA contest twice.
+- **Bracket opponents.** Check how not-yet-decided opponents appear in the
+  payloads. If they arrive as "Tournament Opponent" style stand-ins, the
+  placeholder filter hides those games until the opponent is known, which
+  is the intended behavior but should be confirmed. A stand-in slot that
+  is also undated counts as undated, not as a placeholder, because the date
+  checks run first; it is hidden either way.
+
 ## Appendix
 
 ### Data quality findings (current production data)
 
-These are independent of the pivot and worth fixing anyway.
+A snapshot from the 2026-09-25 19:15 UTC D1 export. The junk-date and
+placeholder-opponent filters and the natl_rank reset guard shipped
+afterwards in b1c9fe7; the remaining items are independent of the pivot
+and worth fixing anyway.
 
-- **Junk-dated rows.** 13 board-visible rows sit on junk dates and the API
-  serves them if asked for those dates:
+- **Junk-dated rows (fixed in b1c9fe7).** 13 board-visible rows sat on junk
+  dates and the API served them if asked for those dates:
   - 1900-01-01: Green Valley at Foothill, NV;
   - 12 rows dated 2025: Shanley and Oak Grove Lutheran ND, and Poultney VT.
   - Across all live rows there are 24 such rows.
-- **Placeholder opponents.** 16 live rows have an empty home or away id, and
-  placeholder teams ("Tournament Opponent" and similar) exist in teams. They
-  never reach today's board because they are untracked. A one-side-tracked
-  CA rule would let them through without a filter.
+- **Placeholder opponents (fixed in b1c9fe7).** 16 live rows have an empty
+  home or away id, and placeholder teams ("Tournament Opponent" and
+  similar) exist in teams. They never reach today's board because they are
+  untracked. A one-side-tracked CA rule would have let them through without
+  the b1c9fe7 filter.
 - **Missing team rows.** 20 games rows reference a school_id with no teams
   row.
-- **TBD kickoffs.** 5 board games have a T00:00:00 kickoff.
+- **Time-TBD kickoffs.** 5 board games have a known date but a T00:00:00
+  kickoff time; they are stored and shown (unlike undated contests, B.5
+  item 7).
 - **Possible duplicate bookings.** Same-team same-date double bookings exist
   in NH: Gilford and Monadnock on Oct 10, Somersworth on Oct 30.
 - **`games.status` never reads Final.** Past games read "Unknown" and future
@@ -1102,8 +1238,8 @@ These are independent of the pivot and worth fixing anyway.
   teams that left the tracked set. They never display, but nothing prunes
   them. Harmless at this size; pruning would be a remote DELETE needing
   approval.
-- **Wasted finalize writes.** The finalize natl_rank reset rewrites about
-  7,700 rows per sweep that are already NULL.
+- **Wasted finalize writes (fixed in b1c9fe7).** The finalize natl_rank
+  reset rewrote about 7,700 rows per sweep that were already NULL.
 
 ### Live request ledger (2026-09-25, 19:20:58 to 19:44:48 UTC, minimum gap 1.1 s)
 
