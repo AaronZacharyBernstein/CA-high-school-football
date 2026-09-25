@@ -14,6 +14,7 @@ import {
   parseStateRankings,
   rankingQueueItems,
   scheduleUrl,
+  seasonWindow,
   stateRankingsUrl,
 } from "../src/scrape";
 
@@ -23,6 +24,9 @@ const fixture = (name: string): unknown =>
   JSON.parse(readFileSync(join(FIXTURES_DIR, name), "utf8"));
 
 const BID = "54856773-f793413a";
+
+// Every schedule fixture was captured in the 2026-27 season.
+const SEASON = seasonWindow("2026-09-25");
 
 describe("slug and cutoff config", () => {
   it("tracks 50 slugs, excluding Alaska", () => {
@@ -162,8 +166,8 @@ describe("parseNatlRankings", () => {
 });
 
 describe("parseSchedule", () => {
-  const pa = parseSchedule(fixture("schedule-pa1.json"));
-  const tx = parseSchedule(fixture("schedule-tx.json"));
+  const pa = parseSchedule(fixture("schedule-pa1.json"), SEASON);
+  const tx = parseSchedule(fixture("schedule-tx.json"), SEASON);
 
   const homeName = (parsed: ReturnType<typeof parseSchedule>, contestId: string): string => {
     const game = parsed.games.find((g) => g.contestId === contestId);
@@ -190,7 +194,7 @@ describe("parseSchedule", () => {
     byId("d8398537-8e3f-41f6-91ef-caa6013687b6")[28] = "ContestState is Canceled.";
     byId("0e59e141-1893-470f-8909-22f2011a227b")[28] = "contestState is deleted";
     byId("e6e86aa1-5c4d-4e81-9530-001cfe8e8e0a")[28] = "ContestState is Cancelled.";
-    const parsed = parseSchedule(payload);
+    const parsed = parseSchedule(payload, SEASON);
     const ids = parsed.games.map((g) => g.contestId);
     expect(parsed.games).toHaveLength(7);
     expect(ids).not.toContain("d8398537-8e3f-41f6-91ef-caa6013687b6");
@@ -264,7 +268,7 @@ describe("parseSchedule", () => {
     const teams = contest[0] as unknown[][];
     // Relocate the home team (Allen, listed second) to El Paso: zip 79936.
     teams[1][18] = "79936";
-    const parsed = parseSchedule(payload);
+    const parsed = parseSchedule(payload, SEASON);
     const game = parsed.games.find((g) => g.contestId === "d8398537-8e3f-41f6-91ef-caa6013687b6")!;
     // 7pm Mountain kickoff is 9pm ET, not Central's 8pm.
     expect(game.kickoffEt).toBe("2026-08-28T21:00:00-04:00");
@@ -312,7 +316,7 @@ describe("parseSchedule", () => {
     const teams = contest[0] as unknown[][];
     teams[0][11] = 0;
     teams[1][11] = 0;
-    const parsed = parseSchedule(payload);
+    const parsed = parseSchedule(payload, SEASON);
     const game = parsed.games.find((g) => g.contestId === "d8398537-8e3f-41f6-91ef-caa6013687b6")!;
     expect(game.neutral).toBe(true);
     // First-listed team (Duncanville) supplies the venue and home slot; the
@@ -330,7 +334,7 @@ describe("parseSchedule", () => {
     };
     payload.pageProps.contests[0][11] = null; // TBD kickoff
     payload.pageProps.contests[1][21] = "Scrimmage"; // non-Game
-    const parsed = parseSchedule(payload);
+    const parsed = parseSchedule(payload, SEASON);
     expect(parsed.games).toHaveLength(8);
     expect(parsed.anomalies.some((a) => a.includes("TBD"))).toBe(true);
     expect(parsed.anomalies.some((a) => a.includes("Scrimmage"))).toBe(true);
@@ -350,7 +354,7 @@ describe("parseSchedule", () => {
 
 describe("owner record harvest (standingsData.overallStanding.overallWinLossTies)", () => {
   it("reads the current-season record from the fresh Campbell fixture, not last year's", () => {
-    const hi = parseSchedule(fixture("schedule-hi-campbell.json"));
+    const hi = parseSchedule(fixture("schedule-hi-campbell.json"), SEASON);
     // Live-validated 2026-08-12: Campbell lost to Waipahu on Aug 7, so the
     // current season reads 0-1 while the rankings lists still said 0-0. The
     // payload also carries lastYearStandingsData with the SAME leaf key
@@ -362,7 +366,7 @@ describe("owner record harvest (standingsData.overallStanding.overallWinLossTies
   const CAMPBELL_ID = "ef8cbfe6-1d54-4aa0-82f5-4226e4218132";
 
   it("keeps the Aug 21 Moanalua matchup while harvesting the record", () => {
-    const hi = parseSchedule(fixture("schedule-hi-campbell.json"));
+    const hi = parseSchedule(fixture("schedule-hi-campbell.json"), SEASON);
     const aug21 = hi.games.filter((g) => g.dateLocal === "2026-08-21");
     expect(aug21).toHaveLength(1);
     // Assert the OPPONENT side specifically: Campbell (the schedule owner)
@@ -375,9 +379,9 @@ describe("owner record harvest (standingsData.overallStanding.overallWinLossTies
   });
 
   it("reads the 0-0 preseason records from the older fixtures", () => {
-    expect(parseSchedule(fixture("schedule-pa1.json")).ownerRecord).toBe("0-0");
-    expect(parseSchedule(fixture("schedule-tx.json")).ownerRecord).toBe("0-0");
-    expect(parseSchedule(fixture("schedule-bayport.json")).ownerRecord).toBe("0-0");
+    expect(parseSchedule(fixture("schedule-pa1.json"), SEASON).ownerRecord).toBe("0-0");
+    expect(parseSchedule(fixture("schedule-tx.json"), SEASON).ownerRecord).toBe("0-0");
+    expect(parseSchedule(fixture("schedule-bayport.json"), SEASON).ownerRecord).toBe("0-0");
   });
 
   it("accepts ties-format records", () => {
@@ -387,7 +391,7 @@ describe("owner record harvest (standingsData.overallStanding.overallWinLossTies
       };
     };
     payload.pageProps.teamContext.standingsData.overallStanding.overallWinLossTies = "3-2-1";
-    expect(parseSchedule(payload).ownerRecord).toBe("3-2-1");
+    expect(parseSchedule(payload, SEASON).ownerRecord).toBe("3-2-1");
   });
 
   it("returns null when only lastYearStandingsData exists (key-search regression guard)", () => {
@@ -399,25 +403,25 @@ describe("owner record harvest (standingsData.overallStanding.overallWinLossTies
       pageProps: { teamContext: { standingsData?: unknown } };
     };
     delete payload.pageProps.teamContext.standingsData;
-    expect(parseSchedule(payload).ownerRecord).toBeNull();
+    expect(parseSchedule(payload, SEASON).ownerRecord).toBeNull();
   });
 
   it("returns null when the standings block is absent or malformed", () => {
-    expect(parseSchedule({ pageProps: { contests: [] } }).ownerRecord).toBeNull();
+    expect(parseSchedule({ pageProps: { contests: [] } }, SEASON).ownerRecord).toBeNull();
     const payload = structuredClone(fixture("schedule-hi-campbell.json")) as {
       pageProps: {
         teamContext: { standingsData: { overallStanding: { overallWinLossTies: unknown } } };
       };
     };
     payload.pageProps.teamContext.standingsData.overallStanding.overallWinLossTies = "n/a";
-    expect(parseSchedule(payload).ownerRecord).toBeNull();
+    expect(parseSchedule(payload, SEASON).ownerRecord).toBeNull();
     payload.pageProps.teamContext.standingsData.overallStanding.overallWinLossTies = null;
-    expect(parseSchedule(payload).ownerRecord).toBeNull();
+    expect(parseSchedule(payload, SEASON).ownerRecord).toBeNull();
   });
 });
 
 describe("parseSchedule on the fresh Bay Port fixture (fetched 2026-08-10)", () => {
-  const bp = parseSchedule(fixture("schedule-bayport.json"));
+  const bp = parseSchedule(fixture("schedule-bayport.json"), SEASON);
   const BAY_PORT_ID = "5c826126-bd7c-482b-bd3b-cf740ad1e3c0";
 
   it("excludes the soft-deleted Neenah contest and counts the skip", () => {
@@ -449,7 +453,7 @@ describe("parseSchedule on the fresh Bay Port fixture (fetched 2026-08-10)", () 
 });
 
 describe("parseSchedule on the fresh Greenwood fixture (fetched 2026-08-18)", () => {
-  const gw = parseSchedule(fixture("schedule-ar-greenwood.json"));
+  const gw = parseSchedule(fixture("schedule-ar-greenwood.json"), SEASON);
 
   it("skips both soft-deleted contests, including the production ghost, and keeps the ten live games", () => {
     expect(gw.games).toHaveLength(10);
@@ -470,5 +474,149 @@ describe("parseSchedule on the fresh Greenwood fixture (fetched 2026-08-18)", ()
       },
     ]);
     expect(gw.ownerRecord).toBe("0-0");
+  });
+});
+
+describe("seasonWindow", () => {
+  const S26 = { start: "2026-08-01", end: "2027-01-31" };
+  const S27 = { start: "2027-08-01", end: "2028-01-31" };
+
+  it("spans August 1 through January 31 of the season in progress", () => {
+    for (const d of ["2026-08-01", "2026-09-25", "2026-12-31", "2027-01-01", "2027-01-31"]) {
+      expect(seasonWindow(d)).toEqual(S26);
+    }
+  });
+
+  it("rolls to the upcoming season on February 1", () => {
+    for (const d of ["2027-02-01", "2027-06-15", "2027-07-31", "2027-08-01"]) {
+      expect(seasonWindow(d)).toEqual(S27);
+    }
+  });
+});
+
+// Live California payloads fetched 2026-09-25 (buildId f9f02208-6222a4aa)
+// during the CA sizing pass. Each holds one junk contest the parser used to
+// store as a game: a 1900-01-01 date placeholder, a "Varsity Opponent"
+// stand-in, and an opponent tuple whose identity fields are all null.
+describe("junk-date and placeholder-opponent filters on the live 2026-09-25 CA fixtures", () => {
+  const vdl = parseSchedule(fixture("schedule-ca-vista-del-lago.json"), SEASON);
+  const cw = parseSchedule(fixture("schedule-ca-central-west.json"), SEASON);
+  const florin = parseSchedule(fixture("schedule-ca-florin.json"), SEASON);
+
+  const TBA = "8700fc5f-8641-4bdc-a586-449d17ebe665";
+  const VARSITY_OPP = "c3c1351e-ed2a-4420-aeec-642323123d31";
+  const VARSITY_OPP_SCHOOL = "23bae8a4-95f3-4f43-99bb-9c0a28566b66";
+  const NULL_OPP = "f2a4f47c-af4e-4166-afd8-5a38bec20949";
+
+  it("skips Vista del Lago's 1900-01-01 'Date is TBA' contest and keeps the real Oct 2 Liberty game", () => {
+    expect(vdl.dateSkips).toEqual([TBA]);
+    expect(vdl.placeholderSkips).toEqual([]);
+    expect(vdl.anomalies).toEqual([]);
+    expect(vdl.games).toHaveLength(10);
+    const ids = vdl.games.map((g) => g.contestId);
+    expect(ids).not.toContain(TBA);
+    // The dated duplicate of the same Vista del Lago at Liberty matchup.
+    expect(ids).toContain("9809f633-4419-4cbb-8692-cd00ec852f1b");
+    for (const g of vdl.games) {
+      expect(g.dateLocal >= SEASON.start && g.dateLocal <= SEASON.end).toBe(true);
+    }
+  });
+
+  it("skips Central West's 'Varsity Opponent' contest without a team row for the stand-in", () => {
+    expect(cw.placeholderSkips).toEqual([VARSITY_OPP]);
+    expect(cw.dateSkips).toEqual([]);
+    expect(cw.anomalies).toEqual([]);
+    expect(cw.games).toHaveLength(9);
+    expect(cw.games.map((g) => g.contestId)).not.toContain(VARSITY_OPP);
+    expect(cw.teamsSeen.map((t) => t.schoolId)).not.toContain(VARSITY_OPP_SCHOOL);
+    expect(cw.teamsSeen.some((t) => /opponent/i.test(t.name))).toBe(false);
+  });
+
+  it("skips Florin's null-identity opponent and still counts its two Deleted contests", () => {
+    expect(florin.placeholderSkips).toEqual([NULL_OPP]);
+    expect(florin.dateSkips).toEqual([]);
+    expect(florin.games).toHaveLength(8);
+    for (const g of florin.games) {
+      expect(g.homeId).not.toBe("");
+      expect(g.awayId).not.toBe("");
+    }
+    expect(florin.deadSkips.map((d) => d.contestId)).toEqual([
+      "07c89868-ce7a-4362-9b42-b01d980e61e2",
+      "e266bcc4-b903-4689-a44e-a6c3b167c3da",
+    ]);
+  });
+
+  it("skips nothing on the older fixtures", () => {
+    for (const name of [
+      "schedule-pa1.json",
+      "schedule-tx.json",
+      "schedule-bayport.json",
+      "schedule-hi-campbell.json",
+      "schedule-ar-greenwood.json",
+    ]) {
+      const parsed = parseSchedule(fixture(name), SEASON);
+      expect(parsed.dateSkips).toEqual([]);
+      expect(parsed.placeholderSkips).toEqual([]);
+    }
+  });
+});
+
+describe("junk-date and placeholder-opponent filters on mutated TX fixture contests", () => {
+  const DUNC_ID = "556cde7f-6469-4bd0-934c-fe78b5949f68";
+
+  // The ten live (not Deleted) contests of the Duncanville fixture.
+  const liveContests = () => {
+    const payload = structuredClone(fixture("schedule-tx.json")) as {
+      pageProps: { contests: unknown[][] };
+    };
+    const live = payload.pageProps.contests.filter((c) => !/deleted/i.test(String(c[28])));
+    expect(live).toHaveLength(10);
+    return { payload, live };
+  };
+  const opponent = (c: unknown[]) => (c[0] as unknown[][]).find((t) => t[1] !== DUNC_ID)!;
+
+  it("drops kickoffs outside the season window and keeps both boundary days", () => {
+    const { payload, live } = liveContests();
+    live[0][11] = "2025-10-10T19:00:00"; // prior season (the live ND/VT/NH rows)
+    live[1][11] = "2026-06-25T19:00:00"; // stray summer date
+    live[2][11] = "2026-07-31T19:00:00"; // day before the window
+    live[3][11] = "2027-02-01T19:00:00"; // day after the window
+    live[4][11] = "2026-08-01T19:00:00"; // first day
+    live[5][11] = "2027-01-31T19:00:00"; // last day
+    const parsed = parseSchedule(payload, SEASON);
+    expect(parsed.dateSkips).toEqual(live.slice(0, 4).map((c) => c[1]));
+    expect(parsed.games).toHaveLength(6);
+    const byId = (c: unknown[]) => parsed.games.find((g) => g.contestId === c[1]);
+    expect(byId(live[4])?.dateLocal).toBe("2026-08-01");
+    expect(byId(live[5])?.dateLocal).toBe("2027-01-31");
+    expect(parsed.anomalies).toEqual([]);
+  });
+
+  it("matches placeholder names exactly (case and spacing aside) plus empty, all-zero, and missing teams", () => {
+    const { payload, live } = liveContests();
+    opponent(live[0])[14] = "Tournament Opponent";
+    opponent(live[1])[14] = "  varsity   OPPONENT ";
+    opponent(live[2])[14] = "Non Varsity Opponent";
+    opponent(live[3])[1] = "";
+    opponent(live[4])[1] = "00000000-0000-0000-0000-000000000000";
+    opponent(live[5])[14] = null;
+    const teams6 = live[6][0] as unknown[];
+    teams6[teams6.findIndex((t) => (t as unknown[])[1] !== DUNC_ID)] = null;
+    // Near misses stay: only the exact stand-in names are placeholders.
+    opponent(live[7])[14] = "Varsity Opponent Prep";
+    const parsed = parseSchedule(payload, SEASON);
+    expect(parsed.placeholderSkips).toEqual(live.slice(0, 7).map((c) => c[1]));
+    expect(parsed.games.map((g) => g.contestId)).toEqual(live.slice(7).map((c) => c[1]));
+    expect(parsed.teamsSeen.some((t) => /^(tournament|varsity|non varsity) opponent$/i.test(t.name.trim()))).toBe(false);
+    expect(parsed.anomalies).toEqual([]);
+  });
+
+  it("checks the date before the teams, so a contest is counted once", () => {
+    const { payload, live } = liveContests();
+    live[0][11] = "1900-01-01T19:00:00";
+    opponent(live[0])[14] = "Tournament Opponent";
+    const parsed = parseSchedule(payload, SEASON);
+    expect(parsed.dateSkips).toEqual([live[0][1]]);
+    expect(parsed.placeholderSkips).toEqual([]);
   });
 });

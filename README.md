@@ -137,6 +137,17 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   one), so each tick logs their aggregate count and reports it as deadSkips
   in the tick report; the bounded anomaly log window stays reserved for
   payload drift.
+- Junk contests: kickoffs dated outside the season window (August 1 through
+  January 31, keyed on the run's ET start date and rolling to the upcoming
+  season each February 1) are skipped as dateSkips. That covers 1900-01-01
+  "Date is TBA" placeholders, prior-season contests that a few team pages
+  still serve, and stray summer dates. Contests against a stand-in opponent
+  ("Tournament Opponent", "Varsity Opponent", "Non Varsity Opponent") or an
+  empty one (no id, an all-zero id, or no name) are skipped as
+  placeholderSkips, and the stand-in gets no teams row. Both counts sit next
+  to deadSkips in the tick report and the per-tick log. Junk rows stored
+  before the filters existed stay in games but age off the board at the next
+  full finalize, because their last_seen_run stops advancing.
 - Ghost-game aging: a contest adopted while Pregame and soft-deleted later
   keeps its games row, but the row's last_seen_run stops advancing, so it
   drops off the board as soon as the next full run finalizes. The daily

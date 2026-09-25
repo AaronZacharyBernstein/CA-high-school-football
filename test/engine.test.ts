@@ -1003,3 +1003,142 @@ describe("ghost sweep against the live Greenwood fixture", () => {
     expect(runs.n).toBe(1);
   });
 });
+
+// ---------------------------------------------------------------------------
+// A full sweep over the live 2026-09-25 CA fixtures (see scrape.test.ts),
+// each holding one junk contest: the skips are counted per tick like
+// deadSkips, none of them reach games or teams, and finalize's natl_rank
+// reset writes only rows that actually hold a stale rank.
+
+describe("full sweep junk filters and the natl_rank reset", () => {
+  const CA = [
+    {
+      file: "schedule-ca-vista-del-lago.json",
+      schoolId: "e384a4ce-117d-4115-bca1-c2069c5ce362",
+      url: "https://www.maxpreps.com/ca/moreno-valley/vista-del-lago-ravens/football/",
+    },
+    {
+      file: "schedule-ca-central-west.json",
+      schoolId: "f7c80b54-1b3a-4807-bbf6-2856524b9d0c",
+      url: "https://www.maxpreps.com/ca/fresno/central-west-grizzlies/football/",
+    },
+    {
+      file: "schedule-ca-florin.json",
+      schoolId: "25f824fe-bb34-4aa4-8062-f1bbafb33e3a",
+      url: "https://www.maxpreps.com/ca/sacramento/florin-panthers/football/",
+    },
+  ];
+
+  // Run 2 active in its schedule phase with the three CA pages queued, so
+  // one admin tick drains the queue and finalizes.
+  function seedCaSweep(): { f: Fixture; env: Env } {
+    const f = seedBase();
+    f.db
+      .prepare(
+        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued) VALUES (2, ?, 'active', ?, 3)",
+      )
+      .run(new Date().toISOString(), BID);
+    const insQueue = f.db.prepare(
+      "INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'sched', ?, ?)",
+    );
+    const schedules: Record<string, RouteResult> = {};
+    for (const t of CA) {
+      const url = scheduleUrl(BID, t.url);
+      insQueue.run(url, JSON.stringify({ schoolId: t.schoolId, name: t.file }));
+      schedules[url] = {
+        status: 200,
+        body: readFileSync(join(HERE, "..", "fixtures", t.file), "utf8"),
+      };
+    }
+    return { f, env: makeEnv(f.db, makeRoutes(schedules)) };
+  }
+
+  it("counts junk-date and placeholder skips alongside deadSkips and stores none of them", async () => {
+    const { f, env } = seedCaSweep();
+    const report = await tick(env, "admin");
+    expect(report.state).toBe("done");
+    expect(report.processed).toBe(3);
+    expect(report.deadSkips).toBe(2);
+    expect(report.dateSkips).toBe(1);
+    expect(report.placeholderSkips).toBe(2);
+
+    const stamped = f.db
+      .prepare("SELECT contest_id FROM games WHERE last_seen_run=2")
+      .all() as { contest_id: string }[];
+    // 10 + 9 + 8 real games; the three schedules share no contests.
+    expect(stamped).toHaveLength(27);
+    const ids = stamped.map((r) => r.contest_id);
+    for (const junk of [
+      "8700fc5f-8641-4bdc-a586-449d17ebe665",
+      "c3c1351e-ed2a-4420-aeec-642323123d31",
+      "f2a4f47c-af4e-4166-afd8-5a38bec20949",
+    ]) {
+      expect(ids).not.toContain(junk);
+      expect(f.db.prepare("SELECT 1 FROM games WHERE contest_id=?").get(junk)).toBeUndefined();
+    }
+    expect(f.db.prepare("SELECT 1 FROM games WHERE home_id='' OR away_id=''").get()).toBeUndefined();
+    expect(
+      f.db.prepare("SELECT 1 FROM teams WHERE school_id='23bae8a4-95f3-4f43-99bb-9c0a28566b66'").get(),
+    ).toBeUndefined();
+  });
+
+  it("keys the season window on the run's ET start, not the tick's clock or the UTC date", async () => {
+    const f = seedBase();
+    // Started 20:30 ET on Jan 31 (already Feb 1 in UTC); this tick runs on
+    // Feb 1 ET. The run still belongs to the 2026 season throughout.
+    f.db
+      .prepare(
+        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued) VALUES (2, ?, 'active', ?, 1)",
+      )
+      .run("2027-02-01T01:30:00.000Z", BID);
+    f.db
+      .prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'sched', ?, ?)")
+      .run(schedUrl("ng1"), JSON.stringify({ schoolId: "ng1", name: "Team ng1" }));
+    vi.setSystemTime(new Date("2027-02-01T12:00:00.000Z"));
+    const schedules = baseSchedules(f);
+    schedules[schedUrl("ng1")] = schedulePayload("9-3", [
+      contestTuple("gOct", "ng1", "gr1", "2026-10-02T19:00:00"),
+      contestTuple("gJan", "gr1", "ng1", "2027-01-15T12:00:00"),
+      contestTuple("gNext", "ng1", "gr1", "2027-08-27T19:00:00"),
+    ]);
+
+    const report = await tick(makeEnv(f.db, makeRoutes(schedules)), "admin");
+    expect(report.state).toBe("done");
+    expect(report.dateSkips).toBe(1);
+    const seen = (id: string) =>
+      (f.db.prepare("SELECT last_seen_run FROM games WHERE contest_id=?").get(id) as
+        | { last_seen_run: number }
+        | undefined)?.last_seen_run;
+    expect(seen("gOct")).toBe(2);
+    expect(seen("gJan")).toBe(2);
+    expect(seen("gNext")).toBeUndefined();
+  });
+
+  it("finalize nulls stale national ranks without rewriting rows already NULL", async () => {
+    const { f, env } = seedCaSweep();
+    const insNatl = f.db.prepare("INSERT INTO teams (school_id, name, natl_rank, natl_run) VALUES (?, ?, ?, ?)");
+    insNatl.run("natlCurrent", "Ranked by run 2", 5, 2);
+    insNatl.run("natlStale", "Ranked by run 1", 9, 1);
+    insNatl.run("natlNoRun", "Rank without a run", 12, null);
+    insNatl.run("natlCleared", "Cleared by an earlier finalize", null, 1);
+    // Every row the reset touches, changed value or not. seedBase's teams
+    // (natl_rank and natl_run both NULL) must not appear either.
+    f.db.exec(`
+      CREATE TEMP TABLE natl_writes (school_id TEXT);
+      CREATE TEMP TRIGGER natl_write_log AFTER UPDATE OF natl_rank ON teams
+      BEGIN INSERT INTO natl_writes VALUES (old.school_id); END;
+    `);
+
+    const report = await tick(env, "admin");
+    expect(report.state).toBe("done");
+    const writes = f.db.prepare("SELECT school_id FROM natl_writes ORDER BY school_id").all() as {
+      school_id: string;
+    }[];
+    expect(writes.map((w) => w.school_id)).toEqual(["natlNoRun", "natlStale"]);
+    const rank = (id: string) => team(f.db, id).natl_rank;
+    expect(rank("natlCurrent")).toBe(5);
+    expect(rank("natlStale")).toBeNull();
+    expect(rank("natlNoRun")).toBeNull();
+    expect(rank("natlCleared")).toBeNull();
+  });
+});

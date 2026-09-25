@@ -19,6 +19,7 @@ import {
   parseStateRankings,
   rankingQueueItems,
   scheduleUrl,
+  seasonWindow,
 } from "./scrape";
 import { addDays, todayEt } from "./util";
 
@@ -97,6 +98,8 @@ export interface TickReport {
   failed?: number;
   notFound?: number;
   deadSkips?: number;
+  dateSkips?: number;
+  placeholderSkips?: number;
   // Ghost sweep, patch ticks only: board-visible contests this tick hid
   // because their payload marked them Deleted or Canceled.
   hidden?: number;
@@ -412,6 +415,10 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
   let processed = 0;
   let notFound = 0;
   let deadSkips = 0;
+  let dateSkips = 0;
+  let placeholderSkips = 0;
+  // Keyed on the run's start so every tick of a run filters identically.
+  const season = seasonWindow(todayEt(Date.parse(run.started_at)));
 
   for (const o of outcomes) {
     if (o.kind !== "ok") {
@@ -437,9 +444,11 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
           );
         }
       } else {
-        const parsed = parseSchedule(o.payload);
+        const parsed = parseSchedule(o.payload, season);
         anomalies.push(...parsed.anomalies);
         deadSkips += parsed.deadSkips.length;
+        dateSkips += parsed.dateSkips.length;
+        placeholderSkips += parsed.placeholderSkips.length;
         // The schedule page carries the owning team's CURRENT record; the
         // rankings' overall field lags days behind. Overwrite the record
         // harvested from the rankings pass earlier in this same run. Every
@@ -516,6 +525,11 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
   // they are logged as a count and must not consume the bounded anomaly
   // window below, which exists to surface payload drift.
   if (deadSkips > 0) console.log(`run ${run.run_id} dead-contest skips: ${deadSkips}`);
+  if (dateSkips + placeholderSkips > 0) {
+    console.log(
+      `run ${run.run_id} junk-date skips: ${dateSkips}, placeholder-opponent skips: ${placeholderSkips}`,
+    );
+  }
   if (anomalies.length > 0) console.log(`run ${run.run_id} anomalies:`, anomalies.slice(0, 20));
 
   await maybeRecoverBuildId(env, run, notFound, outcomes.length);
@@ -608,8 +622,12 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
              ) WHERE last_seen_run = ?1`,
           )
           .bind(run.run_id),
+        // Rows already NULL are skipped: without the guard every team with a
+        // stale natl_run is rewritten each sweep (about 7,700 wasted writes).
         db
-          .prepare("UPDATE teams SET natl_rank=NULL WHERE natl_run IS NULL OR natl_run <> ?1")
+          .prepare(
+            "UPDATE teams SET natl_rank=NULL WHERE natl_rank IS NOT NULL AND (natl_run IS NULL OR natl_run <> ?1)",
+          )
           .bind(run.run_id),
         // Ghost-sweep reversal: contests a daily patch hid that this sweep
         // re-saw alive (the parser drops dead ones, so only live contests
@@ -653,6 +671,8 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
     failed: outcomes.length - processed,
     notFound,
     deadSkips,
+    dateSkips,
+    placeholderSkips,
     queue,
   };
 }
@@ -845,6 +865,9 @@ export async function patchTick(
   let processed = 0;
   let notFound = 0;
   let deadCandidates = 0;
+  // Only the record and the dead skips are read here, and dead skips are
+  // collected before the season filter, so the window cannot hide a ghost.
+  const season = seasonWindow(todayEt(Date.parse(run.started_at)));
 
   // The ghost sweep keys board visibility off the latest done full run.
   // The hide guard below uses last_seen_run >= serving because that is the
@@ -864,7 +887,7 @@ export async function patchTick(
       continue;
     }
     try {
-      const parsed = parseSchedule(o.payload);
+      const parsed = parseSchedule(o.payload, season);
       // Beyond the ghost sweep below, the patch path writes exactly one
       // thing: the owning team's record (and its updated_at, monotonic like
       // the full path's). games upserts, teamsSeen identity fills, and

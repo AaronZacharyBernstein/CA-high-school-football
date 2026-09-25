@@ -230,6 +230,23 @@ export interface DeadContest {
   state: string;
 }
 
+// Venue-local date bounds (YYYY-MM-DD, inclusive) of the season a sweep
+// collects. Kickoffs outside it are junk: 1900-01-01 "Date is TBA"
+// placeholders, prior-season contests (2023 to 2025 rows were live on
+// 2026-09-25), and stray summer dates such as 2026-06-25.
+export interface SeasonWindow {
+  start: string;
+  end: string;
+}
+
+// August 1 through January 31. February through July map to the upcoming
+// season, so the board looks forward once bowl games are over.
+export function seasonWindow(etDate: string): SeasonWindow {
+  const year = Number(etDate.slice(0, 4));
+  const startYear = etDate.slice(5, 7) === "01" ? year - 1 : year;
+  return { start: `${startYear}-08-01`, end: `${startYear + 1}-01-31` };
+}
+
 export interface ParsedSchedule {
   games: ParsedGame[];
   teamsSeen: TeamSeen[];
@@ -246,6 +263,11 @@ export interface ParsedSchedule {
   // logs their count as a single line instead. Patch runs also use the ids
   // to hide board-visible ghosts (the engine's ghost sweep).
   deadSkips: DeadContest[];
+  // Contest ids dropped for a kickoff outside the season window, and for a
+  // placeholder or empty team (see isPlaceholderTeam). Routine like
+  // deadSkips, so they are counted rather than logged as anomalies.
+  dateSkips: string[];
+  placeholderSkips: string[];
 }
 
 const CONTEST_STATE_RE = /^ContestState is (\w+)\./;
@@ -276,12 +298,26 @@ function ownerRecordFrom(payload: unknown): string | null {
 const DEAD_STATE_RE = /deleted|cancell?ed/i;
 const KICKOFF_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/;
 
-export function parseSchedule(payload: unknown): ParsedSchedule {
+// Stand-in opponents for unfilled schedule slots. They carry real-looking
+// school ids (with state "  "), so they are matched by name; an opponent
+// with no id, an all-zero id, or no name is equally a non-team.
+const PLACEHOLDER_NAMES = new Set(["tournament opponent", "varsity opponent", "non varsity opponent"]);
+
+function isPlaceholderTeam(t: unknown): boolean {
+  if (!Array.isArray(t)) return true;
+  const id = String(t[T_SCHOOL_ID] ?? "");
+  const name = String(t[T_NAME] ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+  return /^[0-]*$/.test(id) || name === "" || PLACEHOLDER_NAMES.has(name);
+}
+
+export function parseSchedule(payload: unknown, season: SeasonWindow): ParsedSchedule {
   const contests = (payload as { pageProps?: { contests?: Tuple[] } })?.pageProps?.contests ?? [];
   const games: ParsedGame[] = [];
   const teamsSeen = new Map<string, TeamSeen>();
   const anomalies: string[] = [];
   const deadSkips: DeadContest[] = [];
+  const dateSkips: string[] = [];
+  const placeholderSkips: string[] = [];
 
   for (const c of contests) {
     const contestId = String(c[C_ID] ?? "");
@@ -302,10 +338,19 @@ export function parseSchedule(payload: unknown): ParsedSchedule {
       anomalies.push(`skip ${contestId}: TBD or malformed kickoff ${JSON.stringify(kickoff)}`);
       continue;
     }
+    const dateLocal = kickoff.slice(0, 10);
+    if (dateLocal < season.start || dateLocal > season.end) {
+      dateSkips.push(contestId);
+      continue;
+    }
 
     const teams = c[C_TEAMS];
     if (!Array.isArray(teams) || teams.length !== 2) {
       anomalies.push(`skip ${contestId}: expected 2 teams`);
+      continue;
+    }
+    if (teams.some(isPlaceholderTeam)) {
+      placeholderSkips.push(contestId);
       continue;
     }
     const [first, second] = teams as [Tuple, Tuple];
@@ -356,7 +401,7 @@ export function parseSchedule(payload: unknown): ParsedSchedule {
 
     games.push({
       contestId,
-      dateLocal: kickoff.slice(0, 10),
+      dateLocal,
       kickoffLocal: kickoff,
       kickoffEt,
       homeId: String(home[T_SCHOOL_ID] ?? ""),
@@ -375,5 +420,7 @@ export function parseSchedule(payload: unknown): ParsedSchedule {
     ownerRecord: ownerRecordFrom(payload),
     anomalies,
     deadSkips,
+    dateSkips,
+    placeholderSkips,
   };
 }

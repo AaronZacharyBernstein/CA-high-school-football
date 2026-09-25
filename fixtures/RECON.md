@@ -94,6 +94,20 @@ tuple of both schedules was checked mechanically.
   (adopted alive by run 11 on 2026-08-17, soft-deleted upstream after).
   Fixture for the daily patch's ghost sweep: the patch must stamp
   games.hidden_at on it while its row is board-visible.
+- schedule-ca-vista-del-lago.json, schedule-ca-central-west.json,
+  schedule-ca-florin.json: California schedule payloads fetched 2026-09-25
+  with buildId f9f02208-6222a4aa during the CA sizing pass (see
+  docs/ca-focus-report.md). Each carries one junk contest the parser used to
+  store as a game: Vista del Lago's 8700fc5f-8641-4bdc-a586-449d17ebe665 is
+  dated 1900-01-01 with c[28] "Date is TBA." (the real Oct 2 game at
+  Liberty is listed separately); Central West's
+  c3c1351e-ed2a-4420-aeec-642323123d31 is against "Varsity Opponent"
+  (school 23bae8a4-95f3-4f43-99bb-9c0a28566b66, state "  "); Florin's
+  f2a4f47c-af4e-4166-afd8-5a38bec20949 has an opponent tuple whose identity
+  fields (school id, link, name, city, state, zip, mascot) are all null
+  while t[11] still says away (c[28] "Game has multi teams or invalid dual
+  teams."); the old parser stored it with away_id ''.
+  Fixtures for the junk-date and placeholder-opponent filters.
 - meta.json: fetch timestamp, buildId, chosen teams.
 
 ## Addendum (2026-08-12): current-season records in schedule payloads
