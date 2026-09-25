@@ -23,7 +23,7 @@
     // cron's 0=Sunday: numeric days here fired a day early until 2026-08-12.
     // Named days are unambiguous; keep them. Every tick within a window
     // drains one queue batch; the first tick seeds the run.
-    "crons": ["* 3-4 * * MON", "* 9-10 * * THU", "* 3-4 * * FRI", "* 14-15 * * *"]
+    "crons": ["* 3-4 * * MON", "* 11-12 * * THU", "* 3-4 * * FRI", "* 14-15 * * *"]
   },
   "durable_objects": {
     "bindings": [
