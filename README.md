@@ -66,7 +66,11 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   drains.
 - buildId rotates on every MaxPreps deploy. On 3+ data-route 404s in a batch
   (or a fully-404 tail batch), the worker re-resolves it, rewrites pending
-  URLs, and refunds their attempts.
+  URLs, and refunds their attempts. Every lookup (seeds and that recovery,
+  cron or admin) fetches the source page with a unique `?cb=` query plus
+  no-cache headers: MaxPreps' CDN caches that HTML per edge, and on
+  2026-09-25 the Fetcher DO's edge kept serving the retired buildId for
+  about 20 minutes, so both a seed and the recovery re-read the dead id.
 - Daily patch: a fourth cron window, `* 14-15 * * *` (~10am ET, after West
   Coast and Hawaii scores post overnight), runs a lightweight patch run
   instead of a full scrape (`scheduled()` routes on the exact `event.cron`

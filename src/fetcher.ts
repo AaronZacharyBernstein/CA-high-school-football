@@ -9,7 +9,11 @@
 // a North America location hint so egress always matches the context that
 // works. The object keeps no state; it exists purely as a placement anchor.
 
-import { ORIGIN, USER_AGENT } from "./scrape";
+import { NO_CACHE_HEADERS, ORIGIN, USER_AGENT } from "./scrape";
+
+// Request headers the engine may set that ride along upstream: only the
+// cache directives of the buildId lookup. Everything else stays behind.
+const FORWARDED_HEADERS = Object.keys(NO_CACHE_HEADERS);
 
 export class Fetcher {
   async fetch(req: Request): Promise<Response> {
@@ -19,10 +23,12 @@ export class Fetcher {
     }
     // Bound every upstream fetch: a hung MaxPreps response must not let a
     // tick outlive the queue's stale-claim window and write late.
-    const res = await fetch(target, {
-      headers: { "user-agent": USER_AGENT },
-      signal: AbortSignal.timeout(20_000),
-    });
+    const headers = new Headers({ "user-agent": USER_AGENT });
+    for (const name of FORWARDED_HEADERS) {
+      const value = req.headers.get(name);
+      if (value) headers.set(name, value);
+    }
+    const res = await fetch(target, { headers, signal: AbortSignal.timeout(20_000) });
     // Re-wrap so the worker sees a plain response with the upstream status;
     // the engine's 404/!ok handling works unchanged.
     return new Response(res.body, { status: res.status });

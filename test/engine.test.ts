@@ -15,7 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiDates, apiGames } from "../src/api";
-import { patchTick, tick, type Env } from "../src/engine";
+import { PATCH_CRON, patchTick, tick, type Env } from "../src/engine";
 import worker from "../src/index";
 import { BUILD_ID_SOURCE_URL, ORIGIN, scheduleUrl } from "../src/scrape";
 import { addDays, todayEt } from "../src/util";
@@ -95,16 +95,19 @@ class FakeD1 {
 
 type RouteResult = { status: number; body: string };
 type Routes = (url: string) => RouteResult | Promise<RouteResult>;
+// Every request the engine sent through the DO: target URL plus headers.
+type FetchLog = { url: string; headers: Headers }[];
 
-function makeEnv(db: DatabaseSync, routes: Routes, adminKey?: string): Env {
+function makeEnv(db: DatabaseSync, routes: Routes, adminKey?: string, log?: FetchLog): Env {
   return {
     DB: new FakeD1(db) as unknown as D1Database,
     ADMIN_KEY: adminKey,
     FETCHER: {
       idFromName: (name: string) => name,
       get: () => ({
-        fetch: async (proxyUrl: string) => {
+        fetch: async (proxyUrl: string, init?: RequestInit) => {
           const target = new URL(proxyUrl).searchParams.get("url") ?? "";
+          log?.push({ url: target, headers: new Headers(init?.headers) });
           const r = await routes(target);
           return new Response(r.body, { status: r.status });
         },
@@ -114,6 +117,8 @@ function makeEnv(db: DatabaseSync, routes: Routes, adminKey?: string): Env {
 }
 
 const BID = "bid-fresh-1";
+// What a stale CDN edge still embeds after a MaxPreps deploy (2026-09-25).
+const STALE_BID = "bid-stale-edge";
 const teamUrl = (id: string) => `${ORIGIN}/xx/city/${id}/football/`;
 const schedUrl = (id: string) => `${ORIGIN}/_next/data/${BID}/xx/city/${id}/football/schedule/.json`;
 
@@ -121,11 +126,19 @@ const EMPTY_RANKINGS = JSON.stringify({
   pageProps: { rankingsListData: { rankings: [], totalCount: 0 } },
 });
 
+// The bare buildId page models a stale CDN edge: it still embeds a retired
+// buildId whose data routes 404. Only a cache-busted lookup reaches the
+// current one, and schedule routes are keyed on BID, so every seeding test
+// in this file also fails if a lookup ever skips the buster.
 function makeRoutes(schedules: Record<string, RouteResult>): Routes {
   return (url) => {
     if (url === BUILD_ID_SOURCE_URL) {
+      return { status: 200, body: `<script>{"buildId":"${STALE_BID}","x":1}</script>` };
+    }
+    if (url.startsWith(`${BUILD_ID_SOURCE_URL}?cb=`)) {
       return { status: 200, body: `<script>{"buildId":"${BID}","x":1}</script>` };
     }
+    if (url.includes(`/_next/data/${STALE_BID}/`)) return { status: 404, body: "not found" };
     if (url in schedules) return schedules[url];
     if (url.includes("/rankings/")) return { status: 200, body: EMPTY_RANKINGS };
     return { status: 404, body: "not found" };
@@ -1140,5 +1153,133 @@ describe("full sweep junk filters and the natl_rank reset", () => {
     expect(rank("natlStale")).toBeNull();
     expect(rank("natlNoRun")).toBeNull();
     expect(rank("natlCleared")).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Stale CDN edges (2026-09-25): after a MaxPreps deploy, the Fetcher DO's
+// edge kept serving the buildId page with the retired id for ~20 minutes,
+// so a seed took the dead id and the recovery path re-read it. Unattended
+// cron sweeps are the case that matters, so these drive the real scheduled
+// handler; makeRoutes serves STALE_BID to any un-busted lookup.
+
+describe("buildId lookups bypass stale CDN edges on the scheduled paths", () => {
+  async function fireCron(env: Env, cron: string): Promise<void> {
+    const pending: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => pending.push(p) } as unknown as ExecutionContext;
+    await worker.scheduled({ cron, scheduledTime: Date.now() } as unknown as ScheduledController, env, ctx);
+    await Promise.all(pending);
+  }
+
+  // Each lookup must be cache-busted and carry the no-cache directives.
+  function expectBustedLookups(log: FetchLog, count: number): void {
+    const lookups = log.filter((r) => r.url.split("?")[0] === BUILD_ID_SOURCE_URL);
+    expect(lookups).toHaveLength(count);
+    for (const r of lookups) {
+      expect(r.url).toMatch(/\?cb=\d+$/);
+      expect(r.headers.get("cache-control")).toBe("no-cache");
+      expect(r.headers.get("pragma")).toBe("no-cache");
+    }
+    // Data-route fetches carry no cache directives.
+    for (const r of log.filter((x) => x.url.includes("/_next/data/"))) {
+      expect(r.headers.get("cache-control")).toBeNull();
+    }
+  }
+
+  it("a cron full sweep seeds with the current buildId", async () => {
+    const f = seedBase();
+    const log: FetchLog = [];
+    // Run 1 finished 8h ago, outside the cron reseed guard, so this seeds.
+    await fireCron(makeEnv(f.db, makeRoutes({}), undefined, log), "* 3-4 * * MON");
+    expect(run(f.db, 2)!.build_id).toBe(BID);
+    // All 111 ranking pages were fetched on the current id; none 404'd.
+    const done = f.db
+      .prepare("SELECT COUNT(*) AS n FROM scrape_queue WHERE run_id=2 AND status='done' AND url LIKE ?")
+      .get(`%/_next/data/${BID}/%`) as { n: number };
+    expect(done.n).toBe(111);
+    expect(log.some((r) => r.url.includes(STALE_BID))).toBe(false);
+    expectBustedLookups(log, 1);
+  });
+
+  it("a cron patch seeds with the current buildId and refreshes records", async () => {
+    const f = seedBase();
+    const log: FetchLog = [];
+    await fireCron(makeEnv(f.db, makeRoutes(baseSchedules(f)), undefined, log), PATCH_CRON);
+    const run2 = run(f.db, 2)!;
+    expect(run2.status).toBe("patch_done");
+    expect(run2.build_id).toBe(BID);
+    // Schedule routes only exist under BID, so records prove the fetches hit.
+    expect(team(f.db, "ng1").record).toBe("1-0");
+    expect(team(f.db, "gr1").record).toBe("0-1");
+    expect(log.some((r) => r.url.includes(STALE_BID))).toBe(false);
+    expectBustedLookups(log, 1);
+  });
+
+  it("a cron tick recovers a run seeded on a stale buildId", async () => {
+    const f = seedBase();
+    // Run 2 was seeded while the edge was stale: its ranking URLs 404.
+    f.db
+      .prepare(
+        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued) VALUES (2, ?, 'active', ?, 0)",
+      )
+      .run(new Date().toISOString(), STALE_BID);
+    const insQueue = f.db.prepare(
+      "INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'state', ?, ?)",
+    );
+    for (const slug of ["ga", "tx", "pa"]) {
+      insQueue.run(
+        `${ORIGIN}/_next/data/${STALE_BID}/${slug}/football/rankings/1/.json`,
+        JSON.stringify({ slug, page: 1 }),
+      );
+    }
+    const log: FetchLog = [];
+    await fireCron(makeEnv(f.db, makeRoutes({}), undefined, log), "* 3-4 * * MON");
+
+    expect(run(f.db, 2)!.build_id).toBe(BID);
+    const rows = f.db
+      .prepare("SELECT url, status, attempts FROM scrape_queue WHERE run_id=2 ORDER BY id")
+      .all() as { url: string; status: string; attempts: number }[];
+    expect(rows).toHaveLength(3);
+    for (const r of rows) {
+      expect(r.url).toContain(`/_next/data/${BID}/`);
+      expect(r.status).toBe("pending");
+      expect(r.attempts).toBe(0);
+    }
+    expectBustedLookups(log, 1);
+  });
+
+  it("a cron patch tick recovers a patch run seeded on a stale buildId, then drains", async () => {
+    const f = seedBase();
+    f.db
+      .prepare(
+        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued) VALUES (2, ?, 'patch_active', ?, 0)",
+      )
+      .run(new Date().toISOString(), STALE_BID);
+    const insQueue = f.db.prepare(
+      "INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'sched', ?, ?)",
+    );
+    for (const id of ["ng1", "gr1", "la1"]) {
+      insQueue.run(schedUrl(id).replace(BID, STALE_BID), JSON.stringify({ schoolId: id, name: `Team ${id}` }));
+    }
+    const log: FetchLog = [];
+    const env = makeEnv(f.db, makeRoutes(baseSchedules(f)), undefined, log);
+
+    await fireCron(env, PATCH_CRON);
+    expect(run(f.db, 2)!.build_id).toBe(BID);
+    const rows = f.db
+      .prepare("SELECT url, status, attempts FROM scrape_queue WHERE run_id=2 ORDER BY id")
+      .all() as { url: string; status: string; attempts: number }[];
+    expect(rows.map((r) => r.url)).toEqual(["ng1", "gr1", "la1"].map(schedUrl));
+    for (const r of rows) {
+      expect(r.status).toBe("pending");
+      expect(r.attempts).toBe(0);
+    }
+    expectBustedLookups(log, 1);
+
+    // The next cron tick drains the rewritten queue on the current id.
+    await fireCron(env, PATCH_CRON);
+    expect(run(f.db, 2)!.status).toBe("patch_done");
+    expect(team(f.db, "ng1").record).toBe("1-0");
+    expect(team(f.db, "la1").record).toBe("1-0");
   });
 });

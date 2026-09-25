@@ -103,7 +103,7 @@ Answers to the questions asked during this discovery pass.
 | Record refresh for a team already refreshed after its game | Skip it (refreshed later than kickoff plus about 6 hours) |
 | Default date and kickoff display | Pacific time (game dates stay venue-local `date_local`) |
 | Placeholder opponents ("Tournament Opponent", "Varsity Opponent", empty) | Hide |
-| National rank shown | Keep the editorial MaxPreps Top 100 (the payloads' computer national rank was offered and declined) |
+| National rank shown | Keep the editorial MaxPreps Top 100. The schedule payloads' computer national rank was offered and declined; it appears only in 8-man payloads (`teamContext.rankingsData` rankingType 0, "National", MaxPreps' 8-man national list, e.g. Delta #1696 and Florin #1612 in fixtures/schedule-ca-florin.json), never in 11-man payloads |
 
 ## Headline numbers
 

@@ -14,6 +14,24 @@ export const USER_AGENT =
 // Cheap page whose HTML embeds the current Next.js buildId.
 export const BUILD_ID_SOURCE_URL = `${ORIGIN}/pa/football/rankings/1/`;
 
+// MaxPreps' CDN caches that HTML per edge (X-Cache ... HIT, Age in minutes)
+// despite cache-control: no-store, so right after a MaxPreps deploy an edge
+// can keep serving the retired buildId. On 2026-09-25 the Fetcher DO's edge
+// did so for about 20 minutes while other edges had the new one, and every
+// data route 404'd. A unique query string misses every cache tier (probed
+// live: MISS, MISS, MISS, Age 0); no-cache request headers alone still HIT.
+export function buildIdSourceUrl(nowMs: number): string {
+  return `${BUILD_ID_SOURCE_URL}?cb=${nowMs}`;
+}
+
+// Sent with the buildId lookup and forwarded upstream by the Fetcher DO.
+// MaxPreps' CDN ignores them (the query string does the bypassing); they
+// cover any cache on the path that does honor them.
+export const NO_CACHE_HEADERS: Record<string, string> = {
+  "cache-control": "no-cache",
+  pragma: "no-cache",
+};
+
 // The id is embedded in a JSON-escaped context, so a greedy [^"]+ capture
 // picks up a trailing escape sequence. Constrain to the id's alphabet.
 const BUILD_ID_RE = /"buildId":"([a-zA-Z0-9._-]+)/;

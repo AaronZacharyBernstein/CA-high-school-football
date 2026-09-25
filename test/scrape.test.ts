@@ -3,7 +3,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  BUILD_ID_SOURCE_URL,
   STATE_SLUGS,
+  buildIdSourceUrl,
   cityFromFormattedName,
   cutoffFor,
   extractBuildId,
@@ -86,6 +88,14 @@ describe("extractBuildId", () => {
     // in the embedded page props). A greedy [^"]+ capture returns the id
     // plus the escape and 404s every data route built from it.
     expect(extractBuildId('"buildId":"63448f28-5f00cc6a\\n"')).toBe("63448f28-5f00cc6a");
+  });
+});
+
+describe("buildIdSourceUrl", () => {
+  it("cache-busts the buildId page with a per-call query string on the same path", () => {
+    expect(buildIdSourceUrl(1790000000000)).toBe(`${BUILD_ID_SOURCE_URL}?cb=1790000000000`);
+    expect(buildIdSourceUrl(1)).not.toBe(buildIdSourceUrl(2));
+    expect(new URL(buildIdSourceUrl(5)).pathname).toBe(new URL(BUILD_ID_SOURCE_URL).pathname);
   });
 });
 

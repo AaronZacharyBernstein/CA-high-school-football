@@ -12,7 +12,8 @@
 // tracked-team floor stops payload drift from publishing a gutted board.
 
 import {
-  BUILD_ID_SOURCE_URL,
+  NO_CACHE_HEADERS,
+  buildIdSourceUrl,
   extractBuildId,
   parseNatlRankings,
   parseSchedule,
@@ -114,23 +115,28 @@ export interface TickReport {
 // object is placed accordingly (hints only apply on first creation).
 const FETCHER_NAME = "maxpreps-enam-1";
 
-function proxied(env: Env, url: string): Promise<Response> {
+function proxied(env: Env, url: string, headers?: Record<string, string>): Promise<Response> {
   const stub = env.FETCHER.get(env.FETCHER.idFromName(FETCHER_NAME), { locationHint: "enam" });
   // The DO bounds its upstream fetch at 20s; this outer bound covers the DO
   // hop itself so no tick can stall on a single page indefinitely.
   return stub.fetch(`https://fetcher.internal/?url=${encodeURIComponent(url)}`, {
+    headers,
     signal: AbortSignal.timeout(25_000),
   });
 }
 
-async function fetchText(env: Env, url: string): Promise<string> {
-  const res = await proxied(env, url);
+async function fetchText(env: Env, url: string, headers?: Record<string, string>): Promise<string> {
+  const res = await proxied(env, url, headers);
   if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
   return res.text();
 }
 
+// Every buildId lookup (full and patch seeds, cron or admin, and the
+// mid-run recovery in maybeRecoverBuildId) goes through here, so all of
+// them bypass stale CDN edges; see buildIdSourceUrl.
 async function resolveBuildId(env: Env): Promise<string> {
-  const bid = extractBuildId(await fetchText(env, BUILD_ID_SOURCE_URL));
+  const html = await fetchText(env, buildIdSourceUrl(Date.now()), NO_CACHE_HEADERS);
+  const bid = extractBuildId(html);
   if (!bid) throw new Error("buildId not found in source page");
   return bid;
 }
