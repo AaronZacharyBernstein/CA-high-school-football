@@ -1336,6 +1336,33 @@ the daily 14-15 windows as they are.
 - Until a pivot run finalizes, the serving run has no `is_ca` or pool data,
   so both tabs would be empty. Phase 7 handles this by ordering the deploys.
 
+Phase 4 as built (2026-09-25):
+
+- `/api/games?date=&scope=ca|natl` (scope defaults to `ca`, date to today
+  in Pacific time) and `/api/dates` returning `{ ca, natl }` count maps,
+  the national count capped at each date's cut (20 on the venue-local
+  Friday, 10 otherwise). The California list is every `is_ca = 1` game,
+  the other side any team, sorted by `avg_score` (NULLs last), kickoff,
+  contest id; the national list is `is_ca = 0` games with both teams in the
+  published pool, by `matchup_score`, cut in SQL.
+- Each team carries its list state and physical state, section, section
+  division and league, and guarded fields. The freshness window is the 7
+  days before the serving run finished (the instant finalize took
+  avg_score's own floor), so the list never sorts by a rating it hides: a
+  rating needs a run in the window to have listed the team; a state rank
+  also counts the team's own payload (enrichment), which is the only source
+  for Alaska opponents; a record counts the serving run's tracking, the
+  team's own payload, or a listing.
+- `pivotReady` comes from the serving run's `runs.engine` mark, so an
+  off-season California-first run that stored no game still counts.
+- Each request makes two D1 round trips: one statement for the serving run,
+  its mark and the fresh-run floor (through a new `idx_runs_started`,
+  added to migration 0003 and the local D1), and one for the list or both
+  count maps (`UNION ALL`, each arm seeking `idx_games_ca_date`).
+- Reviewed with three lenses (correctness, SQL performance at production
+  scale, mutation testing): the fixes above came from it, and 7 killing
+  tests were added for the gaps it found.
+
 **Phase 5: frontend.** Tabs, filters and the chosen badges as in F. Density,
 grouping, rendering and the remaining F options are settled at the start of
 this phase, from local mockups.

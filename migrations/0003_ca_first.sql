@@ -104,6 +104,11 @@ CREATE INDEX idx_games_ca_date ON games(is_ca, date_local);
 -- old cutoffs.
 ALTER TABLE runs ADD COLUMN engine TEXT;
 
+-- The first run started within a freshness window (the engine's and the
+-- API's rating floor) is found through this index without walking older
+-- runs, which otherwise grow by about 520 a year.
+CREATE INDEX idx_runs_started ON runs(started_at);
+
 -- California contests MaxPreps has not dated yet (kickoff 1900-01-01 with
 -- "Date is TBA.", form 'tba', or a null kickoff, form 'null'), seen in a
 -- California team's own schedule payload. Keyed by contest so the count is

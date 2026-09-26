@@ -2,10 +2,9 @@
 
 Private pregame discovery board for US high school varsity football. A
 Cloudflare Worker scrapes MaxPreps three times weekly, stores rankings and
-schedules in D1, and serves a one-page React board of upcoming games where
-BOTH teams are tracked: every California-list school plus the national pool
-of the top non-California teams by rating (California-first, see
-docs/ca-focus-report.md).
+schedules in D1, and serves a one-page React board of upcoming games in two
+lists: every California game, and the day's top games between the nation's
+best non-California teams (California-first, see docs/ca-focus-report.md).
 
 Live at: https://hs-slate.aaronbernstein2005.workers.dev
 
@@ -16,18 +15,34 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   Nevada's list (~1,056, the California scope), and the national pool: the
   top 350 non-California teams by rating (500 from November 1 through
   January). Alaska is excluded. About 1,406 teams (1,556 from November).
-- A game appears only when both teams are tracked. Each day's slate sorts by
-  `matchup_score = MIN(home rating, away rating)` descending: a matchup is
-  only as good as its weaker team.
-- Games bucket by venue-local date; kickoff displays in ET.
+- California list (`scope=ca`): every game with a California-scope team on
+  either side, whoever the opponent is (out-of-state opponents included),
+  except games against an unlisted California school whose own payload
+  shows an 8-man league or division. Sorted by `avg_score`, the average of
+  both ratings (the California team's own rating when the opponent has no
+  fresh one).
+- National list (`scope=natl`): games between two national-pool teams,
+  sorted by `matchup_score = MIN(home rating, away rating)` (a matchup is
+  only as good as its weaker team), cut to the top 20 on Fridays and the
+  top 10 on other days, or fewer when fewer qualify.
+- Games bucket by venue-local date. The default day is today in Pacific
+  time. Kickoffs come back as ET ISO strings with an offset (`kickoffEt`),
+  which the frontend formats.
+- Freshness, judged over the 7 days before the serving run finished (the
+  instant avg_score was computed, so the list never sorts by a hidden
+  rating): an opponent's rating shows only when a run in that window listed
+  it; its state rank also when its own payload gave it (enrichment; Alaska
+  has no rankings page to read); its record when the serving run tracked
+  it, its own payload refreshed it, or a run in the window listed it.
+  Otherwise the field is null (a dash in the UI).
 
 ## Endpoints
 
 | Route | Description |
 |---|---|
 | `GET /` | The board (React SPA served as worker static assets) |
-| `GET /api/games?date=YYYY-MM-DD` | Qualifying games for a date (default today ET), joined with both teams, sorted by matchup_score DESC NULLs last, then kickoff |
-| `GET /api/dates?from=&to=` | Per-date qualifying game counts for the date strip |
+| `GET /api/games?date=YYYY-MM-DD&scope=ca\|natl` | One list for a date (default today PT, scope `ca`), joined with both teams (list and physical state, section, division, league, guarded rank, rating and record). `ca` sorts by avg_score, `natl` by matchup_score with the day's cut (`cut` in the response). `pivotReady: false` while the serving run predates the California-first engine (read from runs.engine) |
+| `GET /api/dates?from=&to=` | Per-date counts for the date strip, one map per list: `{ ca: {...}, natl: {...} }`, the national count capped at the day's cut |
 | `GET /api/meta` | Recent runs |
 | `GET /admin/run?key=ADMIN_KEY` | Seed a full run if none is active, then drain one batch (~250 fetches). Hit repeatedly (~10x) for a full manual refresh |
 | `GET /admin/run?key=ADMIN_KEY&mode=patch` | Seed and drain a daily patch: record refresh plus ghost sweep (see Refresh mechanics). Optional `dates=YYYY-MM-DD[,YYYY-MM-DD]` overrides the seed window, e.g. `dates=<today>` to force a same-day ghost check, or to patch tonight's records before the ET day rolls over |

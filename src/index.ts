@@ -20,7 +20,9 @@ export default {
     const url = new URL(req.url);
     const path = url.pathname;
 
-    if (path === "/api/games") return apiGames(env, url.searchParams.get("date"));
+    if (path === "/api/games") {
+      return apiGames(env, url.searchParams.get("date"), url.searchParams.get("scope"));
+    }
     if (path === "/api/dates") {
       return apiDates(env, url.searchParams.get("from"), url.searchParams.get("to"));
     }
@@ -56,7 +58,7 @@ export default {
     }
 
     // Static assets take over here in Phase 6.
-    return new Response("hs-slate API. See /api/games, /api/dates, /api/meta.", {
+    return new Response("hs-slate API. See /api/games?scope=ca|natl, /api/dates, /api/meta.", {
       headers: { "content-type": "text/plain" },
     });
   },

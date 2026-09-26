@@ -199,8 +199,20 @@ export function addDays(date: string, days: number): string {
 
 // Current date in Eastern Time as YYYY-MM-DD (en-CA formats exactly that).
 export function todayEt(nowMs: number = Date.now()): string {
+  return todayIn(ET_ZONE, nowMs);
+}
+
+// Current date in Pacific Time: the board's default day (the audience is
+// Californian; report G Phase 4). The engine's run windows stay ET.
+export const PT_ZONE = "America/Los_Angeles";
+
+export function todayPt(nowMs: number = Date.now()): string {
+  return todayIn(PT_ZONE, nowMs);
+}
+
+function todayIn(zone: string, nowMs: number): string {
   return new Intl.DateTimeFormat("en-CA", {
-    timeZone: ET_ZONE,
+    timeZone: zone,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",

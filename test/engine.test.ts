@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { apiDates, apiGames } from "../src/api";
+import { SERVING_SQL, apiDates, apiGames } from "../src/api";
 import { LIMITS, PATCH_CRON, patchTick, tick, type Env } from "../src/engine";
 import worker from "../src/index";
 import { BUILD_ID_SOURCE_URL, ORIGIN, scheduleUrl } from "../src/scrape";
@@ -232,21 +232,24 @@ function seedBase(dates?: { d1: string; d2: string }): Fixture {
   // satisfied by the run type they claim to test.
   const run1Iso = hoursAgo(8);
   db.prepare(
-    `INSERT INTO runs (run_id, started_at, finished_at, status, build_id, schedules_enqueued, pages, notes)
-     VALUES (1, ?, ?, 'done', 'bid-old', 7, 118, 'failed items: 0')`,
+    `INSERT INTO runs (run_id, started_at, finished_at, status, build_id, schedules_enqueued, pages, notes, engine)
+     VALUES (1, ?, ?, 'done', 'bid-old', 7, 118, 'failed items: 0', 'ca-first')`,
   ).run(run1Iso, run1Iso);
   const insTeam = db.prepare(
     `INSERT INTO teams (school_id, name, city, state, state_rank, rating, record, team_url, mascot_url, tracked_run, updated_at)
      VALUES (?, ?, 'City', 'GA', 1, 50.0, '0-0', ?, NULL, ?, ?)`,
   );
   for (const id of [...PATCHED, "idle1"]) insTeam.run(id, `Team ${id}`, teamUrl(id), 1, OLD_ISO);
+  // The tracked Georgia teams form run 1's national pool, so run 1's games
+  // (is_ca = 0) are the national list the read API serves.
+  db.prepare("UPDATE teams SET natl_pool_run = tracked_run WHERE tracked_run IS NOT NULL").run();
   db.prepare(
     "INSERT INTO teams (school_id, name, team_url, tracked_run, updated_at) VALUES ('ut1', 'Team ut1', ?, NULL, ?)",
   ).run(teamUrl("ut1"), OLD_ISO);
   const insGame = db.prepare(
     `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral,
-                        venue_city, venue_state, box_url, status, matchup_score, last_seen_run)
-     VALUES (?, ?, ?, ?, ?, ?, 0, 'City', 'GA', NULL, 'Scheduled', 50.0, 1)`,
+                        venue_city, venue_state, box_url, status, matchup_score, is_ca, last_seen_run)
+     VALUES (?, ?, ?, ?, ?, ?, 0, 'City', 'GA', NULL, 'Scheduled', 50.0, 0, 1)`,
   );
   const kick = (d: string) => [`${d}T19:30:00`, `${d}T19:30:00-04:00`];
   insGame.run("g1", d1, ...kick(d1), "ng1", "gr1");
@@ -354,7 +357,7 @@ describe("patch run lifecycle", () => {
     const env = makeEnv(f.db, makeRoutes(baseSchedules(f)));
     await patchTick(env, "admin");
 
-    const games = await bodyOf(await apiGames(env, f.d1));
+    const games = await bodyOf(await apiGames(env, f.d1, "natl"));
     expect(games.runId).toBe(1);
     const gameRows = games.games as { home: { record: string }; away: { record: string } }[];
     expect(gameRows).toHaveLength(1); // g1 only: g3 has an untracked side
@@ -363,7 +366,7 @@ describe("patch run lifecycle", () => {
 
     const dates = await bodyOf(await apiDates(env, f.d2, f.d1));
     expect(dates.runId).toBe(1);
-    expect(dates.dates).toEqual({ [f.d1]: 1, [f.d2]: 1 });
+    expect(dates.natl).toEqual({ [f.d1]: 1, [f.d2]: 1 });
   });
 
   it("honors explicit seed dates from the admin trigger", async () => {
@@ -647,14 +650,14 @@ describe("ghost sweep (hidden_at)", () => {
     const tomorrow = addDays(today, 1);
     const dayAfter = addDays(today, 2);
     const insTeam = f.db.prepare(
-      `INSERT INTO teams (school_id, name, city, state, state_rank, rating, record, team_url, mascot_url, tracked_run, updated_at)
-       VALUES (?, ?, 'City', 'GA', 2, 40.0, '0-0', ?, NULL, 1, ?)`,
+      `INSERT INTO teams (school_id, name, city, state, state_rank, rating, record, team_url, mascot_url, tracked_run, natl_pool_run, updated_at)
+       VALUES (?, ?, 'City', 'GA', 2, 40.0, '0-0', ?, NULL, 1, 1, ?)`,
     );
     for (const id of ["lk1", "lk2", "lk3", "lk4"]) insTeam.run(id, `Team ${id}`, teamUrl(id), OLD_ISO);
     const insGame = f.db.prepare(
       `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral,
-                          venue_city, venue_state, box_url, status, matchup_score, last_seen_run, hidden_at)
-       VALUES (?, ?, ?, ?, ?, ?, 0, 'City', 'GA', NULL, 'Pregame', 40.0, 1, ?)`,
+                          venue_city, venue_state, box_url, status, matchup_score, is_ca, last_seen_run, hidden_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, 'City', 'GA', NULL, 'Pregame', 40.0, 0, 1, ?)`,
     );
     const kick = (d: string) => [`${d}T19:30:00`, `${d}T19:30:00-04:00`];
     // gGhost: board-visible tomorrow. ng1 also played yesterday, so it
@@ -676,7 +679,7 @@ describe("ghost sweep (hidden_at)", () => {
     const env = makeEnv(f.db, makeRoutes(schedules));
 
     const before = await bodyOf(await apiDates(env, f.d2, dayAfter));
-    expect((before.dates as Record<string, number>)[tomorrow]).toBe(1);
+    expect((before.natl as Record<string, number>)[tomorrow]).toBe(1);
 
     const report = await patchTick(env, "admin");
     expect(report.state).toBe("done");
@@ -702,11 +705,11 @@ describe("ghost sweep (hidden_at)", () => {
 
     // Both endpoints stop serving the ghost; every other date's output is
     // exactly what it was, and no row beyond gGhost gained a hidden_at.
-    const games = await bodyOf(await apiGames(env, tomorrow));
+    const games = await bodyOf(await apiGames(env, tomorrow, "natl"));
     expect(games.runId).toBe(1);
     expect(games.games).toEqual([]);
     const dates = await bodyOf(await apiDates(env, f.d2, dayAfter));
-    expect(dates.dates).toEqual({ [f.d1]: 1, [f.d2]: 1 });
+    expect(dates.natl).toEqual({ [f.d1]: 1, [f.d2]: 1 });
     const hiddenRows = f.db
       .prepare("SELECT contest_id FROM games WHERE hidden_at IS NOT NULL ORDER BY contest_id")
       .all() as { contest_id: string }[];
@@ -728,8 +731,8 @@ describe("ghost sweep (hidden_at)", () => {
     f.db
       .prepare(
         `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral,
-                            venue_city, venue_state, box_url, status, matchup_score, last_seen_run)
-         VALUES ('gAhead', ?, ?, ?, 'ng1', 'gr1', 0, 'City', 'GA', NULL, 'Pregame', 50.0, 2)`,
+                            venue_city, venue_state, box_url, status, matchup_score, is_ca, last_seen_run)
+         VALUES ('gAhead', ?, ?, ?, 'ng1', 'gr1', 0, 'City', 'GA', NULL, 'Pregame', 50.0, 0, 2)`,
       )
       .run(today, `${today}T19:30:00`, `${today}T19:30:00-04:00`);
     const schedules = baseSchedules(f);
@@ -738,14 +741,14 @@ describe("ghost sweep (hidden_at)", () => {
     ]);
     const env = makeEnv(f.db, makeRoutes(schedules));
 
-    const before = await bodyOf(await apiGames(env, today));
+    const before = await bodyOf(await apiGames(env, today, "natl"));
     expect((before.games as { contestId: string }[]).map((g) => g.contestId)).toContain("gAhead");
 
     const report = await patchTick(env, "admin");
     expect(report.state).toBe("done");
     expect(report.hidden).toBe(1);
     expect(game(f.db, "gAhead")!.hidden_at).not.toBeNull();
-    const after = await bodyOf(await apiGames(env, today));
+    const after = await bodyOf(await apiGames(env, today, "natl"));
     expect(after.games).toEqual([]);
     expect(run(f.db, 2)?.status).toBe("active");
   });
@@ -761,8 +764,8 @@ describe("ghost sweep (hidden_at)", () => {
     f.db
       .prepare(
         `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral,
-                            venue_city, venue_state, box_url, status, matchup_score, last_seen_run, hidden_at)
-         VALUES ('gGone', ?, ?, ?, 'ng1', 'gr1', 0, 'City', 'GA', NULL, 'Pregame', 50.0, 1, ?)`,
+                            venue_city, venue_state, box_url, status, matchup_score, is_ca, last_seen_run, hidden_at)
+         VALUES ('gGone', ?, ?, ?, 'ng1', 'gr1', 0, 'City', 'GA', NULL, 'Pregame', 50.0, 0, 1, ?)`,
       )
       .run(f.d1, `${f.d1}T20:00:00`, `${f.d1}T20:00:00-04:00`, firstHide);
     const schedules = baseSchedules(f);
@@ -785,8 +788,8 @@ describe("ghost sweep (hidden_at)", () => {
     f.db
       .prepare(
         `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral,
-                            venue_city, venue_state, box_url, status, matchup_score, last_seen_run)
-         VALUES ('gLate', ?, ?, ?, 'la1', 'sg1', 0, 'City', 'GA', NULL, 'Pregame', 50.0, 2)`,
+                            venue_city, venue_state, box_url, status, matchup_score, is_ca, last_seen_run)
+         VALUES ('gLate', ?, ?, ?, 'la1', 'sg1', 0, 'City', 'GA', NULL, 'Pregame', 50.0, 0, 2)`,
       )
       .run(f.d1, `${f.d1}T20:00:00`, `${f.d1}T20:00:00-04:00`);
     f.db
@@ -836,8 +839,8 @@ describe("ghost sweep (hidden_at)", () => {
     f.db
       .prepare(
         `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral,
-                            venue_city, venue_state, box_url, status, matchup_score, last_seen_run)
-         VALUES ('gStale', ?, ?, ?, 'ng1', 'gr1', 0, 'City', 'GA', NULL, 'Pregame', 50.0, 0)`,
+                            venue_city, venue_state, box_url, status, matchup_score, is_ca, last_seen_run)
+         VALUES ('gStale', ?, ?, ?, 'ng1', 'gr1', 0, 'City', 'GA', NULL, 'Pregame', 50.0, 0, 0)`,
       )
       .run(today, `${today}T19:30:00`, `${today}T19:30:00-04:00`);
     const schedules = baseSchedules(f);
@@ -869,8 +872,8 @@ describe("ghost sweep (hidden_at)", () => {
     f.db
       .prepare(
         `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral,
-                            venue_city, venue_state, box_url, status, matchup_score, last_seen_run, hidden_at)
-         VALUES ('gDead2', ?, ?, ?, 'la1', 'sg1', 0, 'City', 'GA', NULL, 'Pregame', 50.0, 1, ?)`,
+                            venue_city, venue_state, box_url, status, matchup_score, is_ca, last_seen_run, hidden_at)
+         VALUES ('gDead2', ?, ?, ?, 'la1', 'sg1', 0, 'City', 'GA', NULL, 'Pregame', 50.0, 0, 1, ?)`,
       )
       .run(f.d1, `${f.d1}T20:00:00`, `${f.d1}T20:00:00-04:00`, hiddenIso);
     // Run 2: active, schedule phase already enqueued, two pages to drain.
@@ -908,7 +911,7 @@ describe("ghost sweep (hidden_at)", () => {
     const mid = game(f.db, "g1")!;
     expect(mid.last_seen_run).toBe(2);
     expect(mid.hidden_at).toBe(hiddenIso);
-    const midBoard = await bodyOf(await apiGames(env, f.d1));
+    const midBoard = await bodyOf(await apiGames(env, f.d1, "natl"));
     expect(midBoard.runId).toBe(1);
     expect(midBoard.games).toEqual([]);
 
@@ -943,8 +946,8 @@ describe("ghost sweep against the live Greenwood fixture", () => {
   it("a phone-triggered /admin/run?mode=patch&dates= request hides the deleted contest and nothing else", async () => {
     const f = seedBase();
     const insTeam = f.db.prepare(
-      `INSERT INTO teams (school_id, name, city, state, state_rank, rating, record, team_url, mascot_url, tracked_run, updated_at)
-       VALUES (?, ?, ?, 'AR', ?, 70.0, ?, ?, NULL, 1, ?)`,
+      `INSERT INTO teams (school_id, name, city, state, state_rank, rating, record, team_url, mascot_url, tracked_run, natl_pool_run, updated_at)
+       VALUES (?, ?, ?, 'AR', ?, 70.0, ?, ?, NULL, 1, 1, ?)`,
     );
     // Greenwood's seeded record deliberately differs from the fixture's
     // "0-0" so the record-refresh write is observable, not vacuous.
@@ -953,9 +956,9 @@ describe("ghost sweep against the live Greenwood fixture", () => {
     f.db
       .prepare(
         `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral,
-                            venue_city, venue_state, box_url, status, matchup_score, last_seen_run)
+                            venue_city, venue_state, box_url, status, matchup_score, is_ca, last_seen_run)
          VALUES (?, '2026-08-18', '2026-08-18T18:30:00', '2026-08-18T19:30:00-04:00', ?, ?, 0,
-                 'Fayetteville', 'AR', NULL, 'Pregame', 73.36, 1)`,
+                 'Fayetteville', 'AR', NULL, 'Pregame', 73.36, 0, 1)`,
       )
       .run(GHOST, FAYETTEVILLE, GREENWOOD);
     const schedules = baseSchedules(f);
@@ -966,7 +969,7 @@ describe("ghost sweep against the live Greenwood fixture", () => {
     schedules[scheduleUrl(BID, FAYETTEVILLE_URL)] = schedulePayload("0-0");
     const env = makeEnv(f.db, makeRoutes(schedules), "test-key");
 
-    const before = await bodyOf(await apiGames(env, "2026-08-18"));
+    const before = await bodyOf(await apiGames(env, "2026-08-18", "natl"));
     expect((before.games as { contestId: string }[]).map((g) => g.contestId)).toContain(GHOST);
     const countBefore = (f.db.prepare("SELECT COUNT(*) AS n FROM games").get() as { n: number }).n;
 
@@ -985,7 +988,7 @@ describe("ghost sweep against the live Greenwood fixture", () => {
       unknown
     >;
     expect(ghost.hidden_at).not.toBeNull();
-    const after = await bodyOf(await apiGames(env, "2026-08-18"));
+    const after = await bodyOf(await apiGames(env, "2026-08-18", "natl"));
     expect(after.games).toEqual([]);
 
     // The payload's ten live contests must not materialize as games rows,
@@ -1502,7 +1505,7 @@ describe("California-first full run", () => {
     // Nothing a finalize writes happened: the board and its ranks stand.
     const done = f.db.prepare("SELECT MAX(run_id) AS id FROM runs WHERE status='done'").get() as { id: number };
     expect(done.id).toBe(1);
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM games WHERE is_ca IS NOT NULL").get()).toEqual({ n: 0 });
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM games WHERE is_ca = 1").get()).toEqual({ n: 0 });
     expect(team(f.db, "sg1").natl_rank).toBe(9);
     expect((f.db.prepare("SELECT matchup_score FROM games WHERE contest_id='g1'").get() as { matchup_score: number }).matchup_score).toBe(50);
   });
@@ -1570,8 +1573,8 @@ describe("California-first full run", () => {
   it("publishes scope only at finalize: an in-flight run leaves the board as it was", async () => {
     const { f, env } = world();
     const caDate = "2026-08-14"; // g-ca: ca1 vs ca2, both California scope
-    const before = await bodyOf(await apiGames(env, f.d1));
-    const caBefore = await bodyOf(await apiGames(env, caDate));
+    const before = await bodyOf(await apiGames(env, f.d1, "natl"));
+    const caBefore = await bodyOf(await apiGames(env, caDate, "ca"));
     // Drive to the tick that marks scopes and enqueues the schedules.
     for (let i = 0; i < 20; i++) {
       const r = await tick(env, "admin");
@@ -1581,7 +1584,7 @@ describe("California-first full run", () => {
     expect(worldTeams(f.db, "pool_run")).toBe(27);
     expect(worldTeams(f.db, "tracked_run")).toBe(0);
     expect(worldTeams(f.db, "natl_pool_run")).toBe(0);
-    expect(await bodyOf(await apiGames(env, f.d1))).toEqual(before);
+    expect(await bodyOf(await apiGames(env, f.d1, "natl"))).toEqual(before);
     // Drive on until every schedule is stored: the run's own games exist,
     // yet none reaches the served board before finalize.
     for (let i = 0; i < 20; i++) {
@@ -1590,13 +1593,13 @@ describe("California-first full run", () => {
     }
     expect(run(f.db, 2)!.status).toBe("active");
     expect(gameRow(f.db, "g-ca")?.last_seen_run).toBe(2);
-    expect(await bodyOf(await apiGames(env, caDate))).toEqual(caBefore);
+    expect(await bodyOf(await apiGames(env, caDate, "ca"))).toEqual(caBefore);
     expect((caBefore.games as unknown[]).length).toBe(0);
     await drive(env);
     expect(run(f.db, 2)!.status).toBe("done");
     expect(worldTeams(f.db, "tracked_run")).toBe(54);
     expect(worldTeams(f.db, "natl_pool_run")).toBe(27);
-    const caAfter = await bodyOf(await apiGames(env, caDate));
+    const caAfter = await bodyOf(await apiGames(env, caDate, "ca"));
     expect((caAfter.games as { contestId: string }[]).map((g) => g.contestId)).toContain("g-ca");
   });
 
@@ -1631,7 +1634,7 @@ describe("California-first full run", () => {
     expect(run(f.db, 2)!.notes).toContain("finalize guard: 2 of 54 schedules failed");
     // Nothing was published.
     expect(worldTeams(f.db, "tracked_run")).toBe(0);
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM games WHERE is_ca IS NOT NULL").get()).toEqual({ n: 0 });
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM games WHERE is_ca = 1").get()).toEqual({ n: 0 });
   });
 
   it("publishes when the failed share is within the allowance", async () => {
@@ -2346,6 +2349,280 @@ describe("California-first full run", () => {
     expect(f.db.prepare("SELECT COUNT(*) AS n FROM scrape_queue WHERE run_id=2 AND kind='enrich'").get()).toEqual({ n: 0 });
     expect(run(f.db, 2)!.status).toBe("done");
   });
+
+  // --- Phase 4: the read API over a finished California-first run -----------
+
+  type ApiTeam = {
+    schoolId: string; state: string | null; homeState: string | null; section: string | null;
+    sectionDivision: string | null; league: string | null; stateRank: number | null;
+    rating: number | null; record: string | null;
+  };
+  type ApiGame = { contestId: string; avgScore: number | null; matchupScore: number | null; home: ApiTeam; away: ApiTeam };
+  const gamesOf = async (env: Env, date: string, scope: string) =>
+    (await bodyOf(await apiGames(env, date, scope))) as { games: ApiGame[]; cut?: number; pivotReady?: boolean; date: string; scope: string };
+
+  // Twelve pool-vs-pool games on Thursday 2026-08-20 (a weekday: the cut is 10).
+  const thursdayGames = (routes: Record<string, RouteResult>) => {
+    const tx1 = JSON.parse(routes[sched("tx1", "TX")].body);
+    for (let i = 0; i < 12; i++) {
+      tx1.pageProps.contests.push(game(`g-thu-${i}`, [`tx${i + 3}`, "TX"], [`tx${i + 15}`, "TX"], "2026-08-20T19:00:00"));
+    }
+    routes[sched("tx1", "TX")] = { status: 200, body: JSON.stringify(tx1) };
+  };
+
+  it("serves the California list: every is_ca game, sorted by avg_score, with filter fields", async () => {
+    const { env } = world();
+    await drive(env);
+    const res = await gamesOf(env, "2026-08-21", "ca");
+    expect(res.scope).toBe("ca");
+    expect(res.pivotReady).toBe(true);
+    expect(res.games.map((g) => g.contestId)).toEqual(["g-az", "g-nv"]);
+    const [az, nv] = res.games;
+    expect(az.avgScore).toBe(60.75);
+    expect(az.home).toMatchObject({ schoolId: "ca1", homeState: "CA", section: "Southern Section", league: "Trinity", record: "4-0" });
+    // An enriched out-of-state opponent with a fresh rank and rating.
+    expect(az.away).toMatchObject({ schoolId: "yuma", state: "AZ", homeState: "AZ", stateRank: 40, rating: 31.5, record: "2-1", league: "Desert" });
+    // Truckee: listed in Nevada, physically California.
+    const tru = nv.away.schoolId === "tru" ? nv.away : nv.home;
+    expect(tru).toMatchObject({ state: "NV", homeState: "CA", stateRank: 18 });
+    // The 8-man crossover is not on the California list.
+    expect((await gamesOf(env, "2026-08-28", "ca")).games).toEqual([]);
+  });
+
+  it("serves the national list: pool games only, by matchup_score, cut at 10 on weekdays and 20 on Fridays", async () => {
+    const { env } = world((routes) => thursdayGames(routes));
+    await drive(env);
+    const fri = await gamesOf(env, "2026-08-21", "natl");
+    expect(fri.cut).toBe(20);
+    expect(fri.games.map((g) => g.contestId)).toEqual(["g-natl"]);
+    expect(fri.games[0].matchupScore).toBe(99);
+    const thu = await gamesOf(env, "2026-08-20", "natl");
+    expect(thu.cut).toBe(10);
+    expect(thu.games).toHaveLength(10);
+    // tx(i+3) vs tx(i+15): the weaker side is tx(i+15), rated 86 - i.
+    expect(thu.games.map((g) => g.matchupScore)).toEqual([86, 85, 84, 83, 82, 81, 80, 79, 78, 77]);
+    // A California game never shows nationally, even against a pool team.
+    expect((await gamesOf(env, "2026-09-11", "natl")).games).toEqual([]);
+    expect((await gamesOf(env, "2026-09-11", "ca")).games.map((g) => g.contestId)).toEqual(["g-tx"]);
+  });
+
+  it("counts each list per date, capping the national count at the day's cut", async () => {
+    const { env } = world((routes) => thursdayGames(routes));
+    await drive(env);
+    const d = await bodyOf(await apiDates(env, "2026-08-10", "2026-09-30"));
+    expect(d.ca).toEqual({
+      "2026-08-14": 1, "2026-08-21": 2, "2026-09-04": 1, "2026-09-11": 1, "2026-09-18": 1,
+    });
+    expect(d.natl).toEqual({ "2026-08-20": 10, "2026-08-21": 1 });
+  });
+
+  it("hides a stale rank and rating, and a stale record, of a team no recent run listed", async () => {
+    const { f, env } = world();
+    await drive(env);
+    // Yuma as if last listed and fetched long ago.
+    f.db
+      .prepare("UPDATE teams SET ranked_run=NULL, schedule_at=?1, enriched_at=?1 WHERE school_id='yuma'")
+      .run("2026-07-01T00:00:00.000Z");
+    const az = (await gamesOf(env, "2026-08-21", "ca")).games.find((g) => g.contestId === "g-az")!;
+    expect(az.away).toMatchObject({ schoolId: "yuma", stateRank: null, rating: null, record: null, league: "Desert" });
+    // A payload record under a week old still shows.
+    f.db.prepare("UPDATE teams SET schedule_at=? WHERE school_id='yuma'").run(FIXED_NOW.toISOString());
+    const again = (await gamesOf(env, "2026-08-21", "ca")).games.find((g) => g.contestId === "g-az")!;
+    expect(again.away.record).toBe("2-1");
+  });
+
+  it("defaults to today in Pacific time, and rejects a bad scope", async () => {
+    const { env } = world();
+    await drive(env);
+    // 10 PM PDT on Thursday Aug 20 is already Friday in the East.
+    const late = Date.parse("2026-08-21T05:00:00.000Z");
+    const res = (await bodyOf(await apiGames(env, null, null, late))) as { date: string; scope: string };
+    expect(res).toMatchObject({ date: "2026-08-20", scope: "ca" });
+    expect((await apiGames(env, "2026-08-21", "west")).status).toBe(400);
+    // Through the worker's routing, as the frontend calls it.
+    const routed = await worker.fetch(new Request("https://hs-slate.test/api/games?date=2026-08-21&scope=natl"), env);
+    expect(((await routed.json()) as { games: { contestId: string }[] }).games.map((g) => g.contestId)).toEqual(["g-natl"]);
+  });
+
+  it("reports pivotReady false while the serving run predates the California-first engine", async () => {
+    const f = seedBase();
+    f.db.prepare("UPDATE games SET is_ca=NULL").run();
+    f.db.prepare("UPDATE runs SET engine=NULL WHERE run_id=1").run();
+    const env = makeEnv(f.db, makeRoutes({}));
+    const games = await bodyOf(await apiGames(env, f.d1, "natl"));
+    expect(games).toMatchObject({ runId: 1, pivotReady: false, games: [] });
+    const dates = await bodyOf(await apiDates(env, f.d2, f.d1));
+    expect(dates).toMatchObject({ runId: 1, pivotReady: false, ca: {}, natl: {} });
+  });
+
+  describe("Phase 4 mutation killers", () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const listAt = async (env: Env, date: string, scope: string, nowMs?: number) =>
+      (await bodyOf(await apiGames(env, date, scope, nowMs))) as { games: ApiGame[]; cut?: number };
+    const ids = (r: { games: ApiGame[] }) => r.games.map((g) => g.contestId);
+
+    it("sorts the California list by avg_score, NULLs last, then kickoff, never by matchup_score", async () => {
+      const { f, env } = world((routes) => {
+        routes[sched("tru", "CA")] = schedPayload({ id: "tru", st: "CA", record: "3-1" }, [
+          game("g-nv", ["reno", "NV"], ["tru", "CA"], "2026-08-21T19:00:00"),
+          // Both California scope, so both tracked: matchup MIN(65, 40) = 40, avg 52.5.
+          game("g-tru26", ["ca26", "CA"], ["tru", "CA"], "2026-08-21T18:00:00"),
+        ]);
+      });
+      await drive(env);
+      expect(gameRow(f.db, "g-tru26")).toMatchObject({ matchup_score: 40, avg_score: 52.5 });
+      expect(gameRow(f.db, "g-az")).toMatchObject({ matchup_score: null, avg_score: 60.75 });
+      const res = await listAt(env, "2026-08-21", "ca");
+      expect(ids(res)).toEqual(["g-az", "g-tru26", "g-nv"]);
+      // The kickoff the frontend formats in Pacific time is the stored ET instant.
+      expect(res.games[0]).toMatchObject({ kickoffLocal: "2026-08-21T19:00:00", kickoffEt: "2026-08-21T22:00:00-04:00" });
+      // No fresh rating on the California side: last, not first.
+      f.db.prepare("UPDATE games SET avg_score=NULL WHERE contest_id='g-az'").run();
+      expect(ids(await listAt(env, "2026-08-21", "ca"))).toEqual(["g-tru26", "g-nv", "g-az"]);
+      // Equal scores: the earlier kickoff first (contest id alone would put g-nv first).
+      f.db.prepare("UPDATE games SET avg_score=52.5 WHERE contest_id='g-nv'").run();
+      expect(ids(await listAt(env, "2026-08-21", "ca"))).toEqual(["g-tru26", "g-nv", "g-az"]);
+    });
+
+    it("keeps pool-vs-non-pool games off the national list and caps each date by its own cut", async () => {
+      const { env } = world((routes) => {
+        const tx1 = JSON.parse(routes[sched("tx1", "TX")].body);
+        // A pool team against a non-pool Nevada team, on each side.
+        tx1.pageProps.contests.push(game("g-tx-nv", ["tx1", "TX"], ["nv5", "NV"], "2026-08-21T19:00:00"));
+        tx1.pageProps.contests.push(game("g-nv-tx", ["nv6", "NV"], ["tx2", "TX"], "2026-08-21T19:00:00"));
+        // Twelve pool games on Friday 2026-08-28, plus two tied at matchup 74 (tx27).
+        for (let i = 0; i < 12; i++) {
+          tx1.pageProps.contests.push(game(`g-fri-${String(i).padStart(2, "0")}`, [`tx${i + 3}`, "TX"], [`tx${i + 15}`, "TX"], "2026-08-28T19:00:00"));
+        }
+        tx1.pageProps.contests.push(game("g-fri-late", ["tx3", "TX"], ["tx27", "TX"], "2026-08-28T20:00:00"));
+        tx1.pageProps.contests.push(game("g-fri-early", ["tx4", "TX"], ["tx27", "TX"], "2026-08-28T18:00:00"));
+        routes[sched("tx1", "TX")] = { status: 200, body: JSON.stringify(tx1) };
+        // Twelve California games on Saturday 2026-08-22 (a cut-10 day).
+        routes[sched("ca2", "CA")] = schedPayload(
+          { id: "ca2", st: "CA", record: "1-1" },
+          Array.from({ length: 12 }, (_, i) => game(`g-sat-${i}`, [`ca${i + 3}`, "CA"], [`ca${i + 15}`, "CA"], "2026-08-22T19:00:00")),
+        );
+      });
+      await drive(env);
+      expect(ids(await listAt(env, "2026-08-21", "natl"))).toEqual(["g-natl"]);
+      const fri = await listAt(env, "2026-08-28", "natl");
+      expect(fri.cut).toBe(20);
+      expect(fri.games.map((g) => g.matchupScore)).toEqual([86, 85, 84, 83, 82, 81, 80, 79, 78, 77, 76, 75, 74, 74]);
+      expect(ids(fri).slice(-2)).toEqual(["g-fri-early", "g-fri-late"]);
+      const d = await bodyOf(await apiDates(env, "2026-08-10", "2026-09-30"));
+      expect(d.natl).toEqual({ "2026-08-21": 1, "2026-08-28": 14 });
+      expect((d.ca as Record<string, number>)["2026-08-22"]).toBe(12);
+    });
+
+    it("shows a rank, rating and record that any run of the last 7 days listed, not only the serving run", async () => {
+      const { f, env } = world();
+      await drive(env);
+      const yumaAt = async (nowMs?: number) =>
+        (await listAt(env, "2026-08-21", "ca", nowMs)).games.find((g) => g.contestId === "g-az")!;
+      // Listed by run 1 (8 hours old), not by serving run 2; no recent payload.
+      f.db.prepare("UPDATE teams SET ranked_run=1, schedule_at=? WHERE school_id='yuma'").run("2026-07-01T00:00:00.000Z");
+      expect((await yumaAt()).away).toMatchObject({ stateRank: 40, rating: 31.5, record: "2-1" });
+      // A failed run's listing counts as well: it did list the team.
+      f.db.prepare("UPDATE runs SET status='failed' WHERE run_id=1").run();
+      expect((await yumaAt()).away).toMatchObject({ stateRank: 40, rating: 31.5 });
+      // The serving run's own listings never go stale, even with a newer
+      // failed run inside the window and the serving run 8 days old.
+      f.db
+        .prepare("INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (3, ?, 'failed', ?, 0, 'ca-first')")
+        .run(new Date(FIXED_NOW.getTime() + 8 * DAY).toISOString(), BID);
+      const late = await yumaAt(FIXED_NOW.getTime() + 8 * DAY + 3600 * 1000);
+      expect(late.home).toMatchObject({ schoolId: "ca1", stateRank: 1, rating: 90, record: "4-0" });
+    });
+
+    it("counts a payload record fresh for exactly 7 days before the serving run finished, whenever it is read", async () => {
+      const { f, env } = world();
+      await drive(env);
+      const finished = Date.parse(run(f.db, 2)!.finished_at as string);
+      const recordWith = async (scheduleMs: number, nowMs: number) => {
+        f.db
+          .prepare("UPDATE teams SET ranked_run=NULL, enriched_at=NULL, schedule_at=? WHERE school_id='yuma'")
+          .run(new Date(scheduleMs).toISOString());
+        return (await listAt(env, "2026-08-21", "ca", nowMs)).games.find((g) => g.contestId === "g-az")!.away.record;
+      };
+      expect(await recordWith(finished - 7 * DAY + 60_000, finished + 5 * DAY)).toBe("2-1");
+      expect(await recordWith(finished - 7 * DAY - 60_000, finished + 5 * DAY)).toBeNull();
+    });
+
+    it("an in-flight run that re-sees games and adds a new pool game leaves both lists and counts as they were", async () => {
+      let R!: Record<string, RouteResult>;
+      const { f, env } = world((routes) => {
+        R = routes;
+      });
+      await drive(env);
+      const snap = async () => ({
+        ca: await listAt(env, "2026-08-21", "ca"),
+        natl: await listAt(env, "2026-08-21", "natl"),
+        dates: await bodyOf(await apiDates(env, "2026-08-10", "2026-09-30")),
+      });
+      const before = await snap();
+      expect(ids(before.ca)).toEqual(["g-az", "g-nv"]);
+      const tx1 = JSON.parse(R[sched("tx1", "TX")].body);
+      tx1.pageProps.contests.push(game("g-new", ["tx3", "TX"], ["tx4", "TX"], "2026-08-21T20:00:00"));
+      R[sched("tx1", "TX")] = { status: 200, body: JSON.stringify(tx1) };
+      for (let i = 0; i < 20; i++) {
+        await tick(env, "admin");
+        if (gameRow(f.db, "g-new") && gameRow(f.db, "g-az")?.last_seen_run === 3) break;
+      }
+      expect(run(f.db, 3)!.status).toBe("active");
+      expect(gameRow(f.db, "g-new")).toMatchObject({ last_seen_run: 3, is_ca: null });
+      expect(gameRow(f.db, "g-natl")?.last_seen_run).toBe(3);
+      expect(await snap()).toEqual(before);
+    });
+
+    it("never serves a hidden California game or counts it", async () => {
+      const { f, env } = world();
+      await drive(env);
+      f.db.prepare("UPDATE games SET hidden_at=? WHERE contest_id='g-az'").run(FIXED_NOW.toISOString());
+      expect(ids(await listAt(env, "2026-08-21", "ca"))).toEqual(["g-nv"]);
+      const d = await bodyOf(await apiDates(env, "2026-08-10", "2026-09-30"));
+      expect((d.ca as Record<string, number>)["2026-08-21"]).toBe(1);
+    });
+
+    it("defaults the date strip to 7 days back and 21 ahead of today in Pacific time", async () => {
+      const { env } = world();
+      await drive(env);
+      const late = Date.parse("2026-08-21T05:00:00.000Z"); // Thu Aug 20, 10 PM PDT
+      expect(await bodyOf(await apiDates(env, null, null, late))).toMatchObject({ from: "2026-08-13", to: "2026-09-10" });
+    });
+  });
+
+  it("shows a state rank the opponent's own payload gave even when its rating page failed", async () => {
+    const { f, env } = world((routes) => {
+      routes[stateUrl("az", 2)] = { status: 500, body: "boom" };
+    });
+    await drive(env);
+    expect(team(f.db, "yuma")).toMatchObject({ state_rank: 40, ranked_run: null });
+    const az = (await gamesOf(env, "2026-08-21", "ca")).games.find((g) => g.contestId === "g-az")!;
+    expect(az.away).toMatchObject({ stateRank: 40, rating: null, record: "2-1" });
+    expect(az.avgScore).toBe(90);
+  });
+
+  it("reads pivotReady from the serving run's engine mark, even off-season with no game stored", async () => {
+    vi.setSystemTime(new Date("2027-02-10T17:00:00.000Z"));
+    const { f, env } = world();
+    await drive(env);
+    expect(run(f.db, 2)).toMatchObject({ status: "done", engine: "ca-first" });
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM games WHERE last_seen_run >= 2").get()).toEqual({ n: 0 });
+    expect(await bodyOf(await apiGames(env, null, "ca"))).toMatchObject({ runId: 2, pivotReady: true, games: [] });
+    expect(await bodyOf(await apiDates(env, null, null))).toMatchObject({ runId: 2, pivotReady: true, ca: {}, natl: {} });
+  });
+
+  it("keeps showing a rating the served avg_score used, however long the board serves", async () => {
+    const { f, env } = world();
+    await drive(env);
+    // Yuma as listed by run 1 (8 hours before run 2 finished): fresh at finalize.
+    f.db.prepare("UPDATE teams SET ranked_run=1 WHERE school_id='yuma'").run();
+    const eightDaysOn = FIXED_NOW.getTime() + 8 * 24 * 3600 * 1000;
+    const az = (await bodyOf(await apiGames(env, "2026-08-21", "ca", eightDaysOn))) as { games: ApiGame[] };
+    const g = az.games.find((x) => x.contestId === "g-az")!;
+    expect(g.avgScore).toBe(60.75);
+    expect(g.away).toMatchObject({ stateRank: 40, rating: 31.5 });
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2503,6 +2780,22 @@ describe("migration 0003 (California-first schema)", () => {
     expect(
       plan("SELECT date_local, COUNT(*) FROM games WHERE is_ca = 0 AND date_local BETWEEN '2026-09-25' AND '2026-10-16' GROUP BY date_local"),
     ).toContain("idx_games_ca_date");
+  });
+
+  it("finds the API's fresh-run floor through idx_runs_started over a long run history", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(MIGRATION);
+    const ins = db.prepare("INSERT INTO runs (run_id, started_at, finished_at, status, engine) VALUES (?, ?, ?, ?, 'ca-first')");
+    // 300 runs older than a week, then 5 inside it; the newest is done.
+    for (let i = 1; i <= 300; i++) ins.run(i, hoursAgo(200 + (300 - i) * 17), hoursAgo(200 + (300 - i) * 17), "done");
+    for (let i = 301; i <= 305; i++) ins.run(i, hoursAgo(305 - i + 1), hoursAgo(305 - i + 0.5), "done");
+    const binds = ["ca-first", FIXED_NOW.toISOString(), 7] as const;
+    const row = db.prepare(SERVING_SQL).get(...binds) as { run_id: number; ready: number; fresh: number };
+    expect(row).toMatchObject({ run_id: 305, ready: 1, fresh: 301 });
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${SERVING_SQL}`).all(...binds) as { detail: string }[])
+      .map((r) => r.detail)
+      .join(" | ");
+    expect(plan).toContain("idx_runs_started");
   });
 
   it("keeps the first sighting of an undated contest", () => {

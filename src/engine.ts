@@ -115,8 +115,14 @@ interface RunRow {
   engine?: string | null;
 }
 
-// The runs.engine mark of the runs this engine seeds.
-const ENGINE = "ca-first";
+// The runs.engine mark of the runs this engine seeds (the API reads it to
+// tell a California-first serving run from a pre-pivot one).
+export const ENGINE = "ca-first";
+
+// The lowest run id that started at or after ?1, found through
+// idx_runs_started without walking older runs. Run ids and start times rise
+// together, so this is MIN(run_id) over the window.
+export const FIRST_RUN_SINCE_SQL = "SELECT run_id AS id FROM runs WHERE started_at >= ?1 ORDER BY started_at LIMIT 1";
 
 interface QueueRow {
   id: number;
@@ -929,7 +935,7 @@ async function markScopes(db: D1Database, run: RunRow): Promise<Step> {
 // never above this run.
 async function freshRunFor(db: D1Database, run: RunRow, nowMs: number): Promise<number> {
   const fresh = await db
-    .prepare("SELECT MIN(run_id) AS id FROM runs WHERE started_at >= ?1")
+    .prepare(FIRST_RUN_SINCE_SQL)
     .bind(new Date(nowMs - RATING_FRESH_MS).toISOString())
     .first<{ id: number | null }>();
   return Math.min(fresh?.id ?? run.run_id, run.run_id);
@@ -1024,14 +1030,17 @@ const AVG_EXPR = `(SELECT CASE
         FROM teams th, teams ta
         WHERE th.school_id = games.home_id AND ta.school_id = games.away_id))`;
 
-async function finalize(db: D1Database, run: RunRow, nowMs: number): Promise<Step> {
+async function finalize(db: D1Database, run: RunRow, _nowMs: number): Promise<Step> {
   const n = poolSizeFor(run);
-  const freshRun = await freshRunFor(db, run, nowMs);
+  // The rating freshness floor is taken at the instant stamped as the run's
+  // finished_at, which is where the API anchors its own floor, so the list
+  // never sorts by a rating it hides.
+  const finishedIso = new Date().toISOString();
+  const freshRun = await freshRunFor(db, run, Date.parse(finishedIso));
   const failedCount = await db
     .prepare("SELECT COUNT(*) AS n FROM scrape_queue WHERE run_id=?1 AND status='failed'")
     .bind(run.run_id)
     .first<{ n: number }>();
-  const finishedIso = new Date().toISOString();
   const live = "EXISTS (SELECT 1 FROM runs WHERE run_id=?1 AND status='active')";
   await db.batch([
     db

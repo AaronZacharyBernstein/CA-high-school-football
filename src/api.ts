@@ -1,17 +1,26 @@
 // Read API. Queries are scoped to the latest run with status done. Joins use
-// tracked_run >= run and last_seen_run >= run (run ids only grow): an
-// in-flight run re-stamps last_seen_run in place as it progresses (tracked_run
-// only changes in a finalize), and exact-match joins would progressively
-// empty the served board mid-scrape.
-// With >=, rows touched by the newer run keep qualifying; the board converges
-// to the new run the moment it finalizes, and a failed run leaves the
-// previous board intact. Rows with hidden_at set never serve: the daily
-// patch stamps it on contests MaxPreps soft-deleted between full sweeps
-// (the ghost sweep in engine.ts), and a full-run finalize clears it for
-// contests it re-saw alive.
+// >= against that run (run ids only grow): an in-flight run re-stamps
+// games.last_seen_run in place as it progresses, and exact-match joins would
+// progressively empty the served board mid-scrape. With >=, rows touched by
+// the newer run keep qualifying; the board converges to the new run the
+// moment it finalizes, and a failed run leaves the previous board intact.
+// tracked_run, natl_pool_run, is_ca, avg_score and matchup_score are written
+// only by a finalize, so they always describe a completed run.
+// Rows with hidden_at set never serve: the daily patch stamps it on contests
+// MaxPreps soft-deleted between full sweeps (the ghost sweep in engine.ts),
+// and a full-run finalize clears it for contests it re-saw alive.
+//
+// Two lists (docs/ca-focus-report.md, G Phase 4):
+//   scope=ca    every California game (is_ca = 1): a California-scope team
+//               on either side, the other side any team at all, sorted by
+//               avg_score (the average of both ratings, or the California
+//               team's own when the opponent has no fresh rating).
+//   scope=natl  games between two national-pool teams (is_ca = 0), sorted by
+//               matchup_score (the weaker team's rating), cut to the top 20
+//               on Fridays and the top 10 on other days.
 
-import type { Env } from "./engine";
-import { addDays, todayEt } from "./util";
+import { ENGINE, type Env } from "./engine";
+import { addDays, todayPt } from "./util";
 
 const JSON_HEADERS = { "content-type": "application/json" };
 
@@ -21,73 +30,179 @@ export function json(data: unknown, status = 200): Response {
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-async function latestDoneRun(db: D1Database): Promise<number | null> {
-  const row = await db
-    .prepare("SELECT run_id FROM runs WHERE status='done' ORDER BY run_id DESC LIMIT 1")
-    .first<{ run_id: number }>();
-  return row?.run_id ?? null;
+export type Scope = "ca" | "natl";
+
+export function parseScope(raw: string | null): Scope | null {
+  if (raw === null || raw === "ca") return "ca";
+  return raw === "natl" ? "natl" : null;
 }
 
-interface GameJoinRow {
-  contest_id: string;
-  date_local: string;
-  kickoff_local: string;
-  kickoff_est: string;
-  neutral: number;
-  venue_city: string | null;
-  venue_state: string | null;
-  box_url: string | null;
-  status: string;
-  matchup_score: number | null;
-  h_id: string; h_name: string; h_city: string | null; h_state: string | null;
-  h_state_rank: number | null; h_natl_rank: number | null; h_rating: number | null;
-  h_record: string | null; h_mascot: string | null;
-  a_id: string; a_name: string; a_city: string | null; a_state: string | null;
-  a_state_rank: number | null; a_natl_rank: number | null; a_rating: number | null;
-  a_record: string | null; a_mascot: string | null;
+// The national list shows the top 20 on Fridays and the top 10 on other
+// days, or fewer when fewer qualify. Friday is the weekday of the games'
+// venue-local date.
+export function natlCut(date: string): number {
+  const [y, m, d] = date.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay() === 5 ? 20 : 10;
 }
 
-const teamJson = (r: GameJoinRow, side: "h" | "a") => ({
-  schoolId: r[`${side}_id`],
-  name: r[`${side}_name`],
-  city: r[`${side}_city`],
-  state: r[`${side}_state`],
-  stateRank: r[`${side}_state_rank`],
-  natlRank: r[`${side}_natl_rank`],
-  rating: r[`${side}_rating`],
-  record: r[`${side}_record`],
-  mascotUrl: r[`${side}_mascot`],
-});
+// Freshness window. A rating is shown only when a run that started within
+// this long listed the team (teams.ranked_run); a state rank also when the
+// team's own payload gave it within this long (enriched_at: an enriched
+// opponent's rank comes from its payload, its rating from a separate
+// rankings page, and Alaska has no page at all); a record when the serving
+// run tracked the team, its own payload refreshed it (schedule_at) or a
+// fresh run listed it. Untracked teams otherwise keep whatever an old run
+// stored (765 such rows on 2026-09-25).
+//
+// The window ends at the serving run's finished_at, not at request time:
+// finalize took avg_score's rating floor at that same instant, so the
+// California list never sorts by a rating it hides, however long the board
+// serves. (A later in-flight or failed run can still refresh a shown value
+// in place, as with any >= join.)
+const FRESH_MS = 7 * 24 * 60 * 60 * 1000;
 
-// A game qualifies only when BOTH teams are tracked by the serving run: a
-// California-list school or a national-pool team. Sort: matchup_score DESC with NULLs
-// last, then kickoff.
-export async function apiGames(env: Env, dateParam: string | null): Promise<Response> {
-  const date = dateParam ?? todayEt();
+interface Serving {
+  runId: number;
+  // Lowest run id that still counts as fresh (see FRESH_MS).
+  freshRun: number;
+  freshIso: string;
+  // False while the serving run predates the California-first engine, e.g.
+  // right after the migration. Read from the run's own engine mark: only
+  // that engine's finalize marks a run it seeded done, in the batch that
+  // writes is_ca, so the mark is exact (a California-first run that stored
+  // no game, as off-season ones do, is still ready).
+  pivotReady: boolean;
+}
+
+// One round trip: the serving run, its engine mark, and the fresh-run floor
+// (the first run started within FRESH_MS before its finish, the same query
+// shape as FIRST_RUN_SINCE_SQL, through idx_runs_started).
+const SERVING_SQL = `SELECT r.run_id, r.finished_at, r.engine = ?1 AS ready,
+    (SELECT f.run_id FROM runs f
+     WHERE f.started_at >= strftime('%Y-%m-%dT%H:%M:%fZ',
+             MIN(julianday(?2), julianday(COALESCE(r.finished_at, ?2))) - ?3)
+     ORDER BY f.started_at LIMIT 1) AS fresh
+  FROM runs r WHERE r.status = 'done' ORDER BY r.run_id DESC LIMIT 1`;
+
+async function serving(db: D1Database, nowMs: number): Promise<Serving | null> {
+  const nowIso = new Date(nowMs).toISOString();
+  const run = await db
+    .prepare(SERVING_SQL)
+    .bind(ENGINE, nowIso, FRESH_MS / 86_400_000)
+    .first<{ run_id: number; finished_at: string | null; ready: number | null; fresh: number | null }>();
+  if (!run) return null;
+  const anchorMs = Math.min(nowMs, Date.parse(run.finished_at ?? "") || nowMs);
+  return {
+    runId: run.run_id,
+    freshRun: Math.min(run.fresh ?? run.run_id, run.run_id),
+    freshIso: new Date(anchorMs - FRESH_MS).toISOString(),
+    pivotReady: run.ready === 1,
+  };
+}
+
+export { SERVING_SQL };
+
+// Team columns for one side (h or a) of a game row, with the freshness
+// guards computed in SQL: ?2 is the serving run, ?3 the fresh-run floor, ?4
+// the fresh timestamp.
+function teamCols(p: "h" | "a", t: string): string {
+  return `${t}.school_id ${p}_id, ${t}.name ${p}_name, ${t}.city ${p}_city, ${t}.state ${p}_state,
+    ${t}.home_state ${p}_home_state, ${t}.section ${p}_section, ${t}.section_division ${p}_division,
+    ${t}.league ${p}_league, ${t}.state_rank ${p}_state_rank, ${t}.natl_rank ${p}_natl_rank,
+    ${t}.rating ${p}_rating, ${t}.record ${p}_record, ${t}.mascot_url ${p}_mascot,
+    (${t}.ranked_run IS NOT NULL AND ${t}.ranked_run >= ?3) ${p}_rating_fresh,
+    ((${t}.ranked_run IS NOT NULL AND ${t}.ranked_run >= ?3) OR ${t}.enriched_at >= ?4) ${p}_rank_fresh,
+    (${t}.tracked_run >= ?2 OR ${t}.schedule_at >= ?4
+       OR (${t}.ranked_run IS NOT NULL AND ${t}.ranked_run >= ?3)) ${p}_record_fresh`;
+}
+
+interface TeamSide {
+  id: string; name: string | null; city: string | null; state: string | null;
+  home_state: string | null; section: string | null; division: string | null; league: string | null;
+  state_rank: number | null; natl_rank: number | null; rating: number | null; record: string | null;
+  mascot: string | null; rank_fresh: number; rating_fresh: number; record_fresh: number;
+}
+
+type GameJoinRow = {
+  contest_id: string; date_local: string; kickoff_local: string; kickoff_est: string; neutral: number;
+  venue_city: string | null; venue_state: string | null; box_url: string | null; status: string;
+  matchup_score: number | null; avg_score: number | null;
+} & { [K in `h_${keyof TeamSide}` | `a_${keyof TeamSide}`]: unknown };
+
+function side(r: GameJoinRow, p: "h" | "a") {
+  const v = (k: keyof TeamSide) => r[`${p}_${k}` as keyof GameJoinRow] as never;
+  const rankFresh = v("rank_fresh") === 1;
+  const ratingFresh = v("rating_fresh") === 1;
+  return {
+    schoolId: v("id"),
+    name: v("name"),
+    city: v("city"),
+    // The ranking list's state, which the rank is in (Truckee: NV), and the
+    // school's physical state (Truckee: CA).
+    state: v("state"),
+    homeState: v("home_state"),
+    section: v("section"),
+    sectionDivision: v("division"),
+    league: v("league"),
+    stateRank: rankFresh ? v("state_rank") : null,
+    natlRank: v("natl_rank"),
+    rating: ratingFresh ? v("rating") : null,
+    record: v("record_fresh") === 1 ? v("record") : null,
+    mascotUrl: v("mascot"),
+  };
+}
+
+const GAME_COLS = `g.contest_id, g.date_local, g.kickoff_local, g.kickoff_est, g.neutral,
+  g.venue_city, g.venue_state, g.box_url, g.status, g.matchup_score, g.avg_score,
+  ${teamCols("h", "th")}, ${teamCols("a", "ta")}`;
+
+export async function apiGames(
+  env: Env,
+  dateParam: string | null,
+  scopeParam: string | null,
+  nowMs: number = Date.now(),
+): Promise<Response> {
+  const date = dateParam ?? todayPt(nowMs);
   if (!DATE_RE.test(date)) return json({ error: "bad date, expected YYYY-MM-DD" }, 400);
-  const runId = await latestDoneRun(env.DB);
-  if (runId === null) return json({ date, runId: null, games: [], note: "no completed run yet" });
-  const rows = await env.DB
-    .prepare(
-      `SELECT g.contest_id, g.date_local, g.kickoff_local, g.kickoff_est, g.neutral,
-              g.venue_city, g.venue_state, g.box_url, g.status, g.matchup_score,
-              th.school_id h_id, th.name h_name, th.city h_city, th.state h_state,
-              th.state_rank h_state_rank, th.natl_rank h_natl_rank, th.rating h_rating,
-              th.record h_record, th.mascot_url h_mascot,
-              ta.school_id a_id, ta.name a_name, ta.city a_city, ta.state a_state,
-              ta.state_rank a_state_rank, ta.natl_rank a_natl_rank, ta.rating a_rating,
-              ta.record a_record, ta.mascot_url a_mascot
-       FROM games g
-       JOIN teams th ON th.school_id = g.home_id AND th.tracked_run >= ?2
-       JOIN teams ta ON ta.school_id = g.away_id AND ta.tracked_run >= ?2
-       WHERE g.date_local = ?1 AND g.last_seen_run >= ?2 AND g.hidden_at IS NULL
-       ORDER BY (g.matchup_score IS NULL) ASC, g.matchup_score DESC, g.kickoff_est ASC`,
-    )
-    .bind(date, runId)
-    .all<GameJoinRow>();
+  const scope = parseScope(scopeParam);
+  if (!scope) return json({ error: "bad scope, expected ca or natl" }, 400);
+  const s = await serving(env.DB, nowMs);
+  if (!s) return json({ date, scope, runId: null, games: [], note: "no completed run yet" });
+  if (!s.pivotReady) {
+    return json({ date, scope, runId: s.runId, pivotReady: false, games: [], note: "waiting for the first California-first sweep" });
+  }
+  const cut = natlCut(date);
+  const rows =
+    scope === "ca"
+      ? await env.DB
+          .prepare(
+            `SELECT ${GAME_COLS}
+             FROM games g
+             JOIN teams th ON th.school_id = g.home_id
+             JOIN teams ta ON ta.school_id = g.away_id
+             WHERE g.is_ca = 1 AND g.date_local = ?1 AND g.last_seen_run >= ?2 AND g.hidden_at IS NULL
+             ORDER BY (g.avg_score IS NULL) ASC, g.avg_score DESC, g.kickoff_est ASC, g.contest_id ASC`,
+          )
+          .bind(date, s.runId, s.freshRun, s.freshIso)
+          .all<GameJoinRow>()
+      : await env.DB
+          .prepare(
+            `SELECT ${GAME_COLS}
+             FROM games g
+             JOIN teams th ON th.school_id = g.home_id AND th.natl_pool_run >= ?2
+             JOIN teams ta ON ta.school_id = g.away_id AND ta.natl_pool_run >= ?2
+             WHERE g.is_ca = 0 AND g.date_local = ?1 AND g.last_seen_run >= ?2 AND g.hidden_at IS NULL
+             ORDER BY (g.matchup_score IS NULL) ASC, g.matchup_score DESC, g.kickoff_est ASC, g.contest_id ASC
+             LIMIT ?5`,
+          )
+          .bind(date, s.runId, s.freshRun, s.freshIso, cut)
+          .all<GameJoinRow>();
   return json({
     date,
-    runId,
+    scope,
+    runId: s.runId,
+    pivotReady: true,
+    ...(scope === "natl" ? { cut } : {}),
     games: rows.results.map((r) => ({
       contestId: r.contest_id,
       dateLocal: r.date_local,
@@ -99,42 +214,55 @@ export async function apiGames(env: Env, dateParam: string | null): Promise<Resp
       boxUrl: r.box_url,
       status: r.status,
       matchupScore: r.matchup_score,
-      home: teamJson(r, "h"),
-      away: teamJson(r, "a"),
+      avgScore: r.avg_score,
+      home: side(r, "h"),
+      away: side(r, "a"),
     })),
   });
 }
 
-// Qualifying-game counts per date, for the date strip badges.
+// Per-date counts for the date strip, one map per list. The national count
+// is capped at that date's cut, since that is all the list shows.
 export async function apiDates(
   env: Env,
   fromParam: string | null,
   toParam: string | null,
+  nowMs: number = Date.now(),
 ): Promise<Response> {
-  const today = todayEt();
+  const today = todayPt(nowMs);
   const from = fromParam ?? addDays(today, -7);
   const to = toParam ?? addDays(today, 21);
   if (!DATE_RE.test(from) || !DATE_RE.test(to)) {
     return json({ error: "bad from/to, expected YYYY-MM-DD" }, 400);
   }
-  const runId = await latestDoneRun(env.DB);
-  if (runId === null) return json({ from, to, runId: null, dates: {}, note: "no completed run yet" });
-  const rows = await env.DB
+  const s = await serving(env.DB, nowMs);
+  if (!s) return json({ from, to, runId: null, ca: {}, natl: {}, note: "no completed run yet" });
+  if (!s.pivotReady) return json({ from, to, runId: s.runId, pivotReady: false, ca: {}, natl: {} });
+  // One round trip for both lists; each arm filters is_ca = ? so
+  // idx_games_ca_date seeks (an is_ca IN (0, 1) form could not).
+  const counts = await env.DB
     .prepare(
-      `SELECT g.date_local, COUNT(*) AS n
-       FROM games g
-       JOIN teams th ON th.school_id = g.home_id AND th.tracked_run >= ?3
-       JOIN teams ta ON ta.school_id = g.away_id AND ta.tracked_run >= ?3
-       WHERE g.date_local BETWEEN ?1 AND ?2 AND g.last_seen_run >= ?3 AND g.hidden_at IS NULL
-       GROUP BY g.date_local ORDER BY g.date_local`,
+      `SELECT 'ca' AS scope, date_local, COUNT(*) AS n FROM games
+       WHERE is_ca = 1 AND date_local BETWEEN ?1 AND ?2 AND last_seen_run >= ?3 AND hidden_at IS NULL
+       GROUP BY date_local
+       UNION ALL
+       SELECT 'natl' AS scope, g.date_local, COUNT(*) AS n FROM games g
+       JOIN teams th ON th.school_id = g.home_id AND th.natl_pool_run >= ?3
+       JOIN teams ta ON ta.school_id = g.away_id AND ta.natl_pool_run >= ?3
+       WHERE g.is_ca = 0 AND g.date_local BETWEEN ?1 AND ?2 AND g.last_seen_run >= ?3 AND g.hidden_at IS NULL
+       GROUP BY g.date_local`,
     )
-    .bind(from, to, runId)
-    .all<{ date_local: string; n: number }>();
+    .bind(from, to, s.runId)
+    .all<{ scope: Scope; date_local: string; n: number }>();
+  const ca = { results: counts.results.filter((r) => r.scope === "ca") };
+  const natl = { results: counts.results.filter((r) => r.scope === "natl") };
   return json({
     from,
     to,
-    runId,
-    dates: Object.fromEntries(rows.results.map((r) => [r.date_local, r.n])),
+    runId: s.runId,
+    pivotReady: true,
+    ca: Object.fromEntries(ca.results.map((r) => [r.date_local, r.n])),
+    natl: Object.fromEntries(natl.results.map((r) => [r.date_local, Math.min(r.n, natlCut(r.date_local))])),
   });
 }
 
