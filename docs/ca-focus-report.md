@@ -1051,6 +1051,26 @@ Proposed, all additive:
   ALTER TABLE, CREATE TABLE (the undated-contest table) and CREATE INDEX,
   with no data rewrite.
 
+Phase 2 as built (migrations/0003_ca_first.sql, applied to the local D1
+only on 2026-09-25; each column's rules are in its SQL comment):
+
+- Everything above, plus four additions found while walking Phases 3 to 6:
+  - `teams.eight_man INTEGER`: the crossover verdict (1, 0, or NULL if
+    unchecked), so finalize SQL can apply the rule;
+  - `teams.ranked_run INTEGER`: the run whose rankings pages last listed
+    the team, for the stale-rank guard;
+  - `teams.schedule_at TEXT`: when the team's own payload last yielded a
+    record. `updated_at` cannot mean that, because every payload that
+    lists a team as an opponent bumps it, and the pre-pivot record write
+    guarded on it can lose a record to an overlapping tick;
+  - `undated_contests(contest_id, form, first_seen_at, last_seen_run)`.
+- The index is `idx_games_ca_date (is_ca, date_local)`, not
+  `(date_local, is_ca)`: with is_ca leading, both the California tab and
+  the per-scope date strip seek, and pre-pivot rows are never visited.
+- A review walked every later phase against the schema and found no
+  missing column. Its code requirements are recorded under Phases 3, 4, 6
+  and 7 below.
+
 **Phase 3: engine.**
 
 1. **Circuit breaker, built first** (before the new seeding and fetch
@@ -1107,6 +1127,32 @@ Proposed, all additive:
     covers ghosts and records. Do not change the cron schedule without
     approval.
 
+Phase 3 requirements from the Phase 2 schema review:
+
+- The rankings upsert covers every fetched row but must not set
+  `tracked_run` (scope marking does, after the pool is chosen). It sets
+  `ranked_run`, fills `home_state` without letting a missing stateCode wipe
+  it, and keeps a payload record under about 7 days old (`schedule_at`)
+  instead of the lagging list record. Out-of-scope rows and enrichment
+  rating pages would otherwise regress displayed records every sweep.
+- The owner record write stamps `schedule_at` in the same UPDATE, guarded
+  on `schedule_at`, not `updated_at`. This also fixes a pre-pivot race in
+  which an overlapping tick's opponent upsert makes the record write match
+  no row.
+- `teamsSeen` fills `home_state` from the tuple, with a blank state such as
+  "  " normalized to NULL first.
+- The pool is ordered by rating, then school_id, so overlapping ticks
+  choose the same pool.
+- `is_ca` is written only in the finalize batch, skipping rows whose value
+  does not change. The CA and pool floors are checked again at finalize by
+  equality on the run (`ranked_run = run`, `natl_pool_run = run`), so a run
+  seeded by the pre-pivot worker and adopted after the deploy fails instead
+  of publishing a board with no pivot data.
+- The circuit breaker closes the run with a distinct status (`tripped`, or
+  `patch_tripped` for patches), and both cron seed gates stay idle for
+  about 2 hours after a trip. Plain `failed` would let the next cron minute
+  reseed and trip again all window.
+
 **Phase 4: API.**
 
 - `/api/games?date=&scope=ca|natl`:
@@ -1124,6 +1170,12 @@ Proposed, all additive:
   `todayEt`, in both the API and the frontend. Kickoffs are formatted in
   America/Los_Angeles from the stored ET ISO time; no new column is needed.
 - `last_seen_run >=` and `hidden_at` semantics stay unchanged.
+- Filter with `is_ca = 1` or `is_ca = 0` (never `COALESCE(is_ca, 0)`) so
+  `idx_games_ca_date` seeks, and show an opponent's rank and rating only
+  when its `ranked_run` is recent (within about a week), not only when it
+  equals the serving run.
+- Until a pivot run finalizes, the serving run has no `is_ca` or pool data,
+  so both tabs would be empty. Phase 7 handles this by ordering the deploys.
 
 **Phase 5: frontend.** Tabs, filters and the chosen badges as in F. Density,
 grouping, rendering and the remaining F options are settled at the start of
@@ -1139,9 +1191,21 @@ this phase, from local mockups.
   ghost-swept.
 - Records: displayed games only.
 - Skip teams whose schedule a full run fetched within the last 6 hours.
+  Count a `schedule_at` stamp only when the serving (latest done) run
+  started within 6 hours and the stamp falls inside its started_at to
+  finished_at: a failed or still-active sweep removed no ghosts, so its
+  fetches must not be skipped (E.3's fallback).
 - Skip a record refresh when the team's record was already refreshed later
-  than its game's kickoff plus about 6 hours. `teams.updated_at` already
-  records the refresh time.
+  than its game's kickoff plus about 6 hours, using `teams.schedule_at`
+  (not `updated_at`, which opponent upserts bump). Compare through
+  `julianday()` on both sides, because `kickoff_est` carries an ET offset.
+  A T00:00:00 kickoff (time not set) uses the next day at 13:00 UTC as the
+  threshold, or a game-morning fetch would count as post-game.
+- Seed the record window and explicit dates from displayed games, both
+  sides, with no per-team `tracked_run` test: enriched out-of-state
+  opponents are never tracked.
+- Admin patches with explicit dates bypass both skips; they exist to force
+  fetches.
 - Patch day windows can stay ET: at 14 UTC the ET and PT dates are the same
   day.
 - Keep both patch invariants: never reach 'done', and only stamp hidden_at.
@@ -1150,7 +1214,11 @@ this phase, from local mockups.
 
 1. Full local run with `wrangler dev` against live MaxPreps (about 1,550
    requests). NEEDS APPROVAL, since it is a live crawl.
-2. Deploy. NEEDS APPROVAL.
+2. Deploy. NEEDS APPROVAL. Deploy in two steps so the board is never
+   empty: first the Phase 3 engine with the current API (its
+   both-tracked join keeps serving a valid board), then drive the first
+   pivot run to done, then deploy the Phase 4 API and Phase 5 frontend. A
+   failed first pivot run then leaves the old board up, as today.
 3. First production run seeded manually via `/admin/run`.
 4. Compare the board against this report (for example, Friday CA count
    against the scoreboard calendar times 0.934), then watch the first

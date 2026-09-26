@@ -1187,6 +1187,75 @@ describe("full sweep junk filters and the natl_rank reset", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Migration 0003 (California-first schema) is additive: rows written before
+// it keep their values with every pivot column NULL, and the pre-pivot
+// engine's statements (exercised by every other test in this file, which
+// runs on the full migrated schema) keep working.
+
+describe("migration 0003 (California-first schema)", () => {
+  const byFile = readdirSync(MIGRATIONS_DIR)
+    .filter((f) => f.endsWith(".sql"))
+    .sort()
+    .map((f) => ({ f, sql: readFileSync(join(MIGRATIONS_DIR, f), "utf8") }));
+  const before = byFile.filter((m) => m.f < "0003").map((m) => m.sql).join("\n");
+  const m0003 = byFile.find((m) => m.f.startsWith("0003"))!.sql;
+
+  it("adds nullable pivot columns under existing rows without rewriting them", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(before);
+    db.prepare(
+      `INSERT INTO teams (school_id, name, state, state_rank, rating, record, tracked_run, updated_at)
+       VALUES ('t1', 'Truckee', 'NV', 18, 40.5, '3-1', 67, ?)`,
+    ).run(OLD_ISO);
+    db.prepare(
+      `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, matchup_score, last_seen_run)
+       VALUES ('c1', '2026-10-02', '2026-10-02T19:00:00', '2026-10-02T22:00:00-04:00', 't1', 't2', 40.5, 67)`,
+    ).run();
+    db.exec(m0003);
+
+    expect(db.prepare("SELECT * FROM teams WHERE school_id='t1'").get()).toEqual({
+      school_id: "t1", name: "Truckee", city: null, state: "NV", state_rank: 18, natl_rank: null,
+      natl_run: null, rating: 40.5, record: "3-1", team_url: null, mascot_url: null, tracked_run: 67,
+      updated_at: OLD_ISO, home_state: null, team_size: null, section: null, section_division: null,
+      league: null, eight_man: null, size_checked_at: null, natl_pool_run: null, ranked_run: null,
+      enriched_at: null, schedule_at: null,
+    });
+    const game = db.prepare("SELECT matchup_score, last_seen_run, is_ca, avg_score FROM games").get();
+    expect(game).toEqual({ matchup_score: 40.5, last_seen_run: 67, is_ca: null, avg_score: null });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM undated_contests").get()).toEqual({ n: 0 });
+  });
+
+  it("serves the California tab and the per-scope date strip from idx_games_ca_date", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(MIGRATION);
+    const plan = (sql: string) =>
+      (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((r) => r.detail).join(" | ");
+    expect(plan("SELECT contest_id FROM games WHERE is_ca = 1 AND date_local = '2026-10-02'")).toContain(
+      "idx_games_ca_date",
+    );
+    expect(
+      plan("SELECT date_local, COUNT(*) FROM games WHERE is_ca = 0 AND date_local BETWEEN '2026-09-25' AND '2026-10-16' GROUP BY date_local"),
+    ).toContain("idx_games_ca_date");
+  });
+
+  it("keeps the first sighting of an undated contest", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(MIGRATION);
+    const upsert = db.prepare(
+      `INSERT INTO undated_contests (contest_id, form, first_seen_at, last_seen_run) VALUES (?, ?, ?, ?)
+       ON CONFLICT(contest_id) DO UPDATE SET form=excluded.form,
+         last_seen_run=MAX(undated_contests.last_seen_run, excluded.last_seen_run)`,
+    );
+    upsert.run("c9", "tba", "2026-11-08T03:05:00.000Z", 80);
+    upsert.run("c9", "tba", "2026-11-09T03:05:00.000Z", 81);
+    expect(db.prepare("SELECT * FROM undated_contests").get()).toEqual({
+      contest_id: "c9", form: "tba", first_seen_at: "2026-11-08T03:05:00.000Z", last_seen_run: 81,
+    });
+    expect(() => db.prepare("INSERT INTO undated_contests (contest_id) VALUES ('c10')").run()).toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Stale CDN edges (2026-09-25): after a MaxPreps deploy, the Fetcher DO's
 // edge kept serving the buildId page with the retired id for ~20 minutes,
 // so a seed took the dead id and the recovery path re-read it. Unattended
