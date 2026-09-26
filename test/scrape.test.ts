@@ -5,26 +5,24 @@ import { describe, expect, it } from "vitest";
 import {
   BUILD_ID_SOURCE_URL,
   FULL_LIST_SLUGS,
+  NATL_PAGES,
   NATL_POOL_SIZE,
   NATL_POOL_SIZE_LATE,
   STATE_SLUGS,
   buildIdSourceUrl,
   cityFromFormattedName,
-  cutoffFor,
   extractBuildId,
   isEightManProgram,
   isForeignOrderRank,
   natlPoolSize,
   natlRankingsUrl,
-  pagesFor,
   pagesForTotal,
   parseNatlRankings,
   parseRankingsList,
   parseSchedule,
-  parseStateRankings,
-  rankingQueueItems,
   scheduleUrl,
   seasonWindow,
+  seedQueueItems,
   stateRankingsUrl,
   type TeamContext,
 } from "../src/scrape";
@@ -40,26 +38,23 @@ const BID = "54856773-f793413a";
 // Every schedule fixture was captured in the 2026-27 season.
 const SEASON = seasonWindow("2026-09-25");
 
-describe("slug and cutoff config", () => {
+describe("slugs and the seed", () => {
   it("tracks 50 slugs, excluding Alaska", () => {
     expect(STATE_SLUGS).toHaveLength(50);
     expect(STATE_SLUGS).not.toContain("ak");
     expect(new Set(STATE_SLUGS).size).toBe(50);
   });
 
-  it("applies the cutoff overrides", () => {
-    expect(cutoffFor("pa")).toBe(30);
-    expect(cutoffFor("dc")).toBe(10);
-    for (const big of ["ca", "tx", "fl", "ga"]) expect(cutoffFor(big)).toBe(100);
-  });
-
-  it("needs 107 state ranking pages and 111 queue items total", () => {
-    const statePages = STATE_SLUGS.reduce((n, s) => n + pagesFor(s), 0);
-    expect(statePages).toBe(107);
-    const items = rankingQueueItems(BID);
-    expect(items).toHaveLength(111);
-    expect(items.filter((i) => i.kind === "natl")).toHaveLength(4);
-    expect(new Set(items.map((i) => i.url)).size).toBe(111);
+  it("seeds page 1 of every state list plus the 4 national pages: 54 items", () => {
+    const items = seedQueueItems(BID);
+    expect(items).toHaveLength(54);
+    const state = items.filter((i) => i.kind === "state");
+    expect(state.map((i) => i.slug)).toEqual([...STATE_SLUGS]);
+    expect(state.every((i) => i.page === 1 && i.url === stateRankingsUrl(BID, i.slug!, 1))).toBe(true);
+    const natl = items.filter((i) => i.kind === "natl");
+    expect(natl.map((i) => i.page)).toEqual([...Array(NATL_PAGES)].map((_, i) => i + 1));
+    expect(natl.every((i) => i.url === natlRankingsUrl(BID, i.page))).toBe(true);
+    expect(new Set(items.map((i) => i.url)).size).toBe(54);
   });
 });
 
@@ -123,9 +118,9 @@ describe("cityFromFormattedName", () => {
   });
 });
 
-describe("parseStateRankings", () => {
+describe("parseRankingsList basics", () => {
   it("parses PA page 1 with the sanity anchors", () => {
-    const { rows, totalCount } = parseStateRankings(fixture("rankings-pa-1.json"), "pa");
+    const { rows, totalCount } = parseRankingsList(fixture("rankings-pa-1.json"), "pa");
     expect(totalCount).toBe(567);
     expect(rows).toHaveLength(25);
     const top = rows[0];
@@ -140,19 +135,19 @@ describe("parseStateRankings", () => {
     );
   });
 
-  it("enforces the cutoff on a simulated page 2", () => {
+  it("keeps every row of a deeper page: no rank cutoff", () => {
     const payload = structuredClone(fixture("rankings-pa-1.json")) as {
       pageProps: { rankingsListData: { rankings: { rank: number }[] } };
     };
     for (const r of payload.pageProps.rankingsListData.rankings) r.rank += 25;
-    const { rows } = parseStateRankings(payload, "pa"); // ranks 26..50, cutoff 30
-    expect(rows).toHaveLength(5);
-    expect(rows.map((r) => r.stateRank)).toEqual([26, 27, 28, 29, 30]);
+    const { rows } = parseRankingsList(payload, "pa"); // ranks 26..50
+    expect(rows).toHaveLength(25);
+    expect(rows.map((r) => r.stateRank)).toEqual([...Array(25)].map((_, i) => i + 26));
   });
 
-  it("enforces the DC cutoff of 10 and stamps the ranking list's state", () => {
-    const { rows } = parseStateRankings(fixture("rankings-tx-1.json"), "dc");
-    expect(rows).toHaveLength(10);
+  it("stamps the ranking list's state on every row", () => {
+    const { rows } = parseRankingsList(fixture("rankings-tx-1.json"), "dc");
+    expect(rows).toHaveLength(25);
     // Border schools can be ranked in a neighboring state's list; the row
     // carries the LIST's state (here the TX fixture parsed under the dc
     // slug), not the school's physical stateCode.
@@ -160,14 +155,14 @@ describe("parseStateRankings", () => {
   });
 
   it("applies the one-token city fallback through the parser", () => {
-    const { rows } = parseStateRankings(fixture("rankings-tx-1.json"), "tx");
+    const { rows } = parseRankingsList(fixture("rankings-tx-1.json"), "tx");
     expect(rows).toHaveLength(25);
     expect(rows[0].name).toBe("Duncanville");
     expect(rows[0].city).toBe("Duncanville");
   });
 
   it("handles the empty DC preseason payload", () => {
-    const { rows, totalCount } = parseStateRankings(fixture("rankings-dc-1.json"), "dc");
+    const { rows, totalCount } = parseRankingsList(fixture("rankings-dc-1.json"), "dc");
     expect(rows).toEqual([]);
     expect(totalCount).toBe(0);
   });
@@ -717,12 +712,6 @@ describe("California-first config", () => {
     expect(natlPoolSize("2027-01-31")).toBe(500);
     expect(natlPoolSize("2027-02-01")).toBe(350);
   });
-
-  it("leaves today's seeding untouched: CA still stops at 100, 111 queue items", () => {
-    expect(cutoffFor("ca")).toBe(100);
-    expect(pagesFor("ca")).toBe(4);
-    expect(rankingQueueItems(BID)).toHaveLength(111);
-  });
 });
 
 describe("parseRankingsList", () => {
@@ -753,8 +742,6 @@ describe("parseRankingsList", () => {
     expect(shandon.name).toBe("Shandon");
     expect(shandon.homeState).toBe("CA");
     expect(shandon.rating).toBe(-22.24);
-    // The legacy parser still applies CA's cutoff of 100.
-    expect(parseStateRankings(fixture("rankings-ca-43.json"), "ca").rows).toEqual([]);
   });
 
   it("tags the NIAA California schools on Nevada's list and blanks South Tahoe's foreign-order rank", () => {
@@ -780,19 +767,8 @@ describe("parseRankingsList", () => {
     expect(rows.filter((r) => r.homeState === "CA").map((r) => r.name)).toEqual(["North Tahoe", "South Tahoe"]);
   });
 
-  it("matches the legacy parser row for row where the cutoff does not bite", () => {
-    const cases: [string, string][] = [
-      ["rankings-pa-1.json", "pa"],
-      ["rankings-tx-1.json", "tx"],
-      ["rankings-ca-1.json", "ca"],
-    ];
-    for (const [name, slug] of cases) {
-      expect(parseRankingsList(fixture(name), slug)).toEqual(parseStateRankings(fixture(name), slug));
-    }
-  });
-
-  it("carries physical state and size on the legacy parser's rows too", () => {
-    const { rows } = parseStateRankings(fixture("rankings-pa-1.json"), "pa");
+  it("carries physical state and size on every row", () => {
+    const { rows } = parseRankingsList(fixture("rankings-pa-1.json"), "pa");
     expect(rows.every((r) => r.homeState === "PA" && r.teamSize === 11)).toBe(true);
   });
 

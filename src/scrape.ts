@@ -49,38 +49,22 @@ export const STATE_SLUGS = [
   "sd", "tn", "tx", "ut", "va", "vt", "wa", "wi", "wv", "wy",
 ] as const;
 
-export const DEFAULT_CUTOFF = 30;
-
-export const CUTOFF_OVERRIDES: Record<string, number> = {
-  dc: 10,
-  ca: 100,
-  tx: 100,
-  fl: 100,
-  ga: 100,
-};
-
-export function cutoffFor(slug: string): number {
-  return CUTOFF_OVERRIDES[slug] ?? DEFAULT_CUTOFF;
-}
-
 // Rankings pages are 25 rows each.
 export const PAGE_SIZE = 25;
 export const NATL_PAGES = 4;
 
-export function pagesFor(slug: string): number {
-  return Math.ceil(cutoffFor(slug) / PAGE_SIZE);
-}
-
 // ---------------------------------------------------------------------------
-// California-first config (docs/ca-focus-report.md). Not wired into the
-// engine yet: seeding still uses the cutoffs above until the engine phase
-// replaces them, so nothing here changes what a run fetches today.
+// California-first crawl shape (docs/ca-focus-report.md, B.2 and G Phase 3).
 
-// Lists read in full rather than to a cutoff. California is the CA scope;
-// Nevada's list carries the four NIAA California schools (Truckee, Needles,
-// North Tahoe, South Tahoe) with stateCode CA, plus the ratings of the
-// Nevada opponents CA teams play most.
+// Lists read in full. California is the CA scope; Nevada's list carries the
+// four NIAA California schools (Truckee, Needles, North Tahoe, South Tahoe)
+// with stateCode CA, plus the ratings of the Nevada opponents CA teams play
+// most. The engine reads page 1, then every page its totalCount implies.
 export const FULL_LIST_SLUGS = ["ca", "nv"] as const;
+
+export function isFullListSlug(slug: string): boolean {
+  return (FULL_LIST_SLUGS as readonly string[]).includes(slug);
+}
 
 // Pages needed to read a whole list. Read the count from page 1 so list
 // growth is picked up automatically. Never derive a rank cutoff from it:
@@ -121,14 +105,18 @@ export interface RankingQueueItem {
   url: string;
 }
 
-// The 111 ranking fetches that seed a run: 107 state pages plus 4 national.
-export function rankingQueueItems(buildId: string): RankingQueueItem[] {
-  const items: RankingQueueItem[] = [];
-  for (const slug of STATE_SLUGS) {
-    for (let page = 1; page <= pagesFor(slug); page++) {
-      items.push({ kind: "state", slug, page, url: stateRankingsUrl(buildId, slug, page) });
-    }
-  }
+// The 54 ranking fetches that seed a run: page 1 of all 50 state lists plus
+// the 4 national pages. The engine grows it from there: the rest of the
+// full lists (42 more California pages and 3 Nevada pages today, read from
+// page 1's totalCount), then adaptive pages for any other state whose last
+// fetched row still rates above the national pool's cut.
+export function seedQueueItems(buildId: string): RankingQueueItem[] {
+  const items: RankingQueueItem[] = STATE_SLUGS.map((slug) => ({
+    kind: "state" as const,
+    slug,
+    page: 1,
+    url: stateRankingsUrl(buildId, slug, 1),
+  }));
   for (let page = 1; page <= NATL_PAGES; page++) {
     items.push({ kind: "natl", slug: null, page, url: natlRankingsUrl(buildId, page) });
   }
@@ -182,10 +170,15 @@ export function cityFromFormattedName(formatted: string, schoolName: string): st
   return schoolName;
 }
 
-function rankingsRows(payload: unknown): { rows: RawRankingRow[]; totalCount: number } {
-  const data = (payload as { pageProps?: { rankingsListData?: { rankings?: RawRankingRow[]; totalCount?: number } } })
-    ?.pageProps?.rankingsListData;
-  return { rows: data?.rankings ?? [], totalCount: data?.totalCount ?? 0 };
+function rankingsRows(payload: unknown): { rows: RawRankingRow[]; totalCount: number; lastUpdated: string | null } {
+  const data = (payload as {
+    pageProps?: { rankingsListData?: { rankings?: RawRankingRow[]; totalCount?: number; lastUpdated?: unknown } };
+  })?.pageProps?.rankingsListData;
+  return {
+    rows: data?.rankings ?? [],
+    totalCount: data?.totalCount ?? 0,
+    lastUpdated: typeof data?.lastUpdated === "string" ? data.lastUpdated : null,
+  };
 }
 
 // South Tahoe (CA) sits in Nevada's 79-team list at rank 597: its rank in
@@ -233,30 +226,15 @@ function usableRows(rows: RawRankingRow[]): RawRankingRow[] {
 // RANKING LIST's state, not the school's physical stateCode: border schools
 // can be ranked in a neighboring state's list (e.g. Truckee, CA holds a
 // Nevada rank), and the board displays the rank's context.
+// lastUpdated is the list-level publish stamp (UTC, no offset), which the
+// engine keeps for California so each run records which publish it read.
 export function parseRankingsList(
   payload: unknown,
   slug: string,
-): { rows: StateRankRow[]; totalCount: number } {
-  const { rows, totalCount } = rankingsRows(payload);
+): { rows: StateRankRow[]; totalCount: number; lastUpdated: string | null } {
+  const { rows, totalCount, lastUpdated } = rankingsRows(payload);
   const listState = slug.toUpperCase();
-  return { rows: usableRows(rows).map((r) => toRankRow(r, listState, totalCount)), totalCount };
-}
-
-// The current engine's view: state computer rankings with the per-state
-// rank cutoff enforced on the list's raw rank.
-export function parseStateRankings(
-  payload: unknown,
-  slug: string,
-): { rows: StateRankRow[]; totalCount: number } {
-  const { rows, totalCount } = rankingsRows(payload);
-  const cutoff = cutoffFor(slug);
-  const listState = slug.toUpperCase();
-  return {
-    rows: usableRows(rows)
-      .filter((r) => r.rank <= cutoff)
-      .map((r) => toRankRow(r, listState, totalCount)),
-    totalCount,
-  };
+  return { rows: usableRows(rows).map((r) => toRankRow(r, listState, totalCount)), totalCount, lastUpdated };
 }
 
 export interface NatlRankRow {

@@ -3,14 +3,19 @@
 Private pregame discovery board for US high school varsity football. A
 Cloudflare Worker scrapes MaxPreps three times weekly, stores rankings and
 schedules in D1, and serves a one-page React board of upcoming games where
-BOTH teams are ranked inside their state's cutoff.
+BOTH teams are tracked: every California-list school plus the national pool
+of the top non-California teams by rating (California-first, see
+docs/ca-focus-report.md).
 
 Live at: https://hs-slate.aaronbernstein2005.workers.dev
 
 ## What qualifies for the board
 
-- Tracked teams: top 30 per state, except top 100 for CA, TX, FL, GA and
-  top 10 for DC. Alaska is excluded. That is 50 ranking slugs, ~1,750 teams.
+- Tracked teams (California-first, docs/ca-focus-report.md): every school
+  on California's 11-man rankings list plus the California schools on
+  Nevada's list (~1,056, the California scope), and the national pool: the
+  top 350 non-California teams by rating (500 from November 1 through
+  January). Alaska is excluded. About 1,406 teams (1,556 from November).
 - A game appears only when both teams are tracked. Each day's slate sorts by
   `matchup_score = MIN(home rating, away rating)` descending: a matchup is
   only as good as its weaker team.
@@ -36,8 +41,9 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 - Crons (UTC), three windows aligned to MaxPreps' Sunday/Thursday ranking
   processing: `* 3-4 * * MON` (Sun ~11pm ET, digests the weekend),
     `* 11-12 * * THU` (Thu ~7am ET, after MaxPreps' Thursday rankings publish with DST margin; schedule freshness before the Thursday
-  slate), and `* 3-4 * * FRI` (Thu ~11pm ET, catches Thursday's rankings
-  rerun before Friday). Cloudflare cron weekdays are 1=Sunday..7=Saturday,
+  slate), and `* 3-4 * * FRI` (Thu ~11pm ET: schedule freshness before
+  Friday, and a backstop for a late Thursday publish; the report's Phase 3
+  cron review recommends moving it to FRI 12-13 UTC, pending approval). Cloudflare cron weekdays are 1=Sunday..7=Saturday,
   not standard cron's 0=Sunday; the original numeric days fired a day early,
   so the days are spelled as names. Every minute-tick inside a window drains
   one batch; the first tick of a window seeds a run (guarded so a finished
@@ -47,23 +53,35 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   arbitrary colos and MaxPreps 403s that egress (observed 2026-08-11/12:
   every cron-context fetch failed while manual /admin/run refreshes
   succeeded); the DO pins egress to a location that works.
-- A run: resolve the Next.js buildId, enqueue 111 ranking pages (107 state
-  pages plus 4 national), drain them, enqueue ~1,750 schedule pages for all
-  tracked teams, drain those, finalize (compute matchup scores, null stale
-  national ranks, mark run done).
-- Run state machine: `seeding -> active -> done | failed`. Seeding claims an
-  explicit run_id (concurrent seeders lose on the primary key, and re-check
-  for a live run after the buildId network hop so racing seeders cannot
-  claim distinct ids), queue rows are inserted before the run flips to
-  active, and timeouts fail abandoned seeds (10 min) and wedged runs (24 h)
-  so the pipeline can always restart. A live run superseded by a newer
-  completed one (only reachable through a raced double seed) is failed
-  before any tick can adopt it; adopting it would re-stamp
-  tracked_run/last_seen_run below the serving run and empty the board.
+- A run (src/engine.ts, the stage list above `advance()`): resolve the
+  Next.js buildId and seed page 1 of all 50 state lists plus the 4 national
+  pages (54 items). Page 1 of California and Nevada enqueues the rest of
+  those lists from its totalCount (~42 and 3 pages today), and adaptive
+  rounds add the next page of any other state whose last row still rates
+  above the provisional 350th non-California rating (TX, FL and GA page 2
+  today). Then the floors are checked (before anything is written), the
+  scopes are picked, and one schedule page per picked team is enqueued. Once those drain, out-of-state opponents of
+  California teams are enriched (their own schedule page for rank, record
+  and league, then their rankings page for the rating) and unlisted
+  California opponents get a once-a-season 8-man check. Finalize computes
+  `is_ca` (with the 8-man crossover rule), `avg_score` for the California
+  list, `matchup_score`, nulls stale national ranks, and marks the run done.
+- Run state machine: `seeding -> active -> done | failed | tripped`.
+  Seeding claims the next run id in one atomic `INSERT ... WHERE NOT EXISTS
+  ... RETURNING` (a seeder that finds a live run of its type gets no id and
+  reports "lost seed race"), queue rows are inserted before the run flips
+  to active, and timeouts fail abandoned seeds (10 min) and wedged runs
+  (24 h) so the pipeline can always restart. A live run older than the
+  latest done run is failed before any tick can adopt it (a backstop: only
+  a leftover of the pre-pivot engine's non-atomic claim could be one);
+  adopting it would re-stamp last_seen_run below the serving run and empty
+  the board.
 - Queue items carry a claim timestamp; only rows stale by 5+ minutes are
-  reclaimed, so overlapping minute-ticks do not steal each other's work.
-  Every item gets at most 3 attempts, then is marked failed; a run always
-  drains.
+  reclaimed, so overlapping minute-ticks do not steal each other's work. A
+  tick stops starting fetches 3 minutes after its claim and hands the rest
+  back (attempt refunded), so even a slow MaxPreps cannot push a batch past
+  the stale window. Every item gets at most 3 attempts, then is marked
+  failed; a run always drains.
 - buildId rotates on every MaxPreps deploy. On 3+ data-route 404s in a batch
   (or a fully-404 tail batch), the worker re-resolves it, rewrites pending
   URLs, and refunds their attempts. Every lookup (seeds and that recovery,
@@ -80,12 +98,16 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   plus both teams of every board-visible game for ET-today through the day
   after tomorrow (look-ahead ghost sweep). If neither window qualifies any
   team, no run row is created and ticks exit immediately. Records: the
-  patch writes ONLY `teams.record` and `updated_at`. Ghost sweep: a fetched
+  patch writes only `teams.record`, `teams.schedule_at` and `updated_at`,
+  and nothing at all for a payload whose teamContext names another school. Ghost sweep: a fetched
   payload whose contest is marked Deleted or Canceled while its games row
   is still board-visible gets `games.hidden_at` stamped, removing it from
   the read API immediately (MaxPreps soft-deletes between the three weekly
   sweeps used to leave ghosts on the board for up to ~2 days). Patch
-  lifecycle: `patch_seeding -> patch_active -> patch_done | patch_failed`.
+  lifecycle: `patch_seeding -> patch_active -> patch_done | patch_failed |
+  patch_tripped`. Besides the ghost sweep, a patch writes only
+  `teams.record`, `teams.schedule_at` and `updated_at` (the same
+  recordWrite full runs use).
   Invariants, regression-tested in test/engine.test.ts: a patch run never
   reaches status `done` (board visibility keys on the latest done run); the
   patch path's only games write is stamping hidden_at; it hides only
@@ -98,9 +120,23 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 - Board visibility: the API serves the latest run with status done, with
   joins on `tracked_run >= run` and `last_seen_run >= run` so the board
   stays populated while a newer run is mid-flight and flips atomically when
-  it finalizes. A failed run never becomes the serving run.
-- Safety floor: if a rankings pass tracks fewer than 1,500 teams (expected
-  ~1,750), the run is marked failed instead of publishing a gutted board.
+  it finalizes. A failed run never becomes the serving run. A run's scope
+  picks (`ca_run`, `pool_run`) stay engine-only until its finalize batch
+  publishes them as `tracked_run` and `natl_pool_run`, so a run that fails
+  or is still in flight never changes which teams the API serves.
+- Run claims: a seeder claims its run id in one atomic statement (live-run
+  check, MAX+1 and insert together), so two seeders can never both go live.
+  Every data route is fetched on the run's current buildId, whatever id its
+  stored url carries. A live run without this engine's mark (runs.engine
+  'ca-first', i.e. seeded by the pre-pivot engine) is failed, not adopted.
+- Safety floors: a run fails instead of publishing a gutted board when any
+  stage-1 rankings page failed for good (the pool would silently refill
+  from weaker lists), when scope marking finds fewer than 1,000
+  California-scope schools or a national pool under 90% of its size (checked
+  before anything is written), or when more than 2% of its schedule fetches
+  failed for good (checked in the finalize batch, with the floors again).
+  Claims take rows with the fewest attempts first, so a short upstream blip
+  costs many rows one attempt each instead of failing one batch outright.
   Check `/api/meta` if the board looks stale.
 - Circuit breaker: when one batch gets 5 or more 403 or 429 responses
   (MaxPreps refusing us), the batch stops fetching and the run closes as
@@ -114,11 +150,15 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   overwritten from its schedule payload
   (`pageProps.teamContext.standingsData.overallStanding.overallWinLossTies`,
   the current-season block; `lastYearStandingsData` carries the same leaf
-  for the prior season and must not be read). Teams whose schedule fetch
-  failed keep the rankings-page record.
-- Politeness: concurrency 6 (~3 req/s), browser User-Agent, ~1,870 requests
-  per refresh (~5,600 per week across the three windows), scraping only
-  during runs. Do not add endpoints or widen the crawl.
+  for the prior season and must not be read). A record from the team's own
+  payload (stamped `schedule_at`) outranks a rankings row's record for 7
+  days; after that, or for a team never fetched, the rankings record stands.
+  Out-of-state opponents of California teams get their record, rank and
+  league from their own payload through enrichment.
+- Politeness: concurrency 6 per batch, browser User-Agent, about 1,535
+  requests per full sweep (about 1,690 from November), scraping only during
+  runs. The full request budget, patches included, is in
+  docs/ca-focus-report.md (D). Do not add endpoints or widen the crawl.
 
 ## Caveats and sharp edges
 
@@ -130,8 +170,8 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   it; it self-heals on later runs.
 - Cross-state listings: border schools can be ranked in a neighboring
   state's list (Truckee CA holds an NV rank; Rabun Gap-Nacoochee GA holds an
-  NC rank). Teams display the ranking list's state. A school inside two
-  states' cutoffs would keep whichever list was processed last.
+  NC rank). Teams display the ranking list's state. A school listed on two
+  states' lists keeps whichever list was processed last.
 - Timezones: kickoffs are naive venue-local strings. The venue zone comes
   from the HOME team's state with zip3 overrides for split-county areas
   (El Paso, FL panhandle, east TN, west KY, NW/SW IN, west SD/ND, NE

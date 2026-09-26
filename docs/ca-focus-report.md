@@ -946,8 +946,9 @@ items are still open, and none of them changes without approval: the F
 layout options (density, grouping and rendering, plus F's smaller choices:
 stacked date-strip counts, a local-time hint on national cards, where the
 MIN badge shows, the national-tab note and the optional helpers), settled
-at the start of Phase 5 from local mockups; the FRI 3-4 UTC sweep, pending
-the Phase 3 cron review (item 10); and the H.1 playoff follow-ups.
+at the start of Phase 5 from local mockups; the Friday sweep, which the
+Phase 3 cron review (item 10) recommends moving from FRI 3-4 UTC to FRI
+12-13 UTC; and the H.1 playoff follow-ups.
 
 **Phase 1: parsers and config (pure code, fixture-tested, no behavior
 change).**
@@ -1070,6 +1071,11 @@ only on 2026-09-25; each column's rules are in its SQL comment):
 - A review walked every later phase against the schema and found no
   missing column. Its code requirements are recorded under Phases 3, 4, 6
   and 7 below.
+- Amended during the Phase 3 review, before any remote apply (the local D1
+  got the same three columns): `teams.ca_run` and `teams.pool_run`, the
+  engine-only scope picks that finalize publishes as `tracked_run` and
+  `natl_pool_run`, and `runs.engine`, which marks every run (full or patch)
+  this engine seeds; NULL means the pre-pivot engine seeded it.
 
 **Phase 3: engine.**
 
@@ -1130,7 +1136,8 @@ only on 2026-09-25; each column's rules are in its SQL comment):
 Phase 3 requirements from the Phase 2 schema review:
 
 - The rankings upsert covers every fetched row but must not set
-  `tracked_run` (scope marking does, after the pool is chosen). It sets
+  `tracked_run` (finalize publishes it from `ca_run` and `pool_run`, which
+  scope marking sets after the pool is chosen). It sets
   `ranked_run`, fills `home_state` without letting a missing stateCode wipe
   it, and keeps a payload record under about 7 days old (`schedule_at`)
   instead of the lagging list record. Out-of-scope rows and enrichment
@@ -1144,14 +1151,166 @@ Phase 3 requirements from the Phase 2 schema review:
 - The pool is ordered by rating, then school_id, so overlapping ticks
   choose the same pool.
 - `is_ca` is written only in the finalize batch, skipping rows whose value
-  does not change. The CA and pool floors are checked again at finalize by
-  equality on the run (`ranked_run = run`, `natl_pool_run = run`), so a run
-  seeded by the pre-pivot worker and adopted after the deploy fails instead
-  of publishing a board with no pivot data.
+  does not change. The CA and pool floors are checked before scope marking
+  writes anything, and again at finalize on the run's own picks (`ca_run =
+  run`, `pool_run = run`), so a marked run that made no picks fails instead
+  of publishing. A live full run without the engine mark (seeded by the
+  pre-pivot worker) is failed, not adopted.
 - The circuit breaker closes the run with a distinct status (`tripped`, or
   `patch_tripped` for patches), and both cron seed gates stay idle for
   about 2 hours after a trip. Plain `failed` would let the next cron minute
   reseed and trip again all window.
+
+Phase 3 as built (2026-09-25):
+
+- Item 1, the circuit breaker, shipped first as its own commit: 5 or more
+  403/429 responses in one batch stop the batch, close the run as
+  `tripped` (`patch_tripped`), and idle both cron seed gates for 2 hours.
+  Admin runs ignore the cooldown.
+- The seed is 54 items: page 1 of all 50 state lists plus the 4 national
+  pages. Page 1 of California and Nevada enqueues the rest of each list from
+  its totalCount, so list growth is automatic. The old per-state cutoffs,
+  `parseStateRankings` and the 111-page seed are gone.
+- A planner (`advance()` in src/engine.ts) runs whenever the run's queue is
+  idle and takes the first stage with work: adaptive pages, scope marking
+  and schedules, enrichment and crossover checks, rating pages, finalize.
+  Every enqueue is insert-if-missing (rankings pages by list and page), so
+  no stage marker column is needed and overlapping ticks converge.
+- Enrichment and the crossover check share one queue kind (`enrich`): the
+  opponent's own schedule payload writes its record (with `schedule_at`),
+  section, division, league, 11-man state rank and list, the 8-man verdict,
+  `enriched_at` and `size_checked_at`. Unlisted California schools found
+  not to be 8-man are logged (the continuous missing-program audit).
+- `LIMITS` in src/engine.ts holds the floors (CA 1,000; pool 90% of N) and
+  an optional pool-size override; tests shrink them for small worlds.
+- Tests: a synthetic world driven from seed to done covers every stage
+  (California page 2 from totalCount, Truckee in scope from Nevada's list,
+  one adaptive Texas page, an enriched Arizona opponent and its rating page,
+  Nevada not refetched, Sierra excluded as 8-man, Central West kept with
+  the fallback sort), plus both floor failures, the pre-pivot adoption
+  guard, the record race fix and record precedence.
+
+Phase 3 review (2026-09-25; six lenses, a skeptic per finding) and what
+changed:
+
+- **Scope is published only at finalize.** Scope marking stamped
+  `tracked_run` and `natl_pool_run` directly, so a run that failed or was
+  still in flight leaked about 950 newly scoped California teams onto the
+  served board (under the pre-pivot API, as unscored CA-vs-CA cards). The
+  picks now live in engine-only `ca_run` and `pool_run`, and the finalize
+  batch publishes them. The floors are also checked before anything is
+  written.
+- **Seed claims are atomic, and ticks keep inside their claim window.** The live-run check, MAX+1 and insert were
+  three calls, so two seeders 19 ms apart could both go live under distinct
+  ids and the older one's rankings writes could corrupt the newer one's
+  scopes. It is now one INSERT ... WHERE NOT EXISTS ... RETURNING, for both
+  run types. A tick also stops starting fetches 3 minutes after its claim
+  and hands the rest back, so a slow but working MaxPreps can no longer
+  push a batch past the 5-minute stale window, get it retired as failed and
+  trip the failed-schedule guard. The planner re-reads the run's status and
+  its enqueues are fenced on the run being live, so a tick that outlived its
+  run cannot plan it.
+- **Fetches use the run's current buildId.** Recovery rewrote only rows
+  pending at that moment, so a row another tick held kept the retired id and
+  404ed until it failed, dropping its team for the run.
+- **A lost stage-1 rankings page fails the run**, since the pool silently
+  refilled from weaker lists while the counts still passed. **More than 2%
+  failed schedules fail it at finalize** (LIMITS.schedFailShare); claims now
+  take the least-attempted rows first so a short blip does not burn one
+  batch's three attempts.
+- **Runs carry an engine mark** (`runs.engine = 'ca-first'`); a live run
+  without it is failed instead of adopted.
+- **A payload whose teamContext names another school writes nothing** for
+  the queued team, on the full and the patch path (it used to store the
+  other school's record and mark the 8-man check done with no verdict); the
+  school is retried next run. Picks whose team url cannot become a schedule
+  url count against the same 2% share before anything is written.
+- **Stale ratings of recently enriched opponents are refetched**, instead
+  of waiting up to 6 days for re-enrichment after a failed rating page.
+- **is_ca and avg_score skip unchanged rows**, and run notes record the
+  California list's publish stamp ("CA list updated ...") so the THU
+  window's timing can be checked from data.
+- A full-scale simulation with an independent oracle (1,052 California
+  schools, 50 lists, about 1,400 schedules) matched the pool, scopes,
+  adaptive pages, enrichment targets and every game's is_ca and avg_score in
+  September (N = 350) and November (N = 500): 1,558 and 1,680 requests,
+  11 and 12 ticks, at most 250 fetches and about 160 D1 calls per tick. It
+  is now test/scale-oracle.test.ts, which asserts every oracle comparison
+  (matchup scores and rating pages included) and runs six seeds of
+  overlapping double invocations with random mid-batch deaths.
+- A second review of the redesign found no code defect in it, only test
+  gaps and four fixes (the fetch budget, unusable team urls, the planner's
+  live-run check, and the patch path's owner check); 21 mutation-killing
+  tests were added. 197 tests in all.
+
+Phase 3 item 10, the cron review (2026-09-25; recommendation only, nothing
+changed). Pacific times on both sides of the November 1 DST change. A run
+seeds on a window's first tick and drains in about 10 ticks, so each sweep
+really happens in the window's first 10 to 15 minutes.
+
+| Window (UTC) | PDT (to Oct 31) | PST (from Nov 1) | ET (EDT / EST) | Role |
+|---|---|---|---|---|
+| MON 3-4 | Sun 8:00-9:59 PM | Sun 7:00-8:59 PM | Sun 11 PM / 10 PM | Digests the weekend; sets up the week |
+| THU 11-12 | Thu 4:00-5:59 AM | Thu 3:00-4:59 AM | Thu 7 AM / 6 AM | Reads the Thursday rankings publish; fresh schedules before Thursday games |
+| FRI 3-4 | Thu 8:00-9:59 PM | Thu 7:00-8:59 PM | Thu 11 PM / 10 PM | Runs while Thursday games are being played |
+| Daily 14-15 | 7:00-8:59 AM | 6:00-7:59 AM | 10 AM / 9 AM | Records for the last two days, ghost check for the next three |
+
+Findings:
+
+- **Every window lands at a sensible Pacific time on both sides of DST.**
+  The daily patch runs after every late West Coast and Hawaii game is
+  final, and at 14 UTC the ET and PT dates are the same day (the patch
+  windows stay ET).
+- **THU 11 UTC follows the one in-season Thursday publish sampled.** The
+  stamps are UTC (a schedule payload's offset-less scheduleUpdatedOn equals
+  its +00:00 dateModified). On 2026-09-24 the California and Nevada 11-man
+  lists read 09:16 to 09:29 UTC, and processing ran to at least 10:14 UTC
+  (California's 8-man list, which the engine does not read). If that job is
+  pinned to Pacific or Eastern time, those lists land by about 10:30 UTC
+  after November 1, still before 11. The other 48 lists were not sampled.
+  Publishes also vary: the preseason Thursday 2026-08-06 published at 15:26
+  to 15:31 UTC (the PA, TX and WI fixtures), after the THU window.
+- **The Friday sweep's rankings role is now a backstop.** It used to catch
+  "Thursday's rankings rerun" while the THU window ran before the publish
+  (E.7). Since 868d569 the THU sweep should read an on-time publish; the
+  first THU 11 UTC run is 2026-10-01 and has not been observed. Runs now
+  note the California list's publish stamp ("CA list updated ...", G Phase 7
+  step 5 checks it). A late Thursday publish, like 2026-08-06's, is still
+  read only by a Friday sweep.
+- **What the FRI sweep still adds is schedule freshness for Friday**, the
+  day with about 84% of California games. Only a full sweep adds new games
+  or changes kickoff times and dates; the daily patch can only hide ghosts
+  and refresh records. Without a Friday sweep, a kickoff change, an added
+  game or a date move made after Thursday 4 AM PT would wait for the MON
+  sweep, after the games.
+- **At 8 PM PT Thursday it is also poorly timed.** It misses every change
+  made overnight or Friday morning, and any Thursday publish after 03:00
+  UTC. It is 11 hours before the Friday 14 UTC patch, too early for the
+  patch's 6-hour skip, so that patch refetches the whole Friday look-ahead
+  (about 760 to 1,070 teams, E.3) anyway.
+
+Recommendation: **move the Friday sweep from FRI 3-4 UTC to FRI 12-13 UTC**
+(Friday 5-6 AM PDT, 4-5 AM PST, 8-9 AM EDT). Keep MON 3-4, THU 11-12 and
+the daily 14-15 windows as they are.
+
+- The Friday slate then reflects every change up to Friday morning, instead
+  of up to Thursday evening, and any Thursday publish up to Friday 12:00 UTC.
+- The sweep finishes about 2 hours before the Friday patch, so with Phase
+  6's skip that patch drops from about 760 to 1,070 pages to about 10. That
+  saves roughly 1,000 requests a week in a full week, and the data is
+  fresher. Thursday games keep their Friday 14 UTC record refresh only if
+  Phase 6's record-skip threshold is the later of kickoff plus 6 hours and
+  13:00 UTC the next day (Phase 6 now says so); with plain kickoff plus 6
+  hours, the 12 UTC sweep would count as their last refresh.
+- 12 UTC is Friday in every US time zone, so the named-day rule holds, and
+  it is 25 hours after the THU sweep, well clear of the 6-hour reseed guard.
+- Dropping the Friday sweep outright would save about 1,535 requests a week,
+  but it loses the Friday-morning schedule changes for the biggest slate and
+  the backstop for a late Thursday publish. Not recommended.
+- The change, if approved, is one string in wrangler.jsonc (`"* 3-4 * * FRI"`
+  to `"* 12-13 * * FRI"`) plus its comment, the README, this report's E.2
+  row and G Phase 7 step 5. It needs no code change, and the patch cron
+  routing is untouched.
 
 **Phase 4: API.**
 
@@ -1195,12 +1354,15 @@ this phase, from local mockups.
   started within 6 hours and the stamp falls inside its started_at to
   finished_at: a failed or still-active sweep removed no ghosts, so its
   fetches must not be skipped (E.3's fallback).
-- Skip a record refresh when the team's record was already refreshed later
-  than its game's kickoff plus about 6 hours, using `teams.schedule_at`
-  (not `updated_at`, which opponent upserts bump). Compare through
-  `julianday()` on both sides, because `kickoff_est` carries an ET offset.
-  A T00:00:00 kickoff (time not set) uses the next day at 13:00 UTC as the
-  threshold, or a game-morning fetch would count as post-game.
+- Skip a record refresh when the team's record was already refreshed after
+  the game, using `teams.schedule_at` (not `updated_at`, which opponent
+  upserts bump). The threshold is the later of kickoff plus about 6 hours
+  and 13:00 UTC on the day after the game's `date_local`, compared through
+  `julianday()` on both sides (`kickoff_est` carries an ET offset). The
+  13:00 UTC floor covers a T00:00:00 kickoff (time not set, where a
+  game-morning fetch would otherwise count as post-game), and keeps a
+  sweep that lands a few hours after a night game (the proposed FRI 12 UTC
+  one) from counting as the last record refresh.
 - Seed the record window and explicit dates from displayed games, both
   sides, with no per-team `tracked_run` test: enriched out-of-state
   opponents are never tracked.
@@ -1214,17 +1376,29 @@ this phase, from local mockups.
 
 1. Full local run with `wrangler dev` against live MaxPreps (about 1,550
    requests). NEEDS APPROVAL, since it is a live crawl.
-2. Deploy. NEEDS APPROVAL. Deploy in two steps so the board is never
+2. Apply migrations/0003 remotely. NEEDS APPROVAL (exact SQL and a SELECT
+   preview first). The Phase 3 engine writes runs.engine, teams.ca_run and
+   teams.pool_run, so without it every seed of both run types fails.
+   Additive: the deployed pre-pivot worker keeps running against it.
+3. Deploy. NEEDS APPROVAL. Deploy in two steps so the board is never
    empty: first the Phase 3 engine with the current API (its
    both-tracked join keeps serving a valid board), then drive the first
-   pivot run to done, then deploy the Phase 4 API and Phase 5 frontend. A
-   failed first pivot run then leaves the old board up, as today.
-3. First production run seeded manually via `/admin/run`.
-4. Compare the board against this report (for example, Friday CA count
+   pivot run to done, then deploy the Phase 4 API and Phase 5 frontend.
+   Scope is published only at finalize, so a failed or in-flight first
+   pivot run adds no team to the old board and changes no matchup score.
+   As with any run, listed teams' names, ranks and ratings and re-seen games
+   refresh in place. And because no pre-pivot record carries schedule_at,
+   old-tracked teams the pivot run lists but no longer fetches show the
+   rankings list's (lagging) record until a patch refetches them.
+4. First production run seeded manually via `/admin/run`.
+5. Compare the board against this report (for example, Friday CA count
    against the scoreboard calendar times 0.934), then watch the first
    MON 3-4 UTC (Sunday night), THU 11-12 UTC (Thursday morning, after
-   MaxPreps' Thursday rankings publish), FRI 3-4 UTC (Thursday night, if
-   the Phase 3 cron review keeps it) and daily 14-15 UTC windows.
+   MaxPreps' Thursday rankings publish), the Friday window (FRI 12-13 UTC,
+   Friday 5 AM PDT / 4 AM PST, if the item 10 move is approved; otherwise
+   FRI 3-4 UTC, Thursday night) and daily 14-15 UTC windows. For the first
+   THU 11-12 UTC run, confirm its notes read "CA list updated" with that
+   Thursday's date; an earlier date means it read the previous publish.
 
 **Phase 8: docs.**
 

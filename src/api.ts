@@ -1,7 +1,8 @@
 // Read API. Queries are scoped to the latest run with status done. Joins use
 // tracked_run >= run and last_seen_run >= run (run ids only grow): an
-// in-flight run overwrites those columns in place as it progresses, and
-// exact-match joins would progressively empty the served board mid-scrape.
+// in-flight run re-stamps last_seen_run in place as it progresses (tracked_run
+// only changes in a finalize), and exact-match joins would progressively
+// empty the served board mid-scrape.
 // With >=, rows touched by the newer run keep qualifying; the board converges
 // to the new run the moment it finalizes, and a failed run leaves the
 // previous board intact. Rows with hidden_at set never serve: the daily
@@ -58,8 +59,8 @@ const teamJson = (r: GameJoinRow, side: "h" | "a") => ({
   mascotUrl: r[`${side}_mascot`],
 });
 
-// A game qualifies only when BOTH teams are tracked by the serving run,
-// i.e. both beat their state's cutoff. Sort: matchup_score DESC with NULLs
+// A game qualifies only when BOTH teams are tracked by the serving run: a
+// California-list school or a national-pool team. Sort: matchup_score DESC with NULLs
 // last, then kickoff.
 export async function apiGames(env: Env, dateParam: string | null): Promise<Response> {
   const date = dateParam ?? todayEt();

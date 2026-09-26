@@ -1,26 +1,41 @@
-// Queue engine. A run is seeded with the 111 ranking URLs; every tick
-// (cron minute or /admin/run call) drains one batch with a small fetch pool,
-// writes idempotent upserts via chunked DB.batch, and advances the run state
-// machine: seeding -> active (rankings -> schedules) -> done or failed.
+// Queue engine. A full run is seeded with page 1 of every state rankings
+// list plus the national pages; every tick (cron minute or /admin/run call)
+// drains one batch with a small fetch pool, writes idempotent upserts via
+// chunked DB.batch, and advances the run state machine: seeding -> active
+// (rankings -> scopes and schedules -> enrichment -> rating pages) -> done,
+// failed or tripped. The California-first stages are described above
+// advance().
 //
 // Concurrency model: cron ticks fire every minute and a tick can outlive a
-// minute, so ticks overlap. Safety comes from: an explicit run_id claim on
-// seed (the loser of a race hits the primary key and aborts), claim
+// minute, so ticks overlap. Safety comes from: an atomic run-id claim on
+// seed (claimRunId: the live-run check, MAX+1 and the insert are one
+// statement, so a second seeder of the same run type gets no id), a fetch
+// budget that keeps a tick inside the stale-claim window, claim
 // timestamps in the payload JSON so only stale working rows get reset,
 // idempotent enqueue inserts, and attempts capping every item at
-// MAX_ATTEMPTS claims. Failed runs keep the board on the last good run; a
-// tracked-team floor stops payload drift from publishing a gutted board.
+// MAX_ATTEMPTS claims. Failed runs keep the board on the last good run; the
+// California-scope and national-pool floors stop payload drift from
+// publishing a gutted board.
 
 import {
   NO_CACHE_HEADERS,
+  PAGE_SIZE,
+  STATE_SLUGS,
   buildIdSourceUrl,
   extractBuildId,
+  isEightManProgram,
+  isFullListSlug,
+  natlPoolSize,
+  pagesForTotal,
   parseNatlRankings,
+  parseRankingsList,
   parseSchedule,
-  parseStateRankings,
-  rankingQueueItems,
   scheduleUrl,
   seasonWindow,
+  seedQueueItems,
+  stateRankingsUrl,
+  type StateRankRow,
+  type TeamContext,
 } from "./scrape";
 import { addDays, todayEt } from "./util";
 
@@ -42,15 +57,17 @@ const CRON_RESEED_MS = 6 * 60 * 60 * 1000;
 // crashed tick and go back to pending. Live ticks finish a batch well within
 // this window, so overlapping ticks do not steal each other's rows.
 const STALE_WORKING_MS = 5 * 60 * 1000;
+// A tick stops starting fetches this long after its claim and hands the
+// unstarted rows back, so its settles land inside STALE_WORKING_MS even when
+// MaxPreps is slow (in-flight fetches are bounded at 25 s). Without it a
+// slow but working upstream made every batch outlive the window; its rows
+// were reclaimed three times, retired as failed although every fetch
+// succeeded, and the failed-schedule guard then failed the run.
+const FETCH_BUDGET_MS = 3 * 60 * 1000;
 // Runs stuck in seeding (crash mid-seed) or active (unforeseen wedge) get
 // failed by these timeouts so the pipeline can always start a fresh run.
 const SEED_TIMEOUT_MS = 10 * 60 * 1000;
 const RUN_TIMEOUT_MS = 24 * 60 * 60 * 1000;
-// If a finished rankings pass tracked fewer teams than this, something is
-// structurally wrong (payload drift, mass 404s). Fail the run and keep the
-// board on the previous good one. Expected count is ~1750.
-const TRACKED_FLOOR = 1500;
-
 // Circuit breaker. MaxPreps refuses a blocked client with 403 (as it did
 // every cron-colo fetch on 2026-08-11/12) or 429. Retrying against a server
 // that is refusing us only burns requests, so once one batch has seen this
@@ -64,8 +81,8 @@ const BREAKER_COOLDOWN_MS = 2 * 60 * 60 * 1000;
 
 // Daily record patch runs: a second, lightweight run type that refreshes
 // teams.record for teams that played in the last two ET days. A patch
-// enqueues only those teams' schedule pages and writes only teams.record
-// plus updated_at. Two invariants protect board visibility, which keys on
+// enqueues only those teams' schedule pages and writes only teams.record,
+// teams.schedule_at and updated_at (recordWrite, shared with full runs). Two invariants protect board visibility, which keys on
 // the latest run with status 'done' (api.ts latestDoneRun) and on
 // last_seen_run >= joins:
 //   1. A patch run row must NEVER reach status 'done'. It would become the
@@ -93,7 +110,13 @@ interface RunRow {
   status: string;
   build_id: string;
   schedules_enqueued: number;
+  // 'ca-first' for runs (full or patch) this engine seeded; NULL for runs
+  // the pre-pivot engine seeded. See migrations/0003.
+  engine?: string | null;
 }
+
+// The runs.engine mark of the runs this engine seeds.
+const ENGINE = "ca-first";
 
 interface QueueRow {
   id: number;
@@ -178,59 +201,78 @@ const QUEUE_HYGIENE_SQL = `DELETE FROM scrape_queue
      (SELECT run_id FROM runs
       WHERE status IN ('seeding','active','patch_seeding','patch_active'))`;
 
+// Fenced on the run still being live, so a straggler tick holding a stale
+// view of a run another tick finished cannot flip its outcome.
 async function failRun(db: D1Database, runId: number, note: string): Promise<void> {
   await db
-    .prepare("UPDATE runs SET status='failed', finished_at=?1, notes=?2 WHERE run_id=?3")
+    .prepare("UPDATE runs SET status='failed', finished_at=?1, notes=?2 WHERE run_id=?3 AND status IN ('seeding','active')")
     .bind(new Date().toISOString(), note, runId)
     .run();
 }
 
-// Seed a new run: claim an explicit run_id (a concurrent seeder loses on the
-// primary key and returns null), insert queue rows while status='seeding',
-// then flip to active. A crash mid-seed leaves a seeding row that the
-// timeout sweep fails; it is never picked up as a partial active run.
+// Claim the next run id in ONE statement: the live-run check, the MAX+1 and
+// the insert are atomic, so two seeders (Cloudflare delivered one cron
+// minute twice, 19 ms apart, on run 68) can never both go live under
+// distinct ids. The id sits in a scalar subquery because a top-level
+// aggregate would return a row even when the WHERE is false. Returns null
+// when a live run of this type exists or another seeder won.
+async function claimRunId(
+  db: D1Database,
+  startedAt: string,
+  buildId: string,
+  status: "seeding" | "patch_seeding",
+  live: string[],
+  engine: string | null,
+): Promise<number | null> {
+  const row = await db
+    .prepare(
+      `INSERT INTO runs (run_id, started_at, status, build_id, engine)
+       SELECT (SELECT COALESCE(MAX(run_id), 0) + 1 FROM runs), ?1, ?2, ?3, ?4
+       WHERE NOT EXISTS (SELECT 1 FROM runs WHERE status IN (${live.map((l) => `'${l}'`).join(", ")}))
+       RETURNING run_id`,
+    )
+    .bind(startedAt, status, buildId, engine)
+    .first<{ run_id: number }>();
+  return row?.run_id ?? null;
+}
+
+// Seed a new run: claim its id with claimRunId, insert queue rows while
+// status='seeding', then flip to active. A crash mid-seed leaves a seeding
+// row that the timeout sweep fails; it is never picked up as a partial
+// active run.
 async function seedRun(env: Env): Promise<RunRow | null> {
   const db = env.DB;
   const buildId = await resolveBuildId(env);
-  // resolveBuildId is a seconds-long network hop, so re-check for a run that
-  // seeded meanwhile: two seeders that both passed the caller's checks would
-  // otherwise claim DISTINCT run_ids (the primary key only catches same-id
-  // races) and both go active. The superseded-run sweep in tick() is the
-  // backstop if a race still slips through.
-  const raced = await db
-    .prepare("SELECT run_id FROM runs WHERE status IN ('seeding','active') LIMIT 1")
-    .first<{ run_id: number }>();
-  if (raced) return null;
   const startedAt = new Date().toISOString();
-  const next = await db
-    .prepare("SELECT COALESCE(MAX(run_id), 0) + 1 AS id FROM runs")
-    .first<{ id: number }>();
-  const runId = next!.id;
-  try {
-    await db
-      .prepare("INSERT INTO runs (run_id, started_at, status, build_id) VALUES (?1, ?2, 'seeding', ?3)")
-      .bind(runId, startedAt, buildId)
-      .run();
-  } catch {
-    return null; // lost the seed race
-  }
+  const runId = await claimRunId(db, startedAt, buildId, "seeding", ["seeding", "active"], ENGINE);
+  if (runId === null) return null; // a live run exists, or another seeder won
   await db.prepare(QUEUE_HYGIENE_SQL).bind(runId).run();
   await runBatch(
     db,
-    rankingQueueItems(buildId).map((i) =>
+    seedQueueItems(buildId).map((i) =>
       db
         .prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (?1, ?2, ?3, ?4)")
         .bind(runId, i.kind, i.url, JSON.stringify({ slug: i.slug, page: i.page })),
     ),
   );
-  await db.prepare("UPDATE runs SET status='active' WHERE run_id=?1").bind(runId).run();
-  return { run_id: runId, started_at: startedAt, status: "active", build_id: buildId, schedules_enqueued: 0 };
+  await db.prepare("UPDATE runs SET status='active' WHERE run_id=?1 AND status='seeding'").bind(runId).run();
+  return {
+    run_id: runId,
+    started_at: startedAt,
+    status: "active",
+    build_id: buildId,
+    schedules_enqueued: 0,
+    engine: ENGINE,
+  };
 }
 
 // Claim one batch for a run: reclaim rows whose claim timestamp went stale
 // (their tick crashed or outlived STALE_WORKING_MS; live overlapping ticks
 // keep theirs), retire rows that exhausted their attempts, then take up to
-// BATCH_LIMIT pending rows stamped with this tick's claim timestamp.
+// BATCH_LIMIT pending rows stamped with this tick's claim timestamp. Rows
+// with fewer attempts go first, so a short upstream blip costs many rows one
+// attempt each instead of burning one batch's three attempts in three
+// consecutive minutes.
 // Attempts are bumped at claim time, so any row is claimed at most
 // MAX_ATTEMPTS times. Shared by full and patch ticks.
 async function claimBatch(
@@ -261,7 +303,7 @@ async function claimBatch(
            payload=json_set(COALESCE(payload, '{}'), '$.ts', ?4)
        WHERE id IN (SELECT id FROM scrape_queue
                     WHERE run_id=?1 AND status='pending' AND attempts<?2
-                    ORDER BY id LIMIT ?3)
+                    ORDER BY attempts, id LIMIT ?3)
        RETURNING id, kind, url, payload, attempts`,
     )
     .bind(runId, MAX_ATTEMPTS, BATCH_LIMIT, nowIso)
@@ -337,14 +379,45 @@ interface PoolResult {
 
 // Items left unfetched after the breaker trips stay 'working' under a run
 // that is being closed, so no tick claims them again.
-async function fetchPool(env: Env, items: QueueRow[]): Promise<PoolResult> {
+// Every data route is fetched on the run's CURRENT buildId, whatever id its
+// stored url carries: maybeRecoverBuildId rewrites only rows that are
+// pending when it runs, so a row another tick held at that moment (or one
+// enqueued by a tick that read the run before the recovery) would otherwise
+// keep 404ing on the retired id until it failed for good.
+const DATA_ROUTE_ID = /\/_next\/data\/[^/]+\//;
+
+function onBuildId(url: string, buildId: string): string {
+  return url.replace(DATA_ROUTE_ID, `/_next/data/${buildId}/`);
+}
+
+// Read after claimBatch: recovery rewrites the pending rows and the runs row
+// in one atomic batch, so an id read after the claim is at least as new as
+// any rewrite of the rows just claimed.
+async function refreshBuildId(db: D1Database, run: RunRow): Promise<void> {
+  const row = await db
+    .prepare("SELECT build_id FROM runs WHERE run_id=?1")
+    .bind(run.run_id)
+    .first<{ build_id: string }>();
+  if (row?.build_id) run.build_id = row.build_id;
+}
+
+async function fetchPool(
+  env: Env,
+  items: QueueRow[],
+  buildId: string,
+  deadlineMs: number,
+): Promise<PoolResult> {
   const result: PoolResult = { outcomes: [], blocked403: 0, blocked429: 0 };
   let next = 0;
   const worker = async () => {
-    while (next < items.length && result.blocked403 + result.blocked429 < BREAKER_THRESHOLD) {
+    while (
+      next < items.length &&
+      result.blocked403 + result.blocked429 < BREAKER_THRESHOLD &&
+      Date.now() < deadlineMs
+    ) {
       const item = items[next++];
       try {
-        const res = await proxied(env, item.url);
+        const res = await proxied(env, onBuildId(item.url, buildId));
         if (res.status === 404) {
           result.outcomes.push({ item, kind: "retry404" });
         } else if (res.status === 403 || res.status === 429) {
@@ -366,6 +439,30 @@ async function fetchPool(env: Env, items: QueueRow[]): Promise<PoolResult> {
 }
 
 const EMPTY_POOL: PoolResult = { outcomes: [], blocked403: 0, blocked429: 0 };
+
+// Rows this tick claimed but never started (the fetch budget ran out) go
+// back to pending with their claim's attempt refunded, fenced on still
+// owning the claim. After a breaker trip they stay 'working' under the
+// closed run instead, as designed.
+function releaseUnstarted(
+  db: D1Database,
+  items: QueueRow[],
+  pool: PoolResult,
+  nowIso: string,
+): D1PreparedStatement[] {
+  if (breakerTripped(pool)) return [];
+  const started = new Set(pool.outcomes.map((o) => o.item.id));
+  return items
+    .filter((i) => !started.has(i.id))
+    .map((i) =>
+      db
+        .prepare(
+          `UPDATE scrape_queue SET status='pending', attempts=MAX(attempts - 1, 0)
+           WHERE id=?1 AND status='working' AND json_extract(payload, '$.ts') = ?2`,
+        )
+        .bind(i.id, nowIso),
+    );
+}
 
 function breakerTripped(pool: PoolResult): boolean {
   return pool.blocked403 + pool.blocked429 >= BREAKER_THRESHOLD;
@@ -402,33 +499,635 @@ async function breakerCooldownNote(db: D1Database, nowMs: number): Promise<strin
   return null;
 }
 
-// The record column is special-cased: a slow tick's writes land only when
-// its runBatch finally executes, which can be after the stale-claim sweep
-// handed its rows to another tick and the run moved into the schedule phase
-// (whose ownerRecord updates are fresher than any rankings value). record
-// therefore yields to a row whose updated_at is newer, and updated_at never
-// goes backwards. The other ranking columns are identical across ticks of
-// the same run, so a late rewrite of them is harmless.
-function teamUpsertFromRanking(db: D1Database, runId: number, now: string) {
-  return (r: import("./scrape").StateRankRow) =>
+// ---------------------------------------------------------------------------
+// California-first full run (docs/ca-focus-report.md, G Phase 3).
+//
+// Stages. Each is entered only when the run's queue has nothing pending or
+// working; advance() is the planner:
+//   1. Rankings. Page 1 of every state list plus the 4 national pages. Page 1
+//      of each full list (CA, NV) enqueues the rest of that list from its
+//      totalCount. Then adaptive rounds add the next page of any other list
+//      whose last fetched row still rates at or above the provisional Nth
+//      non-California rating, until no list does.
+//   2. Scopes. First, any stage-1 rankings page that failed for good fails
+//      the run: the pool would silently refill from weaker lists. California
+//      scope is every listed school whose physical state is CA (from any
+//      list, so the NIAA four count). The national pool is the top N
+//      non-California teams by rating. The floors are checked BEFORE
+//      anything is written; then the picks are stamped as ca_run and
+//      pool_run (engine-only columns) and one schedule fetch is enqueued
+//      per picked team.
+//   3. Enrichment. Opponents of California-scope teams that are in neither
+//      scope: out-of-state ones in games from a week before the run onward
+//      (each at most every 6 days), and unlisted California schools (once a
+//      season: the 8-man crossover check). One schedule fetch each.
+//   4. Rating pages. For each enriched opponent with an 11-man state rank,
+//      the rankings page holding that rank, unless this run read it.
+//   5. Finalize, once a planning pass adds nothing, in one atomic batch:
+//      guards (floors, failed schedules), then publishing the picks as
+//      tracked_run and natl_pool_run, then the scores. The API reads only
+//      published columns, so a run that fails or is still in flight never
+//      changes the served board.
+// Every enqueue is insert-if-missing (by url, or by list and page for
+// rankings pages), so ticks that plan at the same moment add each item
+// once, and a stage that yields nothing falls through to the next.
+
+// Floors and pool size, read on every call. Tests shrink them for small
+// synthetic worlds; production code never writes them.
+export const LIMITS: {
+  caFloor: number;
+  poolFloorShare: number;
+  poolSize: number | null;
+  schedFailShare: number;
+} = {
+  // The California list holds about 1,056 schools (1,052 plus the NIAA four).
+  caFloor: 1000,
+  // Share of N the national pool must reach.
+  poolFloorShare: 0.9,
+  // null: natlPoolSize() of the run's ET start date (350, or 500 Nov-Jan).
+  poolSize: null,
+  // Share of the run's schedule fetches allowed to fail for good. Healthy
+  // runs lose 0 or 1 of about 1,400; more means an outage the board should
+  // not publish (every game only a failed payload carried would drop off).
+  schedFailShare: 0.02,
+};
+
+// Enrichment cadence (report B.2): an out-of-state opponent at most every 6
+// days, for California games dated from a week before the run onward.
+const ENRICH_EVERY_MS = 6 * 24 * 60 * 60 * 1000;
+const ENRICH_LOOKBACK_DAYS = 7;
+// A record from the team's own payload outranks a rankings row's record for
+// this long, because the lists' records lag by days.
+const PAYLOAD_RECORD_WINS_MS = 7 * 24 * 60 * 60 * 1000;
+// A rating counts as fresh (for avg_score) when the run that last listed
+// the team started within this long. Enriched opponents are refetched only
+// every 6 days, so equality with this run would be too strict.
+const RATING_FRESH_MS = 7 * 24 * 60 * 60 * 1000;
+
+function poolSizeFor(run: RunRow): number {
+  return LIMITS.poolSize ?? natlPoolSize(todayEt(Date.parse(run.started_at)));
+}
+
+function poolFloor(n: number): number {
+  return Math.ceil(n * LIMITS.poolFloorShare);
+}
+
+// A contest tuple's state is physical. Blanks ("  " on stand-ins) become
+// NULL so they never block a later real value.
+function physicalState(state: string | null): string | null {
+  return state && state.trim() ? state.trim().toUpperCase() : null;
+}
+
+// Every row of a fetched rankings page. tracked_run is NOT set here: scope
+// marking picks ca_run and pool_run once the pool is chosen, and only the
+// finalize batch publishes them as tracked_run, because most listed rows
+// (page 1 of every state, the rest of Nevada, enrichment rating pages) are
+// never tracked. ranked_run stamps that this run refreshed the rank and rating. A
+// missing stateCode never wipes a known home_state. The record keeps a
+// value from the team's own payload under PAYLOAD_RECORD_WINS_MS old
+// (schedule_at), since the lists lag. updated_at never goes backwards.
+function rankingsUpsert(db: D1Database, runId: number, nowIso: string, payloadWinsIso: string) {
+  return (r: StateRankRow) =>
     db
       .prepare(
-        `INSERT INTO teams (school_id, name, city, state, state_rank, rating, record, team_url, mascot_url, tracked_run, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        `INSERT INTO teams (school_id, name, city, state, home_state, state_rank, team_size, rating, record,
+                            team_url, mascot_url, ranked_run, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(school_id) DO UPDATE SET
            name=excluded.name, city=excluded.city, state=excluded.state,
-           state_rank=excluded.state_rank, rating=excluded.rating,
-           record=CASE WHEN teams.updated_at IS NOT NULL AND teams.updated_at > excluded.updated_at
+           home_state=COALESCE(excluded.home_state, teams.home_state),
+           state_rank=excluded.state_rank,
+           team_size=COALESCE(excluded.team_size, teams.team_size),
+           rating=excluded.rating,
+           record=CASE WHEN teams.schedule_at IS NOT NULL AND teams.schedule_at > ?14
                        THEN teams.record ELSE excluded.record END,
-           team_url=excluded.team_url,
-           mascot_url=excluded.mascot_url, tracked_run=excluded.tracked_run,
+           team_url=excluded.team_url, mascot_url=excluded.mascot_url,
+           ranked_run=excluded.ranked_run,
            updated_at=CASE WHEN teams.updated_at IS NOT NULL AND teams.updated_at > excluded.updated_at
                            THEN teams.updated_at ELSE excluded.updated_at END`,
       )
       .bind(
-        r.schoolId, r.name, r.city, r.state, r.stateRank, r.rating, r.record,
-        r.teamLink, r.mascotUrl, runId, now,
+        r.schoolId, r.name, r.city, r.state, r.homeState, r.stateRank, r.teamSize, r.rating, r.record,
+        r.teamLink, r.mascotUrl, runId, nowIso, payloadWinsIso,
       );
+}
+
+// The team's record from its own schedule payload, with schedule_at stamped
+// in the same statement (full, enrichment and patch paths). Guarded on
+// schedule_at, not updated_at: every payload listing a team as an opponent
+// bumps updated_at, so an overlapping tick with a later clock used to make
+// an updated_at guard silently drop this write. A write that loses to a
+// fresher stamp changes nothing, and the fresher one already holds.
+function recordWrite(db: D1Database, schoolId: string, record: string, nowIso: string): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE teams SET record=?2, schedule_at=?3,
+         updated_at=CASE WHEN updated_at IS NOT NULL AND updated_at > ?3 THEN updated_at ELSE ?3 END
+       WHERE school_id=?1 AND (schedule_at IS NULL OR schedule_at <= ?3)`,
+    )
+    .bind(schoolId, record, nowIso);
+}
+
+// Section, divisions, league, size and physical state from the team's own
+// payload. The payload is authoritative for the filter fields, so they are
+// overwritten, blanks included; home_state and team_size only fill in.
+function contextWrite(db: D1Database, schoolId: string, ctx: TeamContext): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE teams SET home_state=COALESCE(?2, home_state), team_size=COALESCE(?3, team_size),
+         section=?4, section_division=?5, league=?6
+       WHERE school_id=?1`,
+    )
+    .bind(schoolId, ctx.homeState, ctx.teamSize, ctx.section, ctx.sectionDivision, ctx.league);
+}
+
+// An opponent in neither scope, fetched by enrichment or the crossover
+// check. Its payload's 11-man state rank and list replace the stored ones
+// (NULL when it has none now), which picks the rating page and keeps an old
+// run's rank from showing. eight_man is the crossover verdict. Both stamps
+// record the check, so the caller writes this only when the payload carried
+// the school's own teamContext: a payload without one leaves the school
+// unchecked, and the next run retries it.
+function enrichWrite(
+  db: D1Database,
+  schoolId: string,
+  ctx: TeamContext,
+  nowIso: string,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE teams SET state=COALESCE(?2, state), state_rank=?3, eight_man=?4,
+         enriched_at=?5, size_checked_at=?5
+       WHERE school_id=?1`,
+    )
+    .bind(schoolId, ctx.stateRankList, ctx.stateRank, isEightManProgram(ctx) ? 1 : 0, nowIso);
+}
+
+// Insert a rankings page unless this run already has that list and page
+// (by list and page, not url, so a mid-run buildId rotation cannot repeat
+// a page).
+function enqueueStatePage(
+  db: D1Database,
+  run: RunRow,
+  slug: string,
+  page: number,
+  rate: boolean,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT INTO scrape_queue (run_id, kind, url, payload)
+       SELECT ?1, 'state', ?2, ?3
+       WHERE NOT EXISTS (SELECT 1 FROM scrape_queue
+                         WHERE run_id=?1 AND kind='state'
+                           AND json_extract(payload, '$.slug')=?4 AND json_extract(payload, '$.page')=?5)
+         AND EXISTS (SELECT 1 FROM runs WHERE run_id=?1 AND status='active')`,
+    )
+    .bind(
+      run.run_id,
+      stateRankingsUrl(run.build_id, slug, page),
+      JSON.stringify(rate ? { slug, page, rate: true } : { slug, page }),
+      slug,
+      page,
+    );
+}
+
+function enqueueSchedule(
+  db: D1Database,
+  run: RunRow,
+  kind: "sched" | "enrich",
+  t: { school_id: string; name: string; team_url: string },
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT INTO scrape_queue (run_id, kind, url, payload)
+       SELECT ?1, ?2, ?3, ?4
+       WHERE NOT EXISTS (SELECT 1 FROM scrape_queue WHERE run_id=?1 AND url=?3)
+         AND EXISTS (SELECT 1 FROM runs WHERE run_id=?1 AND status='active')`,
+    )
+    .bind(run.run_id, kind, scheduleUrl(run.build_id, t.team_url), JSON.stringify({ schoolId: t.school_id, name: t.name }));
+}
+
+async function openItems(db: D1Database, runId: number): Promise<number> {
+  const row = await db
+    .prepare("SELECT COUNT(*) AS n FROM scrape_queue WHERE run_id=?1 AND status IN ('pending','working')")
+    .bind(runId)
+    .first<{ n: number }>();
+  return row?.n ?? 0;
+}
+
+// What a tick's planning pass did.
+interface Step {
+  finalized: boolean;
+  failed?: string;
+  note?: string;
+}
+
+// The planner: runs only when the queue is idle, and does the first stage
+// that has work. See the stage list above.
+async function advance(db: D1Database, run: RunRow, nowMs: number): Promise<Step> {
+  if ((await openItems(db, run.run_id)) > 0) return { finalized: false };
+  // A tick that outlived its run (another tick finalized, failed or
+  // tripped it meanwhile) must not plan it: it would report a failure for a
+  // run that is serving, or leave orphan queue rows under a finished run.
+  const live = await db.prepare("SELECT status FROM runs WHERE run_id=?1").bind(run.run_id).first<{ status: string }>();
+  if (live?.status !== "active") return { finalized: false, note: `run ${run.run_id} already ${live?.status ?? "gone"}` };
+  if (!run.schedules_enqueued) {
+    // claimBatch retires rows that used every attempt before this runs, so
+    // any stage-1 page that failed for good shows here.
+    const lost = await lostRankingsPages(db, run.run_id);
+    if (lost.length > 0) {
+      const note = `rankings pages failed: ${lost.join(", ")}; board kept on previous run`;
+      await failRun(db, run.run_id, note);
+      return { finalized: false, failed: note };
+    }
+    const added = await enqueueAdaptivePages(db, run);
+    if ((await openItems(db, run.run_id)) > 0) {
+      return { finalized: false, note: `adaptive round: ${added.join(", ")}` };
+    }
+    return markScopes(db, run);
+  }
+  const enriching = await enqueueEnrichment(db, run, nowMs);
+  if ((await openItems(db, run.run_id)) > 0) {
+    return { finalized: false, note: `enrichment: ${enriching} opponents` };
+  }
+  const pages = await enqueueRatingPages(db, run, nowMs);
+  if ((await openItems(db, run.run_id)) > 0) {
+    return { finalized: false, note: `rating pages: ${pages.join(", ")}` };
+  }
+  return finalize(db, run, nowMs);
+}
+
+// Stage-1 rankings pages (not rating pages) that used every attempt. A lost
+// page would silently drop its list's teams from the pool or the California
+// scope while the counts still pass the floors, and a lost national page
+// would let finalize null those teams' national ranks.
+async function lostRankingsPages(db: D1Database, runId: number): Promise<string[]> {
+  const rows = await db
+    .prepare(
+      `SELECT kind, json_extract(payload, '$.slug') AS slug, json_extract(payload, '$.page') AS page
+       FROM scrape_queue
+       WHERE run_id=?1 AND status='failed'
+         AND (kind='natl' OR (kind='state' AND json_extract(payload, '$.rate') IS NULL))
+       ORDER BY id`,
+    )
+    .bind(runId)
+    .all<{ kind: string; slug: string | null; page: number }>();
+  return rows.results.map((r) => `${r.kind === "natl" ? "natl" : r.slug} p${r.page}`);
+}
+
+// Stage 1's adaptive round. The provisional Nth rating over the rows fetched
+// so far is a lower bound on the final one (more rows can only raise it),
+// so a list whose last fetched row rates below it cannot hold a pool team
+// further down, and a list whose last row rates at or above it might.
+// Ratings follow ranks within a list (0 violations over 1,760 tracked teams
+// on 2026-09-25), so a list's lowest fetched rating is its last row's.
+async function enqueueAdaptivePages(db: D1Database, run: RunRow): Promise<string[]> {
+  const n = poolSizeFor(run);
+  const nth = await db
+    .prepare(
+      `SELECT rating FROM teams
+       WHERE ranked_run=?1 AND COALESCE(home_state, '') <> 'CA' AND rating IS NOT NULL
+       ORDER BY rating DESC, school_id LIMIT 1 OFFSET ?2`,
+    )
+    .bind(run.run_id, n - 1)
+    .first<{ rating: number }>();
+  // Fewer than N rated rows so far: every list with more pages continues.
+  const threshold = nth?.rating ?? Number.NEGATIVE_INFINITY;
+  const pages = await db
+    .prepare(
+      `SELECT json_extract(payload, '$.slug') AS slug, json_extract(payload, '$.page') AS page,
+              json_extract(payload, '$.total') AS total, status
+       FROM scrape_queue
+       WHERE run_id=?1 AND kind='state' AND json_extract(payload, '$.rate') IS NULL`,
+    )
+    .bind(run.run_id)
+    .all<{ slug: string; page: number; total: number | null; status: string }>();
+  const lows = await db
+    .prepare("SELECT state, MIN(rating) AS low FROM teams WHERE ranked_run=?1 AND rating IS NOT NULL GROUP BY state")
+    .bind(run.run_id)
+    .all<{ state: string; low: number }>();
+  const lowByList = new Map(lows.results.map((r) => [r.state, r.low]));
+
+  const bySlug = new Map<string, { page: number; total: number | null; status: string }[]>();
+  for (const p of pages.results) {
+    if (!bySlug.has(p.slug)) bySlug.set(p.slug, []);
+    bySlug.get(p.slug)!.push(p);
+  }
+  const next: { slug: string; page: number }[] = [];
+  for (const [slug, rows] of bySlug) {
+    if (isFullListSlug(slug)) continue;
+    const deepest = rows.reduce((a, b) => (b.page > a.page ? b : a));
+    // A page that failed for good ends that list's descent.
+    if (deepest.status !== "done") continue;
+    const total = Math.max(...rows.map((r) => r.total ?? 0));
+    if (deepest.page * PAGE_SIZE >= total) continue;
+    const low = lowByList.get(slug.toUpperCase());
+    if (low === undefined || low < threshold) continue;
+    next.push({ slug, page: deepest.page + 1 });
+  }
+  if (next.length > 0) await runBatch(db, next.map((p) => enqueueStatePage(db, run, p.slug, p.page, false)));
+  return next.map((p) => `${p.slug} p${p.page}`);
+}
+
+// Stage 2: check the floors and the picks' urls, then mark both scopes
+// (ca_run, pool_run) and enqueue the schedules. Safe to run twice
+// (overlapping ticks): the updates are deterministic (ties in rating break
+// on school_id), fenced on the run being live, and the inserts idempotent.
+const POOL_PICK = `SELECT school_id FROM teams
+  WHERE ranked_run=?1 AND COALESCE(home_state, '') <> 'CA' AND rating IS NOT NULL
+  ORDER BY rating DESC, school_id LIMIT ?2`;
+
+async function markScopes(db: D1Database, run: RunRow): Promise<Step> {
+  const n = poolSizeFor(run);
+  // Count and check the floors before writing anything, so a failing run
+  // leaves no trace on any team.
+  const counts = await db
+    .prepare(
+      `SELECT (SELECT COUNT(*) FROM teams WHERE ranked_run=?1 AND home_state='CA') AS ca,
+              COUNT(*) AS pool, MIN(rating) AS cut
+       FROM (SELECT rating FROM teams
+             WHERE ranked_run=?1 AND COALESCE(home_state, '') <> 'CA' AND rating IS NOT NULL
+             ORDER BY rating DESC, school_id LIMIT ?2)`,
+    )
+    .bind(run.run_id, n)
+    .first<{ ca: number; pool: number; cut: number | null }>();
+  const ca = counts?.ca ?? 0;
+  const pool = counts?.pool ?? 0;
+  const published = await db
+    .prepare(
+      `SELECT json_extract(payload, '$.updated') AS updated FROM scrape_queue
+       WHERE run_id=?1 AND kind='state' AND json_extract(payload, '$.slug')='ca'
+         AND json_extract(payload, '$.page')=1`,
+    )
+    .bind(run.run_id)
+    .first<{ updated: string | null }>();
+  // The California list's publish stamp shows which weekly publish the run
+  // read (the THU 11 UTC window assumes the Thursday one; report item 10).
+  const scopeNote =
+    `pool ${pool} of ${n} (cut rating ${counts?.cut == null ? "none" : counts.cut.toFixed(2)}); CA scope ${ca}; ` +
+    `CA list updated ${published?.updated ?? "unknown"}`;
+  if (ca < LIMITS.caFloor || pool < poolFloor(n)) {
+    const note = `${scopeNote}; below the floors (CA ${LIMITS.caFloor}, pool ${poolFloor(n)}); board kept on previous run`;
+    await failRun(db, run.run_id, note);
+    return { finalized: false, failed: note };
+  }
+  // A pick whose team_url cannot become a schedule url gets no schedule
+  // row, so the failed-schedule guard would never count it, and with none
+  // usable the run would sit in stage 1 until the 24-hour timeout. Hold such
+  // picks to the same share, before anything is written.
+  const picks = await db
+    .prepare(
+      `SELECT team_url FROM teams WHERE ranked_run=?1 AND home_state='CA'
+       UNION ALL SELECT team_url FROM teams WHERE school_id IN (${POOL_PICK})`,
+    )
+    .bind(run.run_id, n)
+    .all<{ team_url: string | null }>();
+  const unusable = picks.results.filter((t) => {
+    try {
+      return !t.team_url || !scheduleUrl(run.build_id, t.team_url);
+    } catch {
+      return true;
+    }
+  }).length;
+  if (unusable > 0 && (unusable === picks.results.length || unusable > picks.results.length * LIMITS.schedFailShare)) {
+    const note = `${scopeNote}; ${unusable} of ${picks.results.length} picked teams have no usable team_url; board kept on previous run`;
+    await failRun(db, run.run_id, note);
+    return { finalized: false, failed: note };
+  }
+  const live = "EXISTS (SELECT 1 FROM runs WHERE run_id=?1 AND status='active')";
+  await db.batch([
+    db.prepare(`UPDATE teams SET ca_run=?1 WHERE ranked_run=?1 AND home_state='CA' AND ${live}`).bind(run.run_id),
+    db.prepare(`UPDATE teams SET pool_run=?1 WHERE school_id IN (${POOL_PICK}) AND ${live}`).bind(run.run_id, n),
+  ]);
+  const tracked = await db
+    .prepare("SELECT school_id, name, team_url FROM teams WHERE (ca_run=?1 OR pool_run=?1) AND team_url IS NOT NULL")
+    .bind(run.run_id)
+    .all<{ school_id: string; name: string; team_url: string }>();
+  const inserts: D1PreparedStatement[] = [];
+  for (const t of tracked.results) {
+    try {
+      inserts.push(enqueueSchedule(db, run, "sched", t));
+    } catch (err) {
+      console.log(`run ${run.run_id}: bad team_url for ${t.school_id}: ${String(err)}`);
+    }
+  }
+  await runBatch(db, inserts);
+  const schedCount = await db
+    .prepare("SELECT COUNT(*) AS n FROM scrape_queue WHERE run_id=?1 AND kind='sched'")
+    .bind(run.run_id)
+    .first<{ n: number }>();
+  run.schedules_enqueued = schedCount?.n ?? 0;
+  await db
+    .prepare("UPDATE runs SET schedules_enqueued=?1, notes=?2 WHERE run_id=?3 AND status='active'")
+    .bind(run.schedules_enqueued, scopeNote, run.run_id)
+    .run();
+  console.log(`run ${run.run_id} scopes: ${scopeNote}; ${run.schedules_enqueued} schedules`);
+  return { finalized: false, note: `scopes: ${scopeNote}; ${run.schedules_enqueued} schedules` };
+}
+
+// The lowest run id whose rankings still count as fresh (RATING_FRESH_MS),
+// never above this run.
+async function freshRunFor(db: D1Database, run: RunRow, nowMs: number): Promise<number> {
+  const fresh = await db
+    .prepare("SELECT MIN(run_id) AS id FROM runs WHERE started_at >= ?1")
+    .bind(new Date(nowMs - RATING_FRESH_MS).toISOString())
+    .first<{ id: number | null }>();
+  return Math.min(fresh?.id ?? run.run_id, run.run_id);
+}
+
+function seasonStartIso(run: RunRow): string {
+  return `${seasonWindow(todayEt(Date.parse(run.started_at))).start}T00:00:00.000Z`;
+}
+
+// Stage 3. Opponents of California-scope teams in neither scope. The
+// crossover check targets unlisted California schools once per season; the
+// enrichment targets out-of-state ones in games from a week back onward,
+// at most every 6 days. Both use one 'enrich' schedule fetch.
+async function enqueueEnrichment(db: D1Database, run: RunRow, nowMs: number): Promise<number> {
+  const from = addDays(todayEt(Date.parse(run.started_at)), -ENRICH_LOOKBACK_DAYS);
+  const staleIso = new Date(nowMs - ENRICH_EVERY_MS).toISOString();
+  const targets = await db
+    .prepare(
+      `SELECT DISTINCT o.school_id, o.name, o.team_url FROM games g
+       JOIN teams c ON c.school_id IN (g.home_id, g.away_id) AND c.ca_run=?1
+       JOIN teams o ON o.school_id IN (g.home_id, g.away_id) AND o.school_id <> c.school_id
+       WHERE g.last_seen_run=?1 AND o.team_url IS NOT NULL
+         AND COALESCE(o.ca_run, 0) <> ?1 AND COALESCE(o.pool_run, 0) <> ?1
+         AND ((COALESCE(o.home_state, '') <> 'CA' AND g.date_local >= ?2
+               AND (o.enriched_at IS NULL OR o.enriched_at < ?3))
+           OR (o.home_state = 'CA' AND (o.size_checked_at IS NULL OR o.size_checked_at < ?4)))`,
+    )
+    .bind(run.run_id, from, staleIso, seasonStartIso(run))
+    .all<{ school_id: string; name: string; team_url: string }>();
+  const inserts: D1PreparedStatement[] = [];
+  for (const t of targets.results) {
+    try {
+      inserts.push(enqueueSchedule(db, run, "enrich", t));
+    } catch (err) {
+      console.log(`run ${run.run_id}: bad team_url for ${t.school_id}: ${String(err)}`);
+    }
+  }
+  await runBatch(db, inserts);
+  return targets.results.length;
+}
+
+// Stage 4. The rankings page holding an enriched opponent's 11-man state
+// rank, for its rating: for every opponent this run enriched, and for any
+// opponent enriched within the cadence whose rating has gone stale (its page
+// failed on an earlier run, which re-enrichment would not retry for 6 days).
+// Pages this run already read are skipped by list and page, which covers
+// every California and Nevada page.
+async function enqueueRatingPages(db: D1Database, run: RunRow, nowMs: number): Promise<string[]> {
+  const freshRun = await freshRunFor(db, run, nowMs);
+  const rows = await db
+    .prepare(
+      `SELECT DISTINCT lower(state) AS slug, (state_rank + ${PAGE_SIZE - 1}) / ${PAGE_SIZE} AS page FROM teams
+       WHERE enriched_at >= ?3 AND state_rank IS NOT NULL AND state_rank > 0 AND state IS NOT NULL
+         AND (ranked_run IS NULL
+              OR (ranked_run <> ?1 AND (enriched_at >= ?2 OR ranked_run < ?4)))`,
+    )
+    .bind(run.run_id, run.started_at, new Date(nowMs - ENRICH_EVERY_MS).toISOString(), freshRun)
+    .all<{ slug: string; page: number }>();
+  const pages = rows.results.filter((r) => (STATE_SLUGS as readonly string[]).includes(r.slug));
+  if (pages.length > 0) await runBatch(db, pages.map((p) => enqueueStatePage(db, run, p.slug, p.page, true)));
+  return pages.map((p) => `${p.slug} p${p.page}`);
+}
+
+// Stage 5, one atomic batch. Every statement is fenced on the run still
+// being active, and the first two fail the run instead of publishing:
+//   - the floors, counted on the run's own picks (ca_run, pool_run), which
+//     a run the pre-pivot worker seeded never has;
+//   - more than LIMITS.schedFailShare of its schedule fetches failed for
+//     good (every game only a failed payload carried would drop off).
+// Then the picks are published as tracked_run and natl_pool_run, which the
+// score statements below read. is_ca and avg_score skip rows whose value
+// does not change, sparing the index writes of a no-op rewrite.
+const IS_CA_EXPR = `CASE
+  WHEN EXISTS (SELECT 1 FROM teams t WHERE t.school_id IN (games.home_id, games.away_id) AND t.ca_run=?1)
+   AND NOT EXISTS (SELECT 1 FROM teams t WHERE t.school_id IN (games.home_id, games.away_id)
+                     AND t.home_state='CA' AND COALESCE(t.ca_run, 0) <> ?1
+                     AND t.eight_man=1 AND t.size_checked_at >= ?2)
+  THEN 1 ELSE 0 END`;
+
+// The average of both ratings when both are fresh; otherwise the
+// California-scope side's own rating (report B.4 fallback).
+const AVG_EXPR = `(SELECT CASE
+    WHEN hf AND af THEN (hr + ar) / 2.0
+    WHEN hca AND hf THEN hr
+    WHEN aca AND af THEN ar
+  END
+  FROM (SELECT th.rating AS hr, ta.rating AS ar,
+               (th.rating IS NOT NULL AND th.ranked_run >= ?2) AS hf,
+               (ta.rating IS NOT NULL AND ta.ranked_run >= ?2) AS af,
+               (COALESCE(th.ca_run, 0) = ?1) AS hca,
+               (COALESCE(ta.ca_run, 0) = ?1) AS aca
+        FROM teams th, teams ta
+        WHERE th.school_id = games.home_id AND ta.school_id = games.away_id))`;
+
+async function finalize(db: D1Database, run: RunRow, nowMs: number): Promise<Step> {
+  const n = poolSizeFor(run);
+  const freshRun = await freshRunFor(db, run, nowMs);
+  const failedCount = await db
+    .prepare("SELECT COUNT(*) AS n FROM scrape_queue WHERE run_id=?1 AND status='failed'")
+    .bind(run.run_id)
+    .first<{ n: number }>();
+  const finishedIso = new Date().toISOString();
+  const live = "EXISTS (SELECT 1 FROM runs WHERE run_id=?1 AND status='active')";
+  await db.batch([
+    db
+      .prepare(
+        `UPDATE runs SET status='failed', finished_at=?2,
+           notes=COALESCE(notes || '; ', '') || 'finalize guard: pool or CA scope below the floors; board kept on previous run'
+         WHERE run_id=?1 AND status='active'
+           AND ((SELECT COUNT(*) FROM teams WHERE pool_run=?1) < ?3
+             OR (SELECT COUNT(*) FROM teams WHERE ca_run=?1) < ?4)`,
+      )
+      .bind(run.run_id, finishedIso, poolFloor(n), LIMITS.caFloor),
+    db
+      .prepare(
+        `UPDATE runs SET status='failed', finished_at=?2,
+           notes=COALESCE(notes || '; ', '') || 'finalize guard: ' ||
+             (SELECT COUNT(*) FROM scrape_queue WHERE run_id=?1 AND kind='sched' AND status='failed') ||
+             ' of ' || schedules_enqueued || ' schedules failed; board kept on previous run'
+         WHERE run_id=?1 AND status='active'
+           AND (SELECT COUNT(*) FROM scrape_queue WHERE run_id=?1 AND kind='sched' AND status='failed')
+               > schedules_enqueued * ?3`,
+      )
+      .bind(run.run_id, finishedIso, LIMITS.schedFailShare),
+    // Publish the picks. Nothing before this statement reached the API.
+    db
+      .prepare(`UPDATE teams SET tracked_run=?1 WHERE (ca_run=?1 OR pool_run=?1) AND ${live}`)
+      .bind(run.run_id),
+    db
+      .prepare(`UPDATE teams SET natl_pool_run=?1 WHERE pool_run=?1 AND ${live}`)
+      .bind(run.run_id),
+    // MIN of two tracked teams' ratings: the national list's sort key, and
+    // what the pre-pivot API sorts by until the Phase 4 API ships.
+    db
+      .prepare(
+        `UPDATE games SET matchup_score = (
+           SELECT MIN(th.rating, ta.rating) FROM teams th, teams ta
+           WHERE th.school_id = games.home_id AND ta.school_id = games.away_id
+             AND th.tracked_run = ?1 AND ta.tracked_run = ?1
+         ) WHERE last_seen_run = ?1 AND ${live}`,
+      )
+      .bind(run.run_id),
+    // A California-scope team on either side, unless the other side is an
+    // unlisted California school this season's check found to be 8-man.
+    db
+      .prepare(
+        `UPDATE games SET is_ca = (${IS_CA_EXPR})
+         WHERE last_seen_run = ?1 AND is_ca IS NOT (${IS_CA_EXPR}) AND ${live}`,
+      )
+      .bind(run.run_id, seasonStartIso(run)),
+    db
+      .prepare(
+        `UPDATE games SET avg_score = ${AVG_EXPR}
+         WHERE last_seen_run = ?1 AND is_ca = 1 AND avg_score IS NOT ${AVG_EXPR} AND ${live}`,
+      )
+      .bind(run.run_id, freshRun),
+    // Rows already NULL are skipped: without the guard every team with a
+    // stale natl_run is rewritten each sweep (about 7,700 wasted writes).
+    db
+      .prepare(
+        `UPDATE teams SET natl_rank=NULL
+         WHERE natl_rank IS NOT NULL AND (natl_run IS NULL OR natl_run <> ?1) AND ${live}`,
+      )
+      .bind(run.run_id),
+    // Ghost-sweep reversal: contests a daily patch hid that this sweep
+    // re-saw alive (the parser drops dead ones, so only live contests get
+    // re-stamped to this run) return to the board. Still-dead rows keep
+    // their stale last_seen_run, stay hidden, and age off the board as they
+    // always did. This is the ONLY place hidden_at is cleared; patch runs
+    // never un-hide. The fence makes a duplicate finalize a no-op: a stale
+    // tick that outlived the claim window re-runs this whole batch after
+    // another tick already finalized the run, and without it this would
+    // wipe any hide a patch stamped in between.
+    db
+      .prepare(
+        `UPDATE games SET hidden_at=NULL
+         WHERE last_seen_run=?1 AND hidden_at IS NOT NULL AND ${live}`,
+      )
+      .bind(run.run_id),
+    // The status fence keeps a duplicate finalize from re-stamping
+    // finished_at, pages or notes.
+    db
+      .prepare(
+        `UPDATE runs SET status='done', finished_at=?2,
+           pages=(SELECT COUNT(*) FROM scrape_queue WHERE run_id=?1 AND status='done'),
+           notes=COALESCE(notes || '; ', '') || 'failed items: ' || ?3 || '; undated CA contests: ' ||
+                 (SELECT COUNT(*) FROM undated_contests WHERE last_seen_run >= ?1)
+         WHERE run_id=?1 AND status='active'`,
+      )
+      // A string: a JS number binds as REAL and would print as 0.0.
+      .bind(run.run_id, finishedIso, String(failedCount?.n ?? 0)),
+  ]);
+  const status = await db
+    .prepare("SELECT status, notes FROM runs WHERE run_id=?1")
+    .bind(run.run_id)
+    .first<{ status: string; notes: string | null }>();
+  if (status?.status === "failed") return { finalized: false, failed: status.notes ?? "finalize guard" };
+  return { finalized: status?.status === "done" };
 }
 
 export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickReport> {
@@ -446,12 +1145,12 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
     .prepare("UPDATE runs SET status='failed', notes='run timed out' WHERE status='active' AND started_at < ?1")
     .bind(new Date(nowMs - RUN_TIMEOUT_MS).toISOString())
     .run();
-  // A raced duplicate seeder can leave an older run live behind a newer
-  // finished one (seed hygiene spares live runs' queue rows, so it keeps a
-  // full queue). Adopting it would re-stamp tracked_run/last_seen_run BELOW
-  // the serving run and empty the board, whose joins are >= the latest done
-  // run. Run ids are claimed as MAX+1, so a live run older than a done run
-  // can only be that raced leftover: fail it before it can be adopted.
+  // Backstop: a live run older than a newer done run would re-stamp
+  // last_seen_run (and, at its finalize, tracked_run) BELOW the serving run
+  // and empty the board, whose joins are >= the latest done run. The atomic
+  // claim stops two seeders from both going live, but a leftover of the
+  // pre-pivot engine's non-atomic claim could still be one: fail it before
+  // it can be adopted.
   await db
     .prepare(
       `UPDATE runs SET status='failed', notes='superseded by a newer completed run'
@@ -481,13 +1180,23 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
     run = await seedRun(env);
     if (!run) return { state: "idle", runId: null, note: "lost seed race" };
     seeded = true;
+  } else if (run.engine !== ENGINE) {
+    // A live run the pre-pivot worker seeded (it left runs.engine NULL): its
+    // rankings pass followed the old cutoffs, so none of it can serve this
+    // engine's board. Fail it rather than spend its queue.
+    const note = "seeded by the pre-pivot engine; not adopted, board kept on previous run";
+    await failRun(db, run.run_id, note);
+    return { state: "failed", runId: run.run_id, note };
   }
 
   const items = await claimBatch(db, run.run_id, nowMs, nowIso);
-  const pool = items.length > 0 ? await fetchPool(env, items) : EMPTY_POOL;
+  await refreshBuildId(db, run);
+  const pool =
+    items.length > 0 ? await fetchPool(env, items, run.build_id, nowMs + FETCH_BUDGET_MS) : EMPTY_POOL;
   const outcomes = pool.outcomes;
-  const statements: D1PreparedStatement[] = [];
+  const statements: D1PreparedStatement[] = releaseUnstarted(db, items, pool, nowIso);
   const anomalies: string[] = [];
+  const audit: string[] = [];
   let processed = 0;
   let notFound = 0;
   let deadSkips = 0;
@@ -497,6 +1206,7 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
   let tbdSkips = 0;
   // Keyed on the run's start so every tick of a run filters identically.
   const season = seasonWindow(todayEt(Date.parse(run.started_at)));
+  const payloadWinsIso = new Date(nowMs - PAYLOAD_RECORD_WINS_MS).toISOString();
 
   for (const o of outcomes) {
     if (o.kind !== "ok") {
@@ -505,10 +1215,28 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
       continue;
     }
     try {
+      const meta = JSON.parse(o.item.payload ?? "{}") as {
+        slug?: string;
+        page?: number;
+        rate?: boolean;
+        schoolId?: string;
+      };
       if (o.item.kind === "state") {
-        const slug = JSON.parse(o.item.payload ?? "{}").slug as string;
-        const { rows } = parseStateRankings(o.payload, slug);
-        statements.push(...rows.map(teamUpsertFromRanking(db, run.run_id, nowIso)));
+        const slug = meta.slug as string;
+        const { rows, totalCount, lastUpdated } = parseRankingsList(o.payload, slug);
+        statements.push(...rows.map(rankingsUpsert(db, run.run_id, nowIso, payloadWinsIso)));
+        // The list size (for the adaptive round) and publish stamp (for the
+        // run's notes).
+        statements.push(
+          db
+            .prepare("UPDATE scrape_queue SET payload=json_set(payload, '$.total', ?2, '$.updated', ?3) WHERE id=?1")
+            .bind(o.item.id, totalCount, lastUpdated),
+        );
+        if (isFullListSlug(slug) && meta.page === 1 && !meta.rate) {
+          for (let page = 2; page <= pagesForTotal(totalCount); page++) {
+            statements.push(enqueueStatePage(db, run, slug, page, false));
+          }
+        }
       } else if (o.item.kind === "natl") {
         for (const r of parseNatlRankings(o.payload)) {
           statements.push(
@@ -523,73 +1251,105 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
         }
       } else {
         const parsed = parseSchedule(o.payload, season);
-        anomalies.push(...parsed.anomalies);
-        deadSkips += parsed.deadSkips.length;
-        dateSkips += parsed.dateSkips.length;
-        placeholderSkips += parsed.placeholderSkips.length;
-        tbaSkips += parsed.tbaSkips.length;
-        tbdSkips += parsed.tbdSkips.length;
+        const owner = meta.schoolId;
+        // A payload whose teamContext names another school is not the
+        // queued team's: nothing from its team block is written for it.
+        const mismatch = !!parsed.owner?.schoolId && parsed.owner.schoolId !== owner;
+        if (mismatch) {
+          anomalies.push(`owner mismatch on ${o.item.url}: queued ${owner}, payload ${parsed.owner?.schoolId}`);
+        }
+        const ctx = parsed.owner && !mismatch ? parsed.owner : null;
         // The schedule page carries the owning team's CURRENT record; the
-        // rankings' overall field lags days behind. Overwrite the record
-        // harvested from the rankings pass earlier in this same run. Every
-        // tracked team gets a schedule fetch, so every board-visible record
-        // is refreshed (both teams of a qualifying game are tracked).
-        if (parsed.ownerRecord) {
-          const owner = JSON.parse(o.item.payload ?? "{}").schoolId as string | undefined;
-          if (owner) {
-            // updated_at must not go backwards: if a stale-claim retry of
-            // this page already wrote a fresher record, keep it.
+        // rankings' overall field lags days behind.
+        if (owner && parsed.ownerRecord && !mismatch) {
+          statements.push(recordWrite(db, owner, parsed.ownerRecord, nowIso));
+        }
+        if (owner && ctx) statements.push(contextWrite(db, owner, ctx));
+
+        if (o.item.kind === "enrich") {
+          // An opponent in neither scope: rank, record, league and the 8-man
+          // verdict only. Its games and opponents are not this board's.
+          if (owner && ctx) statements.push(enrichWrite(db, owner, ctx, nowIso));
+          if (ctx?.homeState === "CA" && !isEightManProgram(ctx)) {
+            audit.push(
+              `${ctx.name ?? owner} (${ctx.section ?? "no section"}, ${ctx.sectionDivision ?? "no division"}, ` +
+                `${ctx.league ?? "no league"})`,
+            );
+          }
+        } else {
+          anomalies.push(...parsed.anomalies);
+          deadSkips += parsed.deadSkips.length;
+          dateSkips += parsed.dateSkips.length;
+          placeholderSkips += parsed.placeholderSkips.length;
+          tbaSkips += parsed.tbaSkips.length;
+          tbdSkips += parsed.tbdSkips.length;
+          for (const t of parsed.teamsSeen) {
+            // Fill only missing identity fields: ranking rows are
+            // authoritative and must not be clobbered by schedule-tuple data
+            // (a border school keeps its ranking list's state). The tuple's
+            // state is physical, so it also fills home_state.
             statements.push(
               db
                 .prepare(
-                  `UPDATE teams SET record=?2, updated_at=?3
-                   WHERE school_id=?1 AND (updated_at IS NULL OR updated_at <= ?3)`,
+                  `INSERT INTO teams (school_id, name, city, state, home_state, team_url, mascot_url, updated_at)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                   ON CONFLICT(school_id) DO UPDATE SET
+                     name=COALESCE(name, excluded.name),
+                     city=COALESCE(city, excluded.city),
+                     state=COALESCE(state, excluded.state),
+                     home_state=COALESCE(home_state, excluded.home_state),
+                     team_url=COALESCE(team_url, excluded.team_url),
+                     mascot_url=COALESCE(mascot_url, excluded.mascot_url),
+                     updated_at=CASE WHEN updated_at IS NOT NULL AND updated_at > excluded.updated_at
+                                     THEN updated_at ELSE excluded.updated_at END`,
                 )
-                .bind(owner, parsed.ownerRecord, nowIso),
+                .bind(
+                  t.schoolId, t.name || null, t.city, t.state, physicalState(t.state),
+                  t.teamLink, t.mascotUrl, nowIso,
+                ),
             );
           }
-        }
-        for (const t of parsed.teamsSeen) {
-          // Fill only missing identity fields: ranking rows are authoritative
-          // and must not be clobbered by schedule-tuple data (a border school
-          // keeps its ranking list's state, not its physical one).
-          statements.push(
-            db
-              .prepare(
-                `INSERT INTO teams (school_id, name, city, state, team_url, mascot_url, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(school_id) DO UPDATE SET
-                   name=COALESCE(name, excluded.name),
-                   city=COALESCE(city, excluded.city),
-                   state=COALESCE(state, excluded.state),
-                   team_url=COALESCE(team_url, excluded.team_url),
-                   mascot_url=COALESCE(mascot_url, excluded.mascot_url),
-                   updated_at=excluded.updated_at`,
-              )
-              .bind(t.schoolId, t.name || null, t.city, t.state, t.teamLink, t.mascotUrl, nowIso),
-          );
-        }
-        for (const g of parsed.games) {
-          statements.push(
-            db
-              .prepare(
-                `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id,
-                                    away_id, neutral, venue_city, venue_state, box_url, status, last_seen_run)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT(contest_id) DO UPDATE SET
-                   date_local=excluded.date_local, kickoff_local=excluded.kickoff_local,
-                   kickoff_est=excluded.kickoff_est, home_id=excluded.home_id,
-                   away_id=excluded.away_id, neutral=excluded.neutral,
-                   venue_city=excluded.venue_city, venue_state=excluded.venue_state,
-                   box_url=excluded.box_url, status=excluded.status,
-                   last_seen_run=excluded.last_seen_run`,
-              )
-              .bind(
-                g.contestId, g.dateLocal, g.kickoffLocal, g.kickoffEt, g.homeId,
-                g.awayId, g.neutral ? 1 : 0, g.venueCity, g.venueState, g.boxUrl,
-                g.status, run.run_id,
-              ),
-          );
+          for (const g of parsed.games) {
+            statements.push(
+              db
+                .prepare(
+                  `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id,
+                                      away_id, neutral, venue_city, venue_state, box_url, status, last_seen_run)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                   ON CONFLICT(contest_id) DO UPDATE SET
+                     date_local=excluded.date_local, kickoff_local=excluded.kickoff_local,
+                     kickoff_est=excluded.kickoff_est, home_id=excluded.home_id,
+                     away_id=excluded.away_id, neutral=excluded.neutral,
+                     venue_city=excluded.venue_city, venue_state=excluded.venue_state,
+                     box_url=excluded.box_url, status=excluded.status,
+                     last_seen_run=excluded.last_seen_run`,
+                )
+                .bind(
+                  g.contestId, g.dateLocal, g.kickoffLocal, g.kickoffEt, g.homeId,
+                  g.awayId, g.neutral ? 1 : 0, g.venueCity, g.venueState, g.boxUrl,
+                  g.status, run.run_id,
+                ),
+            );
+          }
+          // California contests MaxPreps has not dated, once per contest.
+          if (ctx?.homeState === "CA") {
+            const undated = [
+              ...parsed.tbaSkips.map((id) => ({ id, form: "tba" })),
+              ...parsed.tbdSkips.map((id) => ({ id, form: "null" })),
+            ];
+            for (const u of undated) {
+              statements.push(
+                db
+                  .prepare(
+                    `INSERT INTO undated_contests (contest_id, form, first_seen_at, last_seen_run)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(contest_id) DO UPDATE SET form=excluded.form,
+                       last_seen_run=MAX(undated_contests.last_seen_run, excluded.last_seen_run)`,
+                  )
+                  .bind(u.id, u.form, nowIso, run.run_id),
+              );
+            }
+          }
         }
       }
       statements.push(settleDone(db, o.item, nowIso));
@@ -613,144 +1373,24 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
   if (tbaSkips + tbdSkips > 0) {
     console.log(`run ${run.run_id} undated skips: ${tbaSkips} date-TBA, ${tbdSkips} null-kickoff`);
   }
+  // The continuous missing-program audit (report B.5): an unlisted
+  // California school whose own payload shows no 8-man league or division.
+  if (audit.length > 0) console.log(`run ${run.run_id} unlisted CA schools not 8-man:`, audit.slice(0, 20));
   if (anomalies.length > 0) console.log(`run ${run.run_id} anomalies:`, anomalies.slice(0, 20));
 
   if (breakerTripped(pool)) return tripRun(db, run, pool, "active");
 
   await maybeRecoverBuildId(env, run, notFound, outcomes.length);
+  // Another tick may have recovered meanwhile; the planner enqueues on the
+  // current id (fetches substitute it anyway).
+  await refreshBuildId(db, run);
 
-  // Rankings finished: enqueue one schedule fetch per tracked team. The
-  // WHERE NOT EXISTS makes this idempotent, so an overlapping tick that also
-  // reaches this point cannot duplicate the ~1750 fetches (D1 serializes
-  // write transactions).
-  if (!run.schedules_enqueued) {
-    const left = await db
-      .prepare(
-        `SELECT COUNT(*) AS n FROM scrape_queue
-         WHERE run_id=?1 AND kind IN ('state','natl') AND status IN ('pending','working')`,
-      )
-      .bind(run.run_id)
-      .first<{ n: number }>();
-    if (left && left.n === 0) {
-      const tracked = await db
-        .prepare(
-          "SELECT school_id, name, team_url FROM teams WHERE tracked_run=?1 AND team_url IS NOT NULL",
-        )
-        .bind(run.run_id)
-        .all<{ school_id: string; name: string; team_url: string }>();
-      if (tracked.results.length < TRACKED_FLOOR) {
-        await failRun(
-          db,
-          run.run_id,
-          `rankings pass tracked only ${tracked.results.length} teams (floor ${TRACKED_FLOOR}); board kept on previous run`,
-        );
-        return {
-          state: "failed",
-          runId: run.run_id,
-          note: `tracked ${tracked.results.length} < floor ${TRACKED_FLOOR}`,
-        };
-      }
-      const inserts: D1PreparedStatement[] = [];
-      for (const t of tracked.results) {
-        try {
-          inserts.push(
-            db
-              .prepare(
-                `INSERT INTO scrape_queue (run_id, kind, url, payload)
-                 SELECT ?1, 'sched', ?2, ?3
-                 WHERE NOT EXISTS (SELECT 1 FROM scrape_queue WHERE run_id=?1 AND url=?2)`,
-              )
-              .bind(
-                run.run_id,
-                scheduleUrl(run.build_id, t.team_url),
-                JSON.stringify({ schoolId: t.school_id, name: t.name }),
-              ),
-          );
-        } catch (err) {
-          anomalies.push(`bad team_url for ${t.school_id}: ${String(err)}`);
-        }
-      }
-      await runBatch(db, inserts);
-      const schedCount = await db
-        .prepare("SELECT COUNT(*) AS n FROM scrape_queue WHERE run_id=?1 AND kind='sched'")
-        .bind(run.run_id)
-        .first<{ n: number }>();
-      await db
-        .prepare("UPDATE runs SET schedules_enqueued=?1 WHERE run_id=?2")
-        .bind(schedCount?.n ?? 0, run.run_id)
-        .run();
-      run.schedules_enqueued = schedCount?.n ?? 0;
-    }
-  }
-
-  // Everything drained: finalize and flip the board to this run.
-  let finalized = false;
-  if (run.schedules_enqueued > 0) {
-    const left = await db
-      .prepare(
-        "SELECT COUNT(*) AS n FROM scrape_queue WHERE run_id=?1 AND status IN ('pending','working')",
-      )
-      .bind(run.run_id)
-      .first<{ n: number }>();
-    if (left && left.n === 0) {
-      const failedCount = await db
-        .prepare("SELECT COUNT(*) AS n FROM scrape_queue WHERE run_id=?1 AND status='failed'")
-        .bind(run.run_id)
-        .first<{ n: number }>();
-      await db.batch([
-        db
-          .prepare(
-            `UPDATE games SET matchup_score = (
-               SELECT MIN(th.rating, ta.rating) FROM teams th, teams ta
-               WHERE th.school_id = games.home_id AND ta.school_id = games.away_id
-                 AND th.tracked_run = ?1 AND ta.tracked_run = ?1
-             ) WHERE last_seen_run = ?1`,
-          )
-          .bind(run.run_id),
-        // Rows already NULL are skipped: without the guard every team with a
-        // stale natl_run is rewritten each sweep (about 7,700 wasted writes).
-        db
-          .prepare(
-            "UPDATE teams SET natl_rank=NULL WHERE natl_rank IS NOT NULL AND (natl_run IS NULL OR natl_run <> ?1)",
-          )
-          .bind(run.run_id),
-        // Ghost-sweep reversal: contests a daily patch hid that this sweep
-        // re-saw alive (the parser drops dead ones, so only live contests
-        // get re-stamped to this run) return to the board. Still-dead rows
-        // keep their stale last_seen_run, stay hidden, and age off the
-        // board as they always did. This is the ONLY place hidden_at is
-        // cleared; patch runs never un-hide. The EXISTS fence makes a
-        // duplicate finalize a no-op: a stale tick that outlived the claim
-        // window re-runs this whole batch after another tick already
-        // finalized the run, and without the fence it would wipe any hide a
-        // patch stamped in between. The other statements here were always
-        // idempotent on re-execution; this one is destructive, so it alone
-        // must check the run is still active.
-        db
-          .prepare(
-            `UPDATE games SET hidden_at=NULL
-             WHERE last_seen_run=?1 AND hidden_at IS NOT NULL
-               AND EXISTS (SELECT 1 FROM runs WHERE run_id=?1 AND status='active')`,
-          )
-          .bind(run.run_id),
-        // status='active' fence, mirroring the patch finalize: a duplicate
-        // finalize must not re-stamp finished_at/pages/notes either.
-        db
-          .prepare(
-            `UPDATE runs SET status='done', finished_at=?1,
-               pages=(SELECT COUNT(*) FROM scrape_queue WHERE run_id=?2 AND status='done'),
-               notes=?3
-             WHERE run_id=?2 AND status='active'`,
-          )
-          .bind(new Date().toISOString(), run.run_id, `failed items: ${failedCount?.n ?? 0}`),
-      ]);
-      finalized = true;
-    }
-  }
+  const step = await advance(db, run, nowMs);
+  if (step.failed) return { state: "failed", runId: run.run_id, note: step.failed };
 
   const queue = await queueCounts(db, run.run_id);
   return {
-    state: finalized ? "done" : seeded ? "seeded" : "working",
+    state: step.finalized ? "done" : seeded ? "seeded" : "working",
     runId: run.run_id,
     processed,
     failed: outcomes.length - processed,
@@ -761,6 +1401,7 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
     tbaSkips,
     tbdSkips,
     queue,
+    ...(step.note ? { note: step.note } : {}),
   };
 }
 
@@ -769,32 +1410,17 @@ interface PatchTeam {
   team_url: string;
 }
 
-// Seed a patch run over the given teams' schedule pages. Same claim-by-
-// primary-key race handling as seedRun: a concurrent seeder (of either run
-// type) loses on the runs primary key and returns null.
+// Seed a patch run over the given teams' schedule pages; its id comes from
+// claimRunId over the patch statuses (a second patch seeder gets none).
 async function seedPatchRun(env: Env, teams: PatchTeam[]): Promise<RunRow | null> {
   const db = env.DB;
   const buildId = await resolveBuildId(env);
-  // Same distinct-id race re-check as seedRun, over the patch statuses.
-  const raced = await db
-    .prepare("SELECT run_id FROM runs WHERE status IN ('patch_seeding','patch_active') LIMIT 1")
-    .first<{ run_id: number }>();
-  if (raced) return null;
   const startedAt = new Date().toISOString();
-  const next = await db
-    .prepare("SELECT COALESCE(MAX(run_id), 0) + 1 AS id FROM runs")
-    .first<{ id: number }>();
-  const runId = next!.id;
-  try {
-    await db
-      .prepare(
-        "INSERT INTO runs (run_id, started_at, status, build_id) VALUES (?1, ?2, 'patch_seeding', ?3)",
-      )
-      .bind(runId, startedAt, buildId)
-      .run();
-  } catch {
-    return null; // lost the seed race
-  }
+  // The same atomic claim as seedRun, over the patch statuses. A full
+  // seeder racing it is independent (the two state machines coexist) and
+  // simply takes the next id.
+  const runId = await claimRunId(db, startedAt, buildId, "patch_seeding", ["patch_seeding", "patch_active"], ENGINE);
+  if (runId === null) return null;
   await db.prepare(QUEUE_HYGIENE_SQL).bind(runId).run();
   const inserts: D1PreparedStatement[] = [];
   for (const t of teams) {
@@ -809,7 +1435,7 @@ async function seedPatchRun(env: Env, teams: PatchTeam[]): Promise<RunRow | null
     }
   }
   await runBatch(db, inserts);
-  await db.prepare("UPDATE runs SET status='patch_active' WHERE run_id=?1").bind(runId).run();
+  await db.prepare("UPDATE runs SET status='patch_active' WHERE run_id=?1 AND status='patch_seeding'").bind(runId).run();
   return {
     run_id: runId,
     started_at: startedAt,
@@ -892,9 +1518,9 @@ export async function patchTick(
       }
     }
     // Records only exist relative to a served board: patch teams tracked by
-    // the latest done full run (>= matches the board's join semantics, so a
-    // team re-tracked by an in-flight full run still qualifies) that appear
-    // in a board-visible game on the target dates. All of this is decided
+    // the latest done full run (>= matches the board's join; only a full
+    // run's finalize writes tracked_run, so nothing in flight changes this
+    // set) that appear in a board-visible game on the target dates. All of this is decided
     // with two cheap queries BEFORE any network so empty ticks exit fast.
     const base = await db
       .prepare("SELECT run_id FROM runs WHERE status='done' ORDER BY run_id DESC LIMIT 1")
@@ -948,9 +1574,11 @@ export async function patchTick(
   }
 
   const items = await claimBatch(db, run.run_id, nowMs, nowIso);
-  const pool = items.length > 0 ? await fetchPool(env, items) : EMPTY_POOL;
+  await refreshBuildId(db, run);
+  const pool =
+    items.length > 0 ? await fetchPool(env, items, run.build_id, nowMs + FETCH_BUDGET_MS) : EMPTY_POOL;
   const outcomes = pool.outcomes;
-  const statements: D1PreparedStatement[] = [];
+  const statements: D1PreparedStatement[] = releaseUnstarted(db, items, pool, nowIso);
   const anomalies: string[] = [];
   let processed = 0;
   let notFound = 0;
@@ -979,20 +1607,20 @@ export async function patchTick(
     try {
       const parsed = parseSchedule(o.payload, season);
       // Beyond the ghost sweep below, the patch path writes exactly one
-      // thing: the owning team's record (and its updated_at, monotonic like
-      // the full path's). games upserts, teamsSeen identity fills, and
-      // every other full-path side effect are intentionally absent; see the
-      // PATCH_CRON block comment.
+      // thing: the owning team's record, with its schedule_at and a
+      // monotonic updated_at (recordWrite, shared with the full path).
+      // games upserts, teamsSeen identity fills, and every other full-path
+      // side effect are intentionally absent; see the PATCH_CRON block
+      // comment.
       const owner = JSON.parse(o.item.payload ?? "{}").schoolId as string | undefined;
-      if (owner && parsed.ownerRecord) {
-        statements.push(
-          db
-            .prepare(
-              `UPDATE teams SET record=?2, updated_at=?3
-               WHERE school_id=?1 AND (updated_at IS NULL OR updated_at <= ?3)`,
-            )
-            .bind(owner, parsed.ownerRecord, nowIso),
-        );
+      // As on the full path, a payload whose teamContext names another
+      // school writes nothing for the queued team: recordWrite stamps
+      // schedule_at, so a foreign record would otherwise stick for a week.
+      const mismatch = !!parsed.owner?.schoolId && parsed.owner.schoolId !== owner;
+      if (mismatch) {
+        anomalies.push(`owner mismatch on ${o.item.url}: queued ${owner}, payload ${parsed.owner?.schoolId}`);
+      } else if (owner && parsed.ownerRecord) {
+        statements.push(recordWrite(db, owner, parsed.ownerRecord, nowIso));
       } else {
         anomalies.push(`no record harvested from ${o.item.url}`);
       }

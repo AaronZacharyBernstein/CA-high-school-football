@@ -30,13 +30,27 @@ ALTER TABLE teams ADD COLUMN eight_man INTEGER;
 ALTER TABLE teams ADD COLUMN size_checked_at TEXT;
 
 -- Run that last placed the team in the national top-N pool (compare with
--- >= against the serving run, like tracked_run).
+-- >= against the serving run, like tracked_run). Like tracked_run it is
+-- PUBLISHED: written only in the finalize batch that marks the run done,
+-- so a run that fails or is still in flight never changes what the API
+-- serves.
 ALTER TABLE teams ADD COLUMN natl_pool_run INTEGER;
+
+-- In-run scope picks, written at scope marking and read only by the engine
+-- (schedule enqueue, enrichment targeting, finalize). ca_run: the run that
+-- put the team in the California scope; pool_run: the run that put it in
+-- the national pool. Finalize publishes them as tracked_run and
+-- natl_pool_run. Before this split, scope marking stamped tracked_run
+-- directly and a failed or in-flight run leaked about 950 newly scoped
+-- California teams onto the served board.
+ALTER TABLE teams ADD COLUMN ca_run INTEGER;
+ALTER TABLE teams ADD COLUMN pool_run INTEGER;
 
 -- Run whose rankings pages last listed the team, i.e. the run that last
 -- refreshed state_rank and rating. Untracked out-of-state opponents keep
 -- whatever rank an old run stored (765 such teams on 2026-09-25), so the
--- API shows an opponent's rank and rating only when this run is recent.
+-- Phase 4 API shows an opponent's rank and rating only when this run is
+-- recent.
 -- Judge that by the run's age, not by equality with the serving run: an
 -- enriched opponent is refetched only every 6 days, so its ranked_run
 -- stays at the enriching run for the next sweeps. Runs never null other
@@ -57,7 +71,7 @@ ALTER TABLE teams ADD COLUMN enriched_at TEXT;
 -- makes an updated_at guard drop the owner's record (the pre-pivot engine
 -- has that race). A payload record under about 7 days old also outranks a
 -- rankings row's record, since the lists lag by days.
--- The patch uses it two ways. Its 6-hour ghost-check skip counts a stamp
+-- The Phase 6 patch uses it two ways. Its 6-hour ghost-check skip counts a stamp
 -- only inside the serving (latest done) run's started_at..finished_at,
 -- because a failed or still-active sweep removed no ghosts. Its skip of
 -- records already refreshed after the game compares through julianday()
@@ -82,6 +96,13 @@ ALTER TABLE games ADD COLUMN avg_score REAL;
 -- Filter with is_ca = ?, not COALESCE(is_ca, 0), or the index cannot seek.
 -- idx_games_date stays for the date-only reads (pre-pivot API, patch).
 CREATE INDEX idx_games_ca_date ON games(is_ca, date_local);
+
+-- The engine that seeded the run: 'ca-first' for every run (full or patch)
+-- the California-first engine seeds, NULL for runs the pre-pivot engine
+-- seeded (it names its columns and never writes this one). The California-first engine refuses to adopt
+-- a live run without its mark, since that run's rankings pass followed the
+-- old cutoffs.
+ALTER TABLE runs ADD COLUMN engine TEXT;
 
 -- California contests MaxPreps has not dated yet (kickoff 1900-01-01 with
 -- "Date is TBA.", form 'tba', or a null kickoff, form 'null'), seen in a

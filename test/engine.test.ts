@@ -4,7 +4,7 @@
 // invariants: a patch run must never reach status 'done', the read API's
 // latest-done-run selection must ignore patch runs, and the patch path must
 // never write games rows beyond the ghost sweep's hidden_at stamp (or
-// anything else beyond teams.record/updated_at). The ghost sweep gets its
+// anything else beyond teams.record/schedule_at/updated_at). The ghost sweep gets its
 // own invariants below: a patch hides only board-visible contests whose
 // payload marks them dead, never un-hides, and only a full-run finalize
 // clears hidden_at for contests that sweep re-saw alive.
@@ -15,7 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiDates, apiGames } from "../src/api";
-import { PATCH_CRON, patchTick, tick, type Env } from "../src/engine";
+import { LIMITS, PATCH_CRON, patchTick, tick, type Env } from "../src/engine";
 import worker from "../src/index";
 import { BUILD_ID_SOURCE_URL, ORIGIN, scheduleUrl } from "../src/scrape";
 import { addDays, todayEt } from "../src/util";
@@ -33,12 +33,18 @@ const MIGRATION = readdirSync(MIGRATIONS_DIR)
 // ET instant. Otherwise a run straddling ET midnight would compute a
 // different "yesterday" in the fixture than in patchTick and flake.
 const FIXED_NOW = new Date("2026-08-12T16:00:00.000Z");
+// The production floors (1,000 California schools, 90% of a 350 pool) would
+// fail every small fixture run at finalize, so the suite zeroes them; the
+// floor tests set their own values.
+const PROD_LIMITS = { ...LIMITS };
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(FIXED_NOW);
+  Object.assign(LIMITS, { caFloor: 0, poolFloorShare: 0, poolSize: null });
 });
 afterEach(() => {
   vi.useRealTimers();
+  Object.assign(LIMITS, PROD_LIMITS);
 });
 
 const hoursAgo = (h: number) => new Date(FIXED_NOW.getTime() - h * 3600 * 1000).toISOString();
@@ -459,7 +465,8 @@ describe("full-run and patch-run isolation", () => {
     insQueue.run(1, "sched", schedUrl("idle1"));
 
     // The admin full tick seeds run 3. Its rankings pass returns no rows, so
-    // it fails on the tracked floor; only the hygiene behavior matters here.
+    // it fails on the California floor; only the hygiene behavior matters.
+    LIMITS.caFloor = 1;
     const report = await tick(env, "admin");
     expect(report.runId).toBe(3);
     expect(report.state).toBe("failed");
@@ -480,7 +487,7 @@ describe("full-run and patch-run isolation", () => {
     const env = makeEnv(f.db, makeRoutes(baseSchedules(f)));
     const nowIso = new Date().toISOString();
     f.db
-      .prepare("INSERT INTO runs (run_id, started_at, status, build_id) VALUES (2, ?, 'active', 'bid-old')")
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, engine) VALUES (2, ?, 'active', 'bid-old', 'ca-first')")
       .run(nowIso);
     const insQueue = f.db.prepare(
       "INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'state', ?, '{}')",
@@ -530,7 +537,7 @@ describe("health sweeps and race backstops", () => {
     // Both 4h old: beyond the 3h patch timeout, well inside the 24h full
     // timeout. patchTick must fail only the patch run.
     f.db
-      .prepare("INSERT INTO runs (run_id, started_at, status, build_id) VALUES (2, ?, 'active', 'bid-old')")
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, engine) VALUES (2, ?, 'active', 'bid-old', 'ca-first')")
       .run(hoursAgo(4));
     f.db
       .prepare("INSERT INTO runs (run_id, started_at, status, build_id) VALUES (3, ?, 'patch_active', 'bid-old')")
@@ -551,7 +558,7 @@ describe("health sweeps and race backstops", () => {
     f.db.prepare("UPDATE runs SET started_at=? WHERE run_id=1").run(hoursAgo(2));
     // Both 25h old: tick's 24h sweep must fail only the full run.
     f.db
-      .prepare("INSERT INTO runs (run_id, started_at, status, build_id) VALUES (2, ?, 'active', 'bid-old')")
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, engine) VALUES (2, ?, 'active', 'bid-old', 'ca-first')")
       .run(hoursAgo(25));
     f.db
       .prepare("INSERT INTO runs (run_id, started_at, status, build_id) VALUES (3, ?, 'patch_active', 'bid-old')")
@@ -570,7 +577,7 @@ describe("health sweeps and race backstops", () => {
     const f = seedBase();
     const env = makeEnv(f.db, makeRoutes(baseSchedules(f)));
     f.db
-      .prepare("INSERT INTO runs (run_id, started_at, status, build_id) VALUES (2, ?, 'active', 'bid-old')")
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, engine) VALUES (2, ?, 'active', 'bid-old', 'ca-first')")
       .run(hoursAgo(1));
     f.db
       .prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'state', ?, '{}')")
@@ -715,7 +722,7 @@ describe("ghost sweep (hidden_at)", () => {
     // it; an exact-match guard would leak exactly this case.
     f.db
       .prepare(
-        "INSERT INTO runs (run_id, started_at, status, build_id) VALUES (2, ?, 'active', ?)",
+        "INSERT INTO runs (run_id, started_at, status, build_id, engine) VALUES (2, ?, 'active', ?, 'ca-first')",
       )
       .run(new Date().toISOString(), BID);
     f.db
@@ -784,7 +791,7 @@ describe("ghost sweep (hidden_at)", () => {
       .run(f.d1, `${f.d1}T20:00:00`, `${f.d1}T20:00:00-04:00`);
     f.db
       .prepare(
-        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued) VALUES (2, ?, 'active', ?, 1)",
+        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 1, 'ca-first')",
       )
       .run(new Date().toISOString(), BID);
     f.db
@@ -869,7 +876,7 @@ describe("ghost sweep (hidden_at)", () => {
     // Run 2: active, schedule phase already enqueued, two pages to drain.
     f.db
       .prepare(
-        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued) VALUES (2, ?, 'active', ?, 2)",
+        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 2, 'ca-first')",
       )
       .run(new Date().toISOString(), BID);
     const insQueue = f.db.prepare(
@@ -1048,7 +1055,7 @@ describe("full sweep junk filters and the natl_rank reset", () => {
     const f = seedBase();
     f.db
       .prepare(
-        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued) VALUES (2, ?, 'active', ?, 3)",
+        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 3, 'ca-first')",
       )
       .run(new Date().toISOString(), BID);
     const insQueue = f.db.prepare(
@@ -1104,7 +1111,7 @@ describe("full sweep junk filters and the natl_rank reset", () => {
     // Feb 1 ET. The run still belongs to the 2026 season throughout.
     f.db
       .prepare(
-        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued) VALUES (2, ?, 'active', ?, 1)",
+        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 1, 'ca-first')",
       )
       .run("2027-02-01T01:30:00.000Z", BID);
     f.db
@@ -1134,7 +1141,7 @@ describe("full sweep junk filters and the natl_rank reset", () => {
     const f = seedBase();
     f.db
       .prepare(
-        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued) VALUES (2, ?, 'active', ?, 1)",
+        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 1, 'ca-first')",
       )
       .run(new Date().toISOString(), BID);
     f.db
@@ -1187,6 +1194,1161 @@ describe("full sweep junk filters and the natl_rank reset", () => {
 });
 
 // ---------------------------------------------------------------------------
+// California-first full run (G Phase 3) end to end on a synthetic world.
+// Pool size N = 27 and floors of 27 keep it small while still exercising
+// every stage: California's list spans two pages (page 2 comes from page 1's
+// totalCount), Truckee reaches California scope from Nevada's list, Texas
+// needs one adaptive page, an Arizona opponent is enriched and its rating
+// page fetched, Sierra (8-man) and Central West (11-man) get crossover
+// checks, and a Nevada opponent's rating page is not refetched because
+// Nevada is read in full.
+
+describe("California-first full run", () => {
+  type Row = { rank: number; id: string; st: string; rating: number | null; overall?: string };
+  const link = (id: string, st: string) => `${ORIGIN}/${st.toLowerCase()}/city/${id}/football/`;
+  const rankRow = (r: Row) => ({
+    rank: r.rank,
+    schoolId: r.id,
+    schoolName: `School ${r.id}`,
+    schoolFormattedName: `School ${r.id} (City, ${r.st})`,
+    stateCode: r.st,
+    overall: r.overall ?? "0-0",
+    teamLink: link(r.id, r.st),
+    teamSize: 11,
+    rating: r.rating,
+    schoolMascotUrl: null,
+  });
+  const rankPage = (rows: Row[], totalCount: number, lastUpdated?: string): RouteResult => ({
+    status: 200,
+    body: JSON.stringify({ pageProps: { rankingsListData: { totalCount, lastUpdated, rankings: rows.map(rankRow) } } }),
+  });
+  const stateUrl = (slug: string, page: number) => `${ORIGIN}/_next/data/${BID}/${slug}/football/rankings/${page}/.json`;
+  const sched = (id: string, st: string) => scheduleUrl(BID, link(id, st));
+
+  // A team tuple with a physical state, as MaxPreps sends it.
+  const tuple = (id: string, st: string, isAway: 0 | 1): unknown[] => {
+    const t: unknown[] = new Array(32).fill(null);
+    t[1] = id;
+    t[11] = isAway;
+    t[13] = link(id, st.trim() || "xx");
+    t[14] = `School ${id}`;
+    t[15] = "City";
+    t[16] = st;
+    t[18] = null;
+    return t;
+  };
+  const game = (cid: string, home: [string, string], away: [string, string], kickoff: string): unknown[] => {
+    const c: unknown[] = new Array(41).fill(null);
+    c[0] = [tuple(home[0], home[1], 0), tuple(away[0], away[1], 1)];
+    c[1] = cid;
+    c[11] = kickoff;
+    c[21] = "Game";
+    c[28] = "ContestState is Pregame.";
+    return c;
+  };
+  interface Ctx {
+    id: string;
+    st: string;
+    record: string;
+    section?: string;
+    division?: string;
+    league?: string;
+    teamSize?: number;
+    rank?: { rank: number; list: string; url?: string };
+  }
+  const schedPayload = (ctx: Ctx, contests: unknown[][] = []): RouteResult => ({
+    status: 200,
+    body: JSON.stringify({
+      pageProps: {
+        contests,
+        teamContext: {
+          data: {
+            teamId: ctx.id,
+            schoolName: `School ${ctx.id}`,
+            stateCode: ctx.st,
+            teamSize: ctx.teamSize ?? 11,
+            sectionName: ctx.section ?? "",
+            sectionDivisionName: ctx.division ?? "",
+            stateDivisionName: "",
+            leagueName: ctx.league ?? "",
+          },
+          rankingsData: {
+            data: ctx.rank
+              ? [{ rankingType: 1, rank: ctx.rank.rank, contextId: ctx.rank.list, canonicalUrl: ctx.rank.url ?? "" }]
+              : [],
+          },
+          standingsData: { overallStanding: { overallWinLossTies: ctx.record } },
+        },
+      },
+    }),
+  });
+
+  // The world. Ratings: California 90 down; Texas 100 down; Nevada 60 down.
+  const ca = Array.from({ length: 26 }, (_, i): Row => ({ rank: i + 1, id: `ca${i + 1}`, st: "CA", rating: 90 - i }));
+  const tx = Array.from({ length: 30 }, (_, i): Row => ({ rank: i + 1, id: `tx${i + 1}`, st: "TX", rating: 100 - i }));
+  const nvRows: Row[] = [
+    { rank: 1, id: "nv1", st: "NV", rating: 60 },
+    { rank: 18, id: "tru", st: "CA", rating: 40 },
+    ...Array.from({ length: 23 }, (_, i): Row => ({ rank: i + 2, id: `nv${i + 2}`, st: "NV", rating: 59 - i })),
+  ];
+  const nvPage2: Row[] = [{ rank: 26, id: "reno", st: "NV", rating: 19.21, overall: "1-4" }];
+  const azPage1 = Array.from({ length: 25 }, (_, i): Row => ({ rank: i + 1, id: `az${i + 1}`, st: "AZ", rating: 50 - i }));
+  const azPage2: Row[] = [{ rank: 40, id: "yuma", st: "AZ", rating: 31.5, overall: "9-9" }];
+
+  function world(
+    tweak?: (routes: Record<string, RouteResult>, f: Fixture) => void,
+  ): { f: Fixture; env: Env; log: FetchLog } {
+    const f = seedBase();
+    const routes: Record<string, RouteResult> = {
+      [stateUrl("ca", 1)]: rankPage(ca.slice(0, 25), 26),
+      [stateUrl("ca", 2)]: rankPage(ca.slice(25), 26),
+      [stateUrl("tx", 1)]: rankPage(tx.slice(0, 25), 30),
+      [stateUrl("tx", 2)]: rankPage(tx.slice(25), 30),
+      [stateUrl("nv", 1)]: rankPage(nvRows, 26),
+      [stateUrl("nv", 2)]: rankPage(nvPage2, 26),
+      [stateUrl("az", 1)]: rankPage(azPage1, 40),
+      [stateUrl("az", 2)]: rankPage(azPage2, 40),
+      [sched("ca1", "CA")]: schedPayload(
+        { id: "ca1", st: "CA", record: "4-0", section: "Southern Section", division: "Division 1", league: "Trinity",
+          rank: { rank: 1, list: "CA" } },
+        [
+          game("g-ca", ["ca1", "CA"], ["ca2", "CA"], "2026-08-14T19:00:00"),
+          game("g-az", ["ca1", "CA"], ["yuma", "AZ"], "2026-08-21T19:00:00"),
+          game("g-8man", ["sierra", "CA"], ["ca1", "CA"], "2026-08-28T19:00:00"),
+          game("g-cw", ["ca1", "CA"], ["cw", "CA"], "2026-09-04T19:00:00"),
+          game("g-tx", ["tx1", "TX"], ["ca1", "CA"], "2026-09-11T19:00:00"),
+          game("g-blank", ["ca1", "CA"], ["blank1", "  "], "2026-09-18T19:00:00"),
+          game("g-tba", ["ca3", "CA"], ["ca1", "CA"], "1900-01-01T19:00:00"),
+        ],
+      ),
+      [sched("tru", "CA")]: schedPayload({ id: "tru", st: "CA", record: "3-1" }, [
+        game("g-nv", ["reno", "NV"], ["tru", "CA"], "2026-08-21T19:00:00"),
+      ]),
+      [sched("tx1", "TX")]: schedPayload({ id: "tx1", st: "TX", record: "5-0" }, [
+        game("g-natl", ["tx1", "TX"], ["tx2", "TX"], "2026-08-21T19:00:00"),
+        game("g-tx", ["tx1", "TX"], ["ca1", "CA"], "2026-09-11T19:00:00"),
+      ]),
+      [sched("yuma", "AZ")]: schedPayload({ id: "yuma", st: "AZ", record: "2-1", league: "Desert", rank: { rank: 40, list: "AZ" } }),
+      [sched("reno", "NV")]: schedPayload({ id: "reno", st: "NV", record: "1-5", league: "4A Northern", rank: { rank: 26, list: "NV" } }),
+      [sched("sierra", "CA")]: schedPayload({
+        id: "sierra", st: "CA", record: "2-3", teamSize: 8, section: "Central Section",
+        division: "Division 8 Man", league: "8-Man Freelance (8 Man)",
+      }),
+      [sched("cw", "CA")]: schedPayload({ id: "cw", st: "CA", record: "1-4", teamSize: 8, section: "Central Section", division: "Division V" }),
+      [sched("blank1", "xx")]: schedPayload({ id: "blank1", st: "CA", record: "0-5", section: "Central Section", division: "Division VI", league: "Sequoia" }),
+    };
+    tweak?.(routes, f);
+    const log: FetchLog = [];
+    const base = makeRoutes(routes);
+    // Any other tracked team's schedule: a plain payload with a record.
+    const all: Routes = (url) => {
+      if (!(url in routes) && url.endsWith("/schedule/.json")) {
+        return { status: 200, body: JSON.stringify({ pageProps: { contests: [], teamContext: { standingsData: { overallStanding: { overallWinLossTies: "1-1" } } } } }) };
+      }
+      return base(url);
+    };
+    Object.assign(LIMITS, { caFloor: 27, poolFloorShare: 1, poolSize: 27 });
+    return { f, env: makeEnv(f.db, all, undefined, log), log };
+  }
+
+  async function drive(env: Env, max = 40): Promise<TickReportLike[]> {
+    const reports: TickReportLike[] = [];
+    for (let i = 0; i < max; i++) {
+      const r = await tick(env, "admin");
+      reports.push(r);
+      if (r.state === "done" || r.state === "failed") return reports;
+    }
+    throw new Error(`run did not finish in ${max} ticks: ${JSON.stringify(reports.at(-1))}`);
+  }
+  type TickReportLike = Awaited<ReturnType<typeof tick>>;
+  const gameRow = (db: DatabaseSync, id: string) =>
+    db.prepare("SELECT is_ca, avg_score, matchup_score, last_seen_run FROM games WHERE contest_id=?").get(id) as
+      | { is_ca: number | null; avg_score: number | null; matchup_score: number | null; last_seen_run: number }
+      | undefined;
+  const queueState = (db: DatabaseSync) =>
+    db.prepare("SELECT kind, url, payload, status FROM scrape_queue WHERE run_id=2 ORDER BY id").all() as {
+      kind: string; url: string; payload: string; status: string;
+    }[];
+
+  it("runs every stage and finalizes the California and national lists", async () => {
+    const { f, env } = world();
+    const reports = await drive(env);
+    expect(reports.at(-1)!.state).toBe("done");
+    expect(run(f.db, 2)!.status).toBe("done");
+
+    // Stage 1: California page 2 came from page 1's totalCount; Texas page 2
+    // from the adaptive round (its last page-1 row, 76, rated above the
+    // provisional 27th); no adaptive page for Arizona (its last row, 26,
+    // rated below it).
+    const q = queueState(f.db);
+    const stateItems = q.filter((i) => i.kind === "state").map((i) => JSON.parse(i.payload));
+    const has = (slug: string, page: number, rate?: boolean) =>
+      stateItems.some((p) => p.slug === slug && p.page === page && (rate ? p.rate === true : p.rate === undefined));
+    expect(has("ca", 2)).toBe(true);
+    expect(has("tx", 2)).toBe(true);
+    expect(has("az", 2)).toBe(false);
+    expect(has("nv", 2)).toBe(true);
+    // Stage 4: Arizona page 2 only as a rating page; Nevada's page 2 is not
+    // fetched twice (read in full in stage 1).
+    expect(has("az", 2, true)).toBe(true);
+    expect(stateItems.filter((p) => p.slug === "nv" && p.page === 2)).toHaveLength(1);
+    expect(q.filter((i) => i.url === stateUrl("tx", 3))).toHaveLength(0);
+
+    // Stage 2: scopes. 26 California-list schools plus Truckee; the pool is
+    // the top 27 non-California teams, all Texan (100 down to 74).
+    const tracked = (sql: string) => (f.db.prepare(sql).all() as { school_id: string }[]).map((r) => r.school_id);
+    const caScope = tracked("SELECT school_id FROM teams WHERE tracked_run=2 AND home_state='CA' ORDER BY school_id");
+    expect(caScope).toHaveLength(27);
+    expect(caScope).toContain("tru");
+    const pool = tracked("SELECT school_id FROM teams WHERE natl_pool_run=2 ORDER BY rating DESC");
+    expect(pool).toEqual(tx.slice(0, 27).map((t) => t.id));
+    expect(team(f.db, "nv1").tracked_run).toBe(null);
+    expect(team(f.db, "nv1").ranked_run).toBe(2);
+    expect(team(f.db, "tru")).toMatchObject({ state: "NV", home_state: "CA", state_rank: 18 });
+    expect(run(f.db, 2)!.notes).toContain("pool 27 of 27 (cut rating 74.00); CA scope 27");
+
+    // Schedule context and records from the owner's payload.
+    expect(team(f.db, "ca1")).toMatchObject({
+      record: "4-0", section: "Southern Section", section_division: "Division 1", league: "Trinity",
+    });
+    expect(team(f.db, "ca1").schedule_at).toBeTruthy();
+
+    // Stage 3: enrichment and crossover checks.
+    const enriched = q.filter((i) => i.kind === "enrich").map((i) => JSON.parse(i.payload).schoolId).sort();
+    expect(enriched).toEqual(["blank1", "cw", "reno", "sierra", "yuma"]);
+    expect(team(f.db, "yuma")).toMatchObject({
+      home_state: "AZ", state: "AZ", state_rank: 40, rating: 31.5, ranked_run: 2, league: "Desert",
+      // The payload's 2-1 survives the rating page's lagging 9-9.
+      record: "2-1",
+    });
+    expect(team(f.db, "yuma").enriched_at).toBeTruthy();
+    expect(team(f.db, "reno")).toMatchObject({ state: "NV", state_rank: 26, rating: 19.21, record: "1-5" });
+    expect(team(f.db, "sierra")).toMatchObject({ eight_man: 1, team_size: 8, league: "8-Man Freelance (8 Man)" });
+    expect(team(f.db, "cw")).toMatchObject({ eight_man: 0, section_division: "Division V" });
+    // A blank tuple state never blocked the payload's real one.
+    expect(team(f.db, "blank1")).toMatchObject({ home_state: "CA", eight_man: 0 });
+
+    // Stage 5: the lists.
+    expect(gameRow(f.db, "g-ca")).toMatchObject({ is_ca: 1, avg_score: 89.5, matchup_score: 89 });
+    expect(gameRow(f.db, "g-az")).toMatchObject({ is_ca: 1, avg_score: 60.75, matchup_score: null });
+    expect(gameRow(f.db, "g-8man")).toMatchObject({ is_ca: 0 });
+    // Central West is unrated, so the California side's own rating sorts it.
+    expect(gameRow(f.db, "g-cw")).toMatchObject({ is_ca: 1, avg_score: 90 });
+    expect(gameRow(f.db, "g-tx")).toMatchObject({ is_ca: 1, avg_score: 95, matchup_score: 90 });
+    expect(gameRow(f.db, "g-natl")).toMatchObject({ is_ca: 0, matchup_score: 99 });
+    expect(gameRow(f.db, "g-nv")).toMatchObject({ is_ca: 1, avg_score: (40 + 19.21) / 2 });
+    expect(gameRow(f.db, "g-tba")).toBeUndefined();
+
+    // The undated California contest, once, with the count in the notes.
+    expect(f.db.prepare("SELECT contest_id, form, last_seen_run FROM undated_contests").all()).toEqual([
+      { contest_id: "g-tba", form: "tba", last_seen_run: 2 },
+    ]);
+    expect(run(f.db, 2)!.notes).toContain("undated CA contests: 1");
+    expect(run(f.db, 2)!.notes).toContain("failed items: 0");
+  });
+
+  it("fails at scope marking below the California floor and keeps the board", async () => {
+    const { f, env } = world();
+    LIMITS.caFloor = 28;
+    const reports = await drive(env);
+    expect(reports.at(-1)!.state).toBe("failed");
+    expect(run(f.db, 2)!.status).toBe("failed");
+    expect(run(f.db, 2)!.notes).toContain("below the floors (CA 28, pool 27)");
+    expect(queueState(f.db).filter((i) => i.kind === "sched")).toHaveLength(0);
+  });
+
+  it("fails at scope marking below the pool floor", async () => {
+    const { f, env } = world();
+    LIMITS.poolSize = 200; // more than the world's rated non-CA teams
+    const reports = await drive(env);
+    expect(reports.at(-1)!.state).toBe("failed");
+    expect(run(f.db, 2)!.notes).toMatch(/pool \d+ of 200/);
+  });
+
+  it("refuses to adopt a live run the pre-pivot engine seeded", async () => {
+    const f = seedBase();
+    f.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued) VALUES (2, ?, 'active', ?, 1)")
+      .run(new Date().toISOString(), BID);
+    f.db
+      .prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'sched', ?, ?)")
+      .run(schedUrl("ng1"), JSON.stringify({ schoolId: "ng1", name: "Team ng1" }));
+    const log: FetchLog = [];
+    const report = await tick(makeEnv(f.db, makeRoutes(baseSchedules(f)), undefined, log), "admin");
+    expect(report.state).toBe("failed");
+    expect(report.note).toContain("pre-pivot engine");
+    expect(run(f.db, 2)!.status).toBe("failed");
+    expect(log).toHaveLength(0);
+    expect(team(f.db, "ng1").record).toBe("0-0");
+  });
+
+  it("fails at finalize a run without its own scope picks, touching nothing", async () => {
+    // Run 2 carries this engine's mark but made no picks (as a run adopted
+    // before the engine mark existed would): the floor guard stops it.
+    const f = seedBase();
+    f.db.prepare("UPDATE teams SET natl_rank=9, natl_run=1 WHERE school_id='sg1'").run();
+    Object.assign(LIMITS, { caFloor: 1, poolFloorShare: 1, poolSize: 1 });
+    f.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 1, 'ca-first')")
+      .run(new Date().toISOString(), BID);
+    f.db.prepare("UPDATE teams SET tracked_run=2").run();
+    f.db
+      .prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'sched', ?, ?)")
+      .run(schedUrl("ng1"), JSON.stringify({ schoolId: "ng1", name: "Team ng1" }));
+    const report = await tick(makeEnv(f.db, makeRoutes(baseSchedules(f))), "admin");
+    expect(report.state).toBe("failed");
+    expect(run(f.db, 2)!.status).toBe("failed");
+    expect(run(f.db, 2)!.notes).toContain("finalize guard");
+    // Nothing a finalize writes happened: the board and its ranks stand.
+    const done = f.db.prepare("SELECT MAX(run_id) AS id FROM runs WHERE status='done'").get() as { id: number };
+    expect(done.id).toBe(1);
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM games WHERE is_ca IS NOT NULL").get()).toEqual({ n: 0 });
+    expect(team(f.db, "sg1").natl_rank).toBe(9);
+    expect((f.db.prepare("SELECT matchup_score FROM games WHERE contest_id='g1'").get() as { matchup_score: number }).matchup_score).toBe(50);
+  });
+
+  it("lands an owner's record even after an overlapping tick bumped its updated_at", async () => {
+    const f = seedBase();
+    f.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 1, 'ca-first')")
+      .run(new Date().toISOString(), BID);
+    f.db
+      .prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'sched', ?, ?)")
+      .run(schedUrl("ng1"), JSON.stringify({ schoolId: "ng1", name: "Team ng1" }));
+    // Another tick with a later clock listed ng1 as an opponent a moment ago.
+    const later = new Date(FIXED_NOW.getTime() + 20).toISOString();
+    f.db.prepare("UPDATE teams SET updated_at=? WHERE school_id='ng1'").run(later);
+    await tick(makeEnv(f.db, makeRoutes(baseSchedules(f))), "admin");
+    expect(team(f.db, "ng1")).toMatchObject({ record: "1-0", schedule_at: FIXED_NOW.toISOString(), updated_at: later });
+  });
+
+  it("keeps a payload record under 7 days old over a rankings row, and not an older one", async () => {
+    const f = seedBase();
+    f.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 0, 'ca-first')")
+      .run(new Date().toISOString(), BID);
+    f.db
+      .prepare("UPDATE teams SET record='5-0', schedule_at=? WHERE school_id='ng1'")
+      .run(hoursAgo(6 * 24));
+    f.db
+      .prepare("UPDATE teams SET record='5-0', schedule_at=? WHERE school_id='gr1'")
+      .run(hoursAgo(8 * 24));
+    const insQ = f.db.prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'state', ?, ?)");
+    insQ.run(stateUrl("ga", 1), JSON.stringify({ slug: "ga", page: 1 }));
+    // A second page that errors stays pending, so this tick does not go on
+    // to mark scopes and the upsert alone is observed.
+    insQ.run(stateUrl("al", 1), JSON.stringify({ slug: "al", page: 1 }));
+    const page = rankPage(
+      [
+        { rank: 1, id: "ng1", st: "GA", rating: 70, overall: "4-0" },
+        { rank: 2, id: "gr1", st: "GA", rating: 69, overall: "4-0" },
+      ],
+      2,
+    );
+    await tick(makeEnv(f.db, makeRoutes({ [stateUrl("ga", 1)]: page, [stateUrl("al", 1)]: { status: 500, body: "x" } })), "admin");
+    expect(team(f.db, "ng1").record).toBe("5-0");
+    expect(team(f.db, "gr1").record).toBe("4-0");
+    // Listed rows are ranked, never tracked, by the rankings upsert.
+    expect(team(f.db, "ng1")).toMatchObject({ ranked_run: 2, tracked_run: 1, home_state: "GA" });
+  });
+
+  // --- Guards and publishing (Phase 3 review) --------------------------------
+
+  const worldTeams = (db: DatabaseSync, col: string) =>
+    (db.prepare(`SELECT COUNT(*) AS n FROM teams WHERE ${col} IS NOT NULL AND school_id NOT IN ('ng1','gr1','la1','sg1','kx1','idle1','ut1')`).get() as { n: number }).n;
+
+  it("records the California list's publish stamp in the run notes", async () => {
+    const { f, env } = world((routes) => {
+      routes[stateUrl("ca", 1)] = rankPage(ca.slice(0, 25), 26, "2026-09-24T09:16:39");
+    });
+    await drive(env);
+    expect(run(f.db, 2)!.notes).toContain("CA list updated 2026-09-24T09:16:39");
+    // Integers print as integers (a bound JS number would read 0.0).
+    expect(run(f.db, 2)!.notes).toContain("failed items: 0; undated CA contests: 1");
+  });
+
+  it("publishes scope only at finalize: an in-flight run leaves the board as it was", async () => {
+    const { f, env } = world();
+    const caDate = "2026-08-14"; // g-ca: ca1 vs ca2, both California scope
+    const before = await bodyOf(await apiGames(env, f.d1));
+    const caBefore = await bodyOf(await apiGames(env, caDate));
+    // Drive to the tick that marks scopes and enqueues the schedules.
+    for (let i = 0; i < 20; i++) {
+      const r = await tick(env, "admin");
+      if (r.note?.startsWith("scopes:")) break;
+    }
+    expect(worldTeams(f.db, "ca_run")).toBe(27);
+    expect(worldTeams(f.db, "pool_run")).toBe(27);
+    expect(worldTeams(f.db, "tracked_run")).toBe(0);
+    expect(worldTeams(f.db, "natl_pool_run")).toBe(0);
+    expect(await bodyOf(await apiGames(env, f.d1))).toEqual(before);
+    // Drive on until every schedule is stored: the run's own games exist,
+    // yet none reaches the served board before finalize.
+    for (let i = 0; i < 20; i++) {
+      const r = await tick(env, "admin");
+      if (r.note?.startsWith("enrichment:")) break;
+    }
+    expect(run(f.db, 2)!.status).toBe("active");
+    expect(gameRow(f.db, "g-ca")?.last_seen_run).toBe(2);
+    expect(await bodyOf(await apiGames(env, caDate))).toEqual(caBefore);
+    expect((caBefore.games as unknown[]).length).toBe(0);
+    await drive(env);
+    expect(run(f.db, 2)!.status).toBe("done");
+    expect(worldTeams(f.db, "tracked_run")).toBe(54);
+    expect(worldTeams(f.db, "natl_pool_run")).toBe(27);
+    const caAfter = await bodyOf(await apiGames(env, caDate));
+    expect((caAfter.games as { contestId: string }[]).map((g) => g.contestId)).toContain("g-ca");
+  });
+
+  it("a floor-failed run leaves no trace on any team", async () => {
+    const { f, env } = world();
+    LIMITS.caFloor = 28;
+    await drive(env);
+    expect(run(f.db, 2)!.status).toBe("failed");
+    for (const col of ["ca_run", "pool_run", "tracked_run", "natl_pool_run"]) expect(worldTeams(f.db, col)).toBe(0);
+    expect(team(f.db, "ng1").tracked_run).toBe(1);
+  });
+
+  it("fails the run when a stage-1 rankings page failed for good, before any scope is picked", async () => {
+    const { f, env } = world((routes) => {
+      routes[stateUrl("tx", 1)] = { status: 500, body: "boom" };
+    });
+    const reports = await drive(env);
+    expect(reports.at(-1)!.state).toBe("failed");
+    expect(run(f.db, 2)!.notes).toContain("rankings pages failed: tx p1");
+    expect(worldTeams(f.db, "ca_run")).toBe(0);
+    expect(queueState(f.db).filter((i) => i.kind === "sched")).toHaveLength(0);
+  });
+
+  it("fails at finalize when more than the allowed share of schedules failed for good", async () => {
+    const { f, env } = world((routes) => {
+      routes[sched("ca5", "CA")] = { status: 500, body: "boom" };
+      routes[sched("ca6", "CA")] = { status: 500, body: "boom" };
+    });
+    LIMITS.schedFailShare = 0.02; // 2 of 54 is over 1.08
+    const reports = await drive(env);
+    expect(reports.at(-1)!.state).toBe("failed");
+    expect(run(f.db, 2)!.notes).toContain("finalize guard: 2 of 54 schedules failed");
+    // Nothing was published.
+    expect(worldTeams(f.db, "tracked_run")).toBe(0);
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM games WHERE is_ca IS NOT NULL").get()).toEqual({ n: 0 });
+  });
+
+  it("publishes when the failed share is within the allowance", async () => {
+    const { f, env } = world((routes) => {
+      routes[sched("ca5", "CA")] = { status: 500, body: "boom" };
+    });
+    LIMITS.schedFailShare = 0.02; // 1 of 54 is under 1.08
+    await drive(env);
+    expect(run(f.db, 2)!.status).toBe("done");
+    expect(run(f.db, 2)!.notes).toContain("failed items: 1");
+  });
+
+  it("ignores a payload whose teamContext names another school, and retries it next run", async () => {
+    const other = (ctx: Ctx) => ({ ...ctx, id: "someone-else" });
+    const { f, env } = world((routes) => {
+      routes[sched("sierra", "CA")] = schedPayload(other({
+        id: "sierra", st: "CA", record: "9-0", section: "Central Section", division: "Division 8 Man",
+      }));
+    });
+    await drive(env);
+    expect(team(f.db, "sierra")).toMatchObject({
+      record: null, schedule_at: null, eight_man: null, size_checked_at: null, enriched_at: null,
+    });
+    // Unconfirmed as 8-man, so the crossover stays on the California list.
+    expect(gameRow(f.db, "g-8man")).toMatchObject({ is_ca: 1 });
+    // The next run targets it again.
+    await drive(env);
+    const run3 = f.db
+      .prepare("SELECT json_extract(payload, '$.schoolId') AS id FROM scrape_queue WHERE run_id=3 AND kind='enrich'")
+      .all() as { id: string }[];
+    expect(run3.map((r) => r.id)).toContain("sierra");
+  });
+
+  it("retries a failed rating page on the next run and skips no-op is_ca rewrites", async () => {
+    let azUp = false;
+    const { f, env } = world((routes) => {
+      const good = routes[stateUrl("az", 2)];
+      Object.defineProperty(routes, stateUrl("az", 2), { get: () => (azUp ? good : { status: 500, body: "boom" }), enumerable: true });
+    });
+    await drive(env);
+    expect(run(f.db, 2)!.status).toBe("done");
+    expect(team(f.db, "yuma")).toMatchObject({ rating: null, ranked_run: null });
+    // The fallback sorts the game by the California side alone.
+    expect(gameRow(f.db, "g-az")).toMatchObject({ is_ca: 1, avg_score: 90 });
+
+    azUp = true;
+    f.db.exec(`
+      CREATE TEMP TABLE is_ca_writes (contest_id TEXT);
+      CREATE TEMP TRIGGER is_ca_log AFTER UPDATE OF is_ca ON games
+      BEGIN INSERT INTO is_ca_writes VALUES (old.contest_id); END;
+    `);
+    await drive(env);
+    expect(run(f.db, 3)!.status).toBe("done");
+    // Yuma is not re-enriched inside its 6-day cadence, yet its page is read.
+    const run3Enrich = f.db.prepare("SELECT COUNT(*) AS n FROM scrape_queue WHERE run_id=3 AND kind='enrich'").get();
+    expect(run3Enrich).toEqual({ n: 0 });
+    expect(team(f.db, "yuma")).toMatchObject({ rating: 31.5, ranked_run: 3 });
+    expect(gameRow(f.db, "g-az")).toMatchObject({ avg_score: 60.75 });
+    // No game changed lists, so the second finalize rewrote no is_ca value.
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM is_ca_writes").get()).toEqual({ n: 0 });
+  });
+
+  it("targets enrichment by the date window, the 6-day cadence and the season cache", async () => {
+    const { f, env } = world((routes, fx) => {
+      routes[sched("ca2", "CA")] = schedPayload({ id: "ca2", st: "CA", record: "3-1" }, [
+        // Dated before ET-today minus 7 (the run starts 2026-08-12 ET).
+        game("g-old", ["ca2", "CA"], ["oldaz", "AZ"], "2026-08-04T19:00:00"),
+        game("g-in", ["ca2", "CA"], ["newaz", "AZ"], "2026-08-05T19:00:00"),
+        game("g-recent", ["ca2", "CA"], ["recentaz", "AZ"], "2026-08-21T19:00:00"),
+        game("g-stale", ["ca2", "CA"], ["staleaz", "AZ"], "2026-08-21T19:00:00"),
+        game("g-cw2", ["ca2", "CA"], ["cwlast", "CA"], "2026-08-21T19:00:00"),
+      ]);
+      const ins = fx.db.prepare(
+        "INSERT INTO teams (school_id, name, home_state, team_url, enriched_at, size_checked_at) VALUES (?, ?, ?, ?, ?, ?)",
+      );
+      ins.run("recentaz", "Recent AZ", "AZ", link("recentaz", "AZ"), hoursAgo(5 * 24), null);
+      ins.run("staleaz", "Stale AZ", "AZ", link("staleaz", "AZ"), hoursAgo(7 * 24), null);
+      // Checked last season: before this season's August 1 start.
+      ins.run("cwlast", "CW Last", "CA", link("cwlast", "CA"), null, "2026-07-15T00:00:00.000Z");
+    });
+    await drive(env);
+    const enriched = queueState(f.db).filter((i) => i.kind === "enrich").map((i) => JSON.parse(i.payload).schoolId);
+    expect(enriched).toContain("newaz");
+    expect(enriched).toContain("staleaz");
+    expect(enriched).toContain("cwlast");
+    expect(enriched).not.toContain("oldaz");
+    expect(enriched).not.toContain("recentaz");
+    // Pool teams are fetched as schedules, never enriched.
+    expect(enriched).not.toContain("tx1");
+  });
+
+  it("maps a state rank to its rankings page and fetches each page once", async () => {
+    const { f, env } = world((routes) => {
+      routes[sched("ca3", "CA")] = schedPayload({ id: "ca3", st: "CA", record: "2-2" }, [
+        game("g-az25", ["ca3", "CA"], ["az25x", "AZ"], "2026-08-21T19:00:00"),
+        game("g-az50", ["ca3", "CA"], ["az50x", "AZ"], "2026-08-21T19:00:00"),
+        game("g-az51", ["ca3", "CA"], ["az51x", "AZ"], "2026-08-21T19:00:00"),
+      ]);
+      routes[sched("az25x", "AZ")] = schedPayload({ id: "az25x", st: "AZ", record: "1-0", rank: { rank: 25, list: "AZ" } });
+      routes[sched("az50x", "AZ")] = schedPayload({ id: "az50x", st: "AZ", record: "1-0", rank: { rank: 50, list: "AZ" } });
+      routes[sched("az51x", "AZ")] = schedPayload({ id: "az51x", st: "AZ", record: "1-0", rank: { rank: 51, list: "AZ" } });
+    });
+    await drive(env);
+    const rate = queueState(f.db)
+      .filter((i) => i.kind === "state" && JSON.parse(i.payload).rate)
+      .map((i) => `${JSON.parse(i.payload).slug} p${JSON.parse(i.payload).page}`)
+      .sort();
+    // Rank 25 sits on page 1 (read in stage 1); 40 and 50 share page 2; 51 is page 3.
+    expect(rate).toEqual(["az p2", "az p3"]);
+    // California's 26 rows need exactly 2 pages.
+    expect(queueState(f.db).some((i) => i.url === stateUrl("ca", 3))).toBe(false);
+  });
+
+  it("records undated contests only from California owners, keeping the latest run", async () => {
+    const { f, env } = world((routes) => {
+      routes[sched("tx1", "TX")] = schedPayload({ id: "tx1", st: "TX", record: "5-0" }, [
+        game("g-natl", ["tx1", "TX"], ["tx2", "TX"], "2026-08-21T19:00:00"),
+        game("g-tx-tba", ["tx1", "TX"], ["tx3", "TX"], "1900-01-01T19:00:00"),
+      ]);
+    });
+    await drive(env);
+    await drive(env);
+    expect(f.db.prepare("SELECT contest_id, last_seen_run FROM undated_contests").all()).toEqual([
+      { contest_id: "g-tba", last_seen_run: 3 },
+    ]);
+  });
+
+  it("breaks pool ties on school id", async () => {
+    // Two Arizona teams share tx27's 74.0: the pool takes the smaller id.
+    const { f, env } = world((routes) => {
+      const az = azPage1.map((r) => ({ ...r }));
+      az[0] = { ...az[0], id: "az-a", rating: 74 };
+      az[1] = { ...az[1], id: "tx27x", rating: 74 };
+      routes[stateUrl("az", 1)] = rankPage(az, 40);
+    });
+    await drive(env);
+    const pool = (f.db.prepare("SELECT school_id FROM teams WHERE natl_pool_run=2 ORDER BY school_id").all() as {
+      school_id: string;
+    }[]).map((r) => r.school_id);
+    // 74.0 is shared by tx27, az-a and tx27x; the 27th slot goes to az-a.
+    expect(pool).toContain("az-a");
+    expect(pool).not.toContain("tx27x");
+    expect(pool).not.toContain("tx27");
+  });
+
+  it("keeps a known home state and a newer updated_at through a rankings upsert", async () => {
+    const f = seedBase();
+    f.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 0, 'ca-first')")
+      .run(new Date().toISOString(), BID);
+    const later = new Date(FIXED_NOW.getTime() + 60_000).toISOString();
+    f.db.prepare("UPDATE teams SET home_state='GA', updated_at=? WHERE school_id='ng1'").run(later);
+    const insQ = f.db.prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'state', ?, ?)");
+    insQ.run(stateUrl("ga", 1), JSON.stringify({ slug: "ga", page: 1 }));
+    insQ.run(stateUrl("al", 1), JSON.stringify({ slug: "al", page: 1 }));
+    const page = {
+      status: 200,
+      body: JSON.stringify({
+        pageProps: {
+          rankingsListData: {
+            totalCount: 1,
+            rankings: [{ ...rankRow({ rank: 1, id: "ng1", st: "GA", rating: 70 }), stateCode: null }],
+          },
+        },
+      }),
+    };
+    await tick(makeEnv(f.db, makeRoutes({ [stateUrl("ga", 1)]: page, [stateUrl("al", 1)]: { status: 500, body: "x" } })), "admin");
+    expect(team(f.db, "ng1")).toMatchObject({ home_state: "GA", updated_at: later, ranked_run: 2 });
+  });
+
+  it("fetches a row on the run's current buildId whatever id its url carries", async () => {
+    const f = seedBase();
+    f.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 1, 'ca-first')")
+      .run(new Date().toISOString(), BID);
+    // Another tick recovered the run while this row was held: it kept the retired id.
+    f.db
+      .prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'sched', ?, ?)")
+      .run(schedUrl("ng1").replace(BID, STALE_BID), JSON.stringify({ schoolId: "ng1", name: "Team ng1" }));
+    const log: FetchLog = [];
+    await tick(makeEnv(f.db, makeRoutes(baseSchedules(f)), undefined, log), "admin");
+    expect(log.some((r) => r.url.includes(STALE_BID))).toBe(false);
+    expect(team(f.db, "ng1").record).toBe("1-0");
+    expect(run(f.db, 2)!.status).toBe("done");
+  });
+
+  it("claims one run when two seeders race past their checks", async () => {
+    const f = seedBase();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let arrived = 0;
+    const base = makeRoutes({});
+    // Both seeders have passed every check before either claims.
+    const routes: Routes = async (url) => {
+      if (url.startsWith(`${BUILD_ID_SOURCE_URL}?cb=`)) {
+        if (++arrived === 2) release();
+        await gate;
+      }
+      return base(url);
+    };
+    const env = makeEnv(f.db, routes);
+    const reports = await Promise.all([tick(env, "admin"), tick(env, "admin")]);
+    expect(reports.map((r) => r.note).filter((n) => n === "lost seed race")).toHaveLength(1);
+    expect(f.db.prepare("SELECT run_id, engine FROM runs WHERE run_id > 1").all()).toEqual([
+      { run_id: 2, engine: "ca-first" },
+    ]);
+  });
+
+  it("claims one patch run when two patch seeders race past their checks", async () => {
+    const f = seedBase();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let arrived = 0;
+    const base = makeRoutes(baseSchedules(f));
+    const routes: Routes = async (url) => {
+      if (url.startsWith(`${BUILD_ID_SOURCE_URL}?cb=`)) {
+        if (++arrived === 2) release();
+        await gate;
+      }
+      return base(url);
+    };
+    const env = makeEnv(f.db, routes);
+    await Promise.all([patchTick(env, "admin"), patchTick(env, "admin")]);
+    expect(f.db.prepare("SELECT run_id, status, engine FROM runs WHERE run_id > 1").all()).toEqual([
+      { run_id: 2, status: "patch_done", engine: "ca-first" },
+    ]);
+  });
+
+  it("trips the breaker before planning, even on a batch's last attempts", async () => {
+    const f = seedBase();
+    f.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 0, 'ca-first')")
+      .run(new Date().toISOString(), BID);
+    const ins = f.db.prepare("INSERT INTO scrape_queue (run_id, kind, url, payload, attempts) VALUES (2, 'state', ?, ?, 2)");
+    const refused: Record<string, RouteResult> = {};
+    for (const slug of ["al", "ar", "az", "co", "ct"]) {
+      ins.run(stateUrl(slug, 1), JSON.stringify({ slug, page: 1 }));
+      refused[stateUrl(slug, 1)] = { status: 403, body: "refused" };
+    }
+    await tick(makeEnv(f.db, makeRoutes(refused)), "admin");
+    expect(run(f.db, 2)!.status).toBe("tripped");
+  });
+
+  // --- Round-3 review fixes --------------------------------------------------
+
+  it("stops starting fetches after the budget and hands unstarted rows back with their attempt refunded", async () => {
+    const f = seedBase();
+    f.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 20, 'ca-first')")
+      .run(new Date().toISOString(), BID);
+    const ins = f.db.prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'sched', ?, ?)");
+    const ids = Array.from({ length: 20 }, (_, i) => `sl${i}`);
+    const schedules: Record<string, RouteResult> = {};
+    for (const id of ids) {
+      ins.run(schedUrl(id), JSON.stringify({ schoolId: id, name: id }));
+      schedules[schedUrl(id)] = schedulePayload("1-0");
+    }
+    let first = true;
+    const base = makeRoutes(schedules);
+    const log: FetchLog = [];
+    // MaxPreps turns slow: the first response takes 4 minutes.
+    const routes: Routes = (url) => {
+      if (first && url.includes("/schedule/")) {
+        first = false;
+        vi.setSystemTime(new Date(Date.now() + 4 * 60 * 1000));
+      }
+      return base(url);
+    };
+    await tick(makeEnv(f.db, routes, undefined, log), "admin");
+    const fetched = log.filter((r) => r.url.includes("/schedule/")).length;
+    expect(fetched).toBeLessThan(20);
+    const rows = f.db.prepare("SELECT status, attempts FROM scrape_queue WHERE run_id=2").all() as {
+      status: string; attempts: number;
+    }[];
+    expect(rows.filter((r) => r.status === "done")).toHaveLength(fetched);
+    const released = rows.filter((r) => r.status === "pending");
+    expect(released).toHaveLength(20 - fetched);
+    expect(released.every((r) => r.attempts === 0)).toBe(true);
+  });
+
+  it("fails at scope marking, before any write, when too many picks have no usable team url", async () => {
+    const { f, env } = world((routes) => {
+      const page = JSON.parse(routes[stateUrl("ca", 1)].body);
+      for (const r of page.pageProps.rankingsListData.rankings) {
+        if (r.schoolId === "ca5" || r.schoolId === "ca6") r.teamLink = `/ca/city/${r.schoolId}/football/`;
+      }
+      routes[stateUrl("ca", 1)] = { status: 200, body: JSON.stringify(page) };
+    });
+    LIMITS.schedFailShare = 0.02; // 2 of 54 is over 1.08
+    const reports = await drive(env);
+    expect(reports.at(-1)!.state).toBe("failed");
+    expect(run(f.db, 2)!.notes).toContain("2 of 54 picked teams have no usable team_url");
+    for (const col of ["ca_run", "pool_run", "tracked_run"]) expect(worldTeams(f.db, col)).toBe(0);
+  });
+
+  it("proceeds when unusable picks stay within the allowance", async () => {
+    const { f, env } = world((routes) => {
+      const page = JSON.parse(routes[stateUrl("ca", 1)].body);
+      for (const r of page.pageProps.rankingsListData.rankings) {
+        if (r.schoolId === "ca5") r.teamLink = "/ca/city/ca5/football/";
+      }
+      routes[stateUrl("ca", 1)] = { status: 200, body: JSON.stringify(page) };
+    });
+    LIMITS.schedFailShare = 0.02;
+    await drive(env);
+    expect(run(f.db, 2)!.status).toBe("done");
+    expect(run(f.db, 2)!.schedules_enqueued).toBe(53);
+  });
+
+  it("a patch writes nothing for a payload whose teamContext names another school", async () => {
+    const f = seedBase();
+    const schedules = baseSchedules(f);
+    schedules[schedUrl("ng1")] = {
+      status: 200,
+      body: JSON.stringify({
+        pageProps: {
+          contests: [],
+          teamContext: {
+            data: { teamId: "someone-else", schoolName: "Someone Else", stateCode: "GA" },
+            standingsData: { overallStanding: { overallWinLossTies: "9-0" } },
+          },
+        },
+      }),
+    };
+    await patchTick(makeEnv(f.db, makeRoutes(schedules)), "admin");
+    expect(run(f.db, 2)!.status).toBe("patch_done");
+    expect(team(f.db, "ng1")).toMatchObject({ record: "0-0", schedule_at: null });
+    expect(team(f.db, "gr1").record).toBe("0-1");
+  });
+
+  it("a patch changes no teams column beyond record, schedule_at and updated_at, even from full payloads", async () => {
+    const f = seedBase();
+    const ctxPayload = (id: string, record: string): RouteResult => ({
+      status: 200,
+      body: JSON.stringify({
+        pageProps: {
+          contests: [],
+          teamContext: {
+            data: {
+              teamId: id, schoolName: `Payload ${id}`, stateCode: "CA", teamSize: 8,
+              sectionName: "Payload Section", sectionDivisionName: "Division 8 Man",
+              stateDivisionName: "", leagueName: "Payload League (8 Man)",
+            },
+            rankingsData: { data: [{ rankingType: 1, rank: 77, contextId: "ca", canonicalUrl: "/ca/football/rankings/" }] },
+            standingsData: { overallStanding: { overallWinLossTies: record } },
+          },
+        },
+      }),
+    });
+    const schedules: Record<string, RouteResult> = {};
+    for (const id of PATCHED) schedules[schedUrl(id)] = ctxPayload(id, "7-7");
+    const strip = (rows: Record<string, unknown>[]) =>
+      rows.map(({ record: _r, schedule_at: _s, updated_at: _u, ...rest }) => rest);
+    const before = strip(f.db.prepare("SELECT * FROM teams ORDER BY school_id").all() as Record<string, unknown>[]);
+    await patchTick(makeEnv(f.db, makeRoutes(schedules)), "admin");
+    expect(run(f.db, 2)!.status).toBe("patch_done");
+    const after = strip(f.db.prepare("SELECT * FROM teams ORDER BY school_id").all() as Record<string, unknown>[]);
+    expect(after).toEqual(before);
+    expect(team(f.db, "ng1")).toMatchObject({ record: "7-7", schedule_at: FIXED_NOW.toISOString() });
+  });
+
+  // --- Mutation-testing kills (p3r-mutation) ---------------------------------
+
+  // Runs a side effect right before the first statement whose SQL matches.
+  function beforeSql(env: Env, match: (sql: string) => boolean, effect: () => void): () => boolean {
+    const d1 = env.DB as unknown as { prepare: (sql: string) => unknown };
+    const prepare = d1.prepare.bind(d1);
+    let fired = false;
+    d1.prepare = (sql: string) => {
+      if (!fired && match(sql)) {
+        fired = true;
+        effect();
+      }
+      return prepare(sql);
+    };
+    return () => fired;
+  }
+  const isClaimReset = (sql: string) => sql.includes("SET status='pending'") && sql.includes("status='working'");
+  // Another tick's maybeRecoverBuildId: pending rows and the run move to BID.
+  const recoverTo = (db: DatabaseSync, runId: number) => () => {
+    db.prepare("UPDATE scrape_queue SET url=replace(url, ?, ?), attempts=0 WHERE run_id=? AND status='pending'").run(STALE_BID, BID, runId);
+    db.prepare("UPDATE runs SET build_id=? WHERE run_id=?").run(BID, runId);
+  };
+
+  it("K-M05a: fetches claimed rows on an id recovered between the run read and the claim", async () => {
+    const f = seedBase();
+    f.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 1, 'ca-first')")
+      .run(new Date().toISOString(), STALE_BID);
+    f.db
+      .prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'sched', ?, ?)")
+      .run(schedUrl("ng1").replace(BID, STALE_BID), JSON.stringify({ schoolId: "ng1", name: "Team ng1" }));
+    const log: FetchLog = [];
+    const env = makeEnv(f.db, makeRoutes(baseSchedules(f)), undefined, log);
+    const fired = beforeSql(env, isClaimReset, recoverTo(f.db, 2));
+    await tick(env, "admin");
+    expect(fired()).toBe(true);
+    expect(log.some((r) => r.url.includes(STALE_BID))).toBe(false);
+    expect(team(f.db, "ng1").record).toBe("1-0");
+  });
+
+  it("K-M05c: a patch tick fetches claimed rows on an id recovered before its claim", async () => {
+    const f = seedBase();
+    f.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued) VALUES (2, ?, 'patch_active', ?, 0)")
+      .run(new Date().toISOString(), STALE_BID);
+    f.db
+      .prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'patch', ?, ?)")
+      .run(schedUrl("ng1").replace(BID, STALE_BID), JSON.stringify({ schoolId: "ng1" }));
+    const log: FetchLog = [];
+    const env = makeEnv(f.db, makeRoutes(baseSchedules(f)), undefined, log);
+    const fired = beforeSql(env, isClaimReset, recoverTo(f.db, 2));
+    await patchTick(env, "admin");
+    expect(fired()).toBe(true);
+    expect(log.some((r) => r.url.includes(STALE_BID))).toBe(false);
+    expect(team(f.db, "ng1").record).toBe("1-0");
+    expect(run(f.db, 2)!.status).toBe("patch_done");
+  });
+
+  it("K-M05b: the planner enqueues on an id another tick recovered during this tick's fetch", async () => {
+    const f = seedBase();
+    f.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 0, 'ca-first')")
+      .run(new Date().toISOString(), STALE_BID);
+    f.db
+      .prepare("INSERT INTO teams (school_id, name, home_state, rating, ranked_run, team_url) VALUES ('cax', 'CA X', 'CA', 50, 2, ?)")
+      .run(link("cax", "CA"));
+    const alStale = stateUrl("al", 1).replace(BID, STALE_BID);
+    f.db
+      .prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'state', ?, ?)")
+      .run(alStale, JSON.stringify({ slug: "al", page: 1 }));
+    const base = makeRoutes({});
+    const routes: Routes = (url) => {
+      if (url === alStale) {
+        // The retired deploy still answers; another tick recovers meanwhile.
+        f.db.prepare("UPDATE runs SET build_id=? WHERE run_id=2").run(BID);
+        return { status: 200, body: EMPTY_RANKINGS };
+      }
+      return base(url);
+    };
+    const report = await tick(makeEnv(f.db, routes), "admin");
+    expect(report.note).toMatch(/^scopes:/);
+    const sched = f.db.prepare("SELECT url FROM scrape_queue WHERE run_id=2 AND kind='sched'").all() as { url: string }[];
+    expect(sched.map((r) => r.url)).toEqual([scheduleUrl(BID, link("cax", "CA"))]);
+  });
+
+  it("K-M08d: a finalize-guard failure publishes neither scope column", async () => {
+    const { f, env } = world((routes) => {
+      routes[sched("ca5", "CA")] = { status: 500, body: "boom" };
+      routes[sched("ca6", "CA")] = { status: 500, body: "boom" };
+    });
+    await drive(env);
+    expect(run(f.db, 2)!.status).toBe("failed");
+    expect(worldTeams(f.db, "tracked_run")).toBe(0);
+    expect(worldTeams(f.db, "natl_pool_run")).toBe(0);
+  });
+
+  it("K-M12b: fails the run when a national rankings page failed for good", async () => {
+    const { f, env } = world((routes) => {
+      routes[`${ORIGIN}/_next/data/${BID}/football/rankings/2/.json`] = { status: 500, body: "boom" };
+    });
+    const reports = await drive(env);
+    expect(reports.at(-1)!.state).toBe("failed");
+    expect(run(f.db, 2)!.notes).toContain("rankings pages failed: natl p2");
+    expect(worldTeams(f.db, "ca_run")).toBe(0);
+  });
+
+  it("K-M13a: publishes a run with no failed schedule when no failure is allowed", async () => {
+    const { f, env } = world();
+    LIMITS.schedFailShare = 0;
+    await drive(env);
+    expect(run(f.db, 2)!.status).toBe("done");
+  });
+
+  it("K-M13b: failed enrichment fetches do not count toward the failed-schedule guard", async () => {
+    const { f, env } = world((routes) => {
+      routes[sched("yuma", "AZ")] = { status: 500, body: "boom" };
+      routes[sched("reno", "NV")] = { status: 500, body: "boom" };
+    });
+    LIMITS.schedFailShare = 0.02; // 2 would exceed 54 x 0.02 if they counted
+    await drive(env);
+    expect(run(f.db, 2)!.status).toBe("done");
+    expect(run(f.db, 2)!.notes).toContain("failed items: 2");
+  });
+
+  it("K-M14: claims the least-attempted rows first when more are pending than one batch takes", async () => {
+    const f = seedBase();
+    f.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 251, 'ca-first')")
+      .run(new Date().toISOString(), BID);
+    const ins = f.db.prepare("INSERT INTO scrape_queue (run_id, kind, url, payload, attempts) VALUES (2, 'sched', ?, ?, ?)");
+    // The lowest id already burned two attempts; 250 fresh rows follow it.
+    ins.run(schedUrl("tired"), JSON.stringify({ schoolId: "tired", name: "t" }), 2);
+    const schedules: Record<string, RouteResult> = { [schedUrl("tired")]: schedulePayload("1-0") };
+    for (let i = 0; i < 250; i++) {
+      ins.run(schedUrl(`fresh${i}`), JSON.stringify({ schoolId: `fresh${i}`, name: "f" }), 0);
+      schedules[schedUrl(`fresh${i}`)] = schedulePayload("1-0");
+    }
+    const log: FetchLog = [];
+    await tick(makeEnv(f.db, makeRoutes(schedules), undefined, log), "admin");
+    expect(log.filter((r) => r.url.includes("/schedule/"))).toHaveLength(250);
+    expect(log.some((r) => r.url === schedUrl("tired"))).toBe(false);
+  });
+
+  it("K-M15d: leaves an enrichment target unchecked when its payload has no teamContext", async () => {
+    const bare = { status: 200, body: JSON.stringify({ pageProps: { contests: [], teamContext: { standingsData: { overallStanding: { overallWinLossTies: "1-4" } } } } }) };
+    const { f, env } = world((routes) => {
+      routes[sched("cw", "CA")] = bare;
+    });
+    await drive(env);
+    expect(team(f.db, "cw")).toMatchObject({ record: "1-4", eight_man: null, size_checked_at: null, enriched_at: null });
+    await drive(env);
+    const run3 = f.db
+      .prepare("SELECT json_extract(payload, '$.schoolId') AS id FROM scrape_queue WHERE run_id=3 AND kind='enrich'")
+      .all() as { id: string }[];
+    expect(run3.map((r) => r.id)).toContain("cw");
+  });
+
+  it("K-M16a: retries a failed rating page on a later day inside the cadence", async () => {
+    let azUp = false;
+    const { f, env } = world((routes) => {
+      const good = routes[stateUrl("az", 2)];
+      Object.defineProperty(routes, stateUrl("az", 2), { get: () => (azUp ? good : { status: 500, body: "boom" }), enumerable: true });
+    });
+    await drive(env);
+    expect(team(f.db, "yuma")).toMatchObject({ rating: null, ranked_run: null });
+    azUp = true;
+    vi.setSystemTime(new Date(FIXED_NOW.getTime() + 24 * 3600 * 1000));
+    await drive(env);
+    expect(run(f.db, 3)!.status).toBe("done");
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM scrape_queue WHERE run_id=3 AND kind='enrich' AND url LIKE '%yuma%'").get()).toEqual({ n: 0 });
+    expect(team(f.db, "yuma")).toMatchObject({ rating: 31.5, ranked_run: 3 });
+  });
+
+  it("K-M16b: does not refetch a rating that is still fresh by the oldest fresh run", async () => {
+    const { f, env } = world((_routes, fx) => {
+      // Enriched a day ago, rated by run 1 (8 hours old: the oldest fresh run).
+      fx.db
+        .prepare(
+          `INSERT INTO teams (school_id, name, state, home_state, state_rank, rating, team_url, ranked_run, enriched_at, size_checked_at)
+           VALUES ('yuma', 'School yuma', 'AZ', 'AZ', 40, 31.5, ?, 1, ?, ?)`,
+        )
+        .run(link("yuma", "AZ"), hoursAgo(24), hoursAgo(24));
+    });
+    await drive(env);
+    expect(run(f.db, 2)!.status).toBe("done");
+    const rate = queueState(f.db).filter((i) => i.kind === "state" && JSON.parse(i.payload).rate);
+    expect(rate).toEqual([]);
+    expect(team(f.db, "yuma")).toMatchObject({ ranked_run: 1, rating: 31.5 });
+    expect(gameRow(f.db, "g-az")).toMatchObject({ avg_score: 60.75 });
+  });
+
+  it("K-M16c: refetches a stale rating of an opponent enriched inside the cadence", async () => {
+    const { f, env } = world((_routes, fx) => {
+      // Run 1 is now 8 days old, so its ratings are stale; yuma was
+      // enriched a day ago by a run whose rating page failed.
+      fx.db.prepare("UPDATE runs SET started_at=?, finished_at=? WHERE run_id=1").run(hoursAgo(8 * 24), hoursAgo(8 * 24));
+      fx.db
+        .prepare(
+          `INSERT INTO teams (school_id, name, state, home_state, state_rank, rating, team_url, ranked_run, enriched_at, size_checked_at)
+           VALUES ('yuma', 'School yuma', 'AZ', 'AZ', 40, 20.0, ?, 1, ?, ?)`,
+        )
+        .run(link("yuma", "AZ"), hoursAgo(24), hoursAgo(24));
+    });
+    await drive(env);
+    expect(run(f.db, 2)!.status).toBe("done");
+    expect(team(f.db, "yuma")).toMatchObject({ ranked_run: 2, rating: 31.5 });
+    expect(gameRow(f.db, "g-az")).toMatchObject({ avg_score: 60.75 });
+  });
+
+  it("K-M17b: a second run over an unchanged world rewrites no avg_score", async () => {
+    const { f, env } = world();
+    await drive(env);
+    f.db.exec(`
+      CREATE TEMP TABLE avg_writes (contest_id TEXT);
+      CREATE TEMP TRIGGER avg_log AFTER UPDATE OF avg_score ON games
+      BEGIN INSERT INTO avg_writes VALUES (old.contest_id); END;
+    `);
+    await drive(env);
+    expect(run(f.db, 3)!.status).toBe("done");
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM avg_writes").get()).toEqual({ n: 0 });
+  });
+
+  it("K-M21: a straggler's floor failure cannot flip a run another tick finished", async () => {
+    const f = seedBase();
+    f.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 0, 'ca-first')")
+      .run(new Date().toISOString(), BID);
+    f.db
+      .prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'state', ?, ?)")
+      .run(stateUrl("al", 1), JSON.stringify({ slug: "al", page: 1 }));
+    LIMITS.caFloor = 1;
+    const base = makeRoutes({});
+    const routes: Routes = (url) => {
+      if (url === stateUrl("al", 1)) {
+        // Another tick reclaimed this stale row and finished run 2 meanwhile.
+        f.db.prepare("UPDATE runs SET status='done', finished_at=?, notes='failed items: 0' WHERE run_id=2").run(new Date().toISOString());
+      }
+      return base(url);
+    };
+    await tick(makeEnv(f.db, routes), "admin");
+    expect(run(f.db, 2)).toMatchObject({ status: "done", notes: "failed items: 0" });
+  });
+
+  it("K-M27: a straggler's scope marking leaves a run another tick finished untouched", async () => {
+    const f = seedBase();
+    f.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 0, 'ca-first')")
+      .run(new Date().toISOString(), BID);
+    const insT = f.db.prepare("INSERT INTO teams (school_id, name, state, home_state, rating, ranked_run, team_url) VALUES (?, ?, ?, ?, ?, 2, ?)");
+    insT.run("cax", "CA X", "CA", "CA", 50, link("cax", "CA"));
+    insT.run("txx", "TX X", "TX", "TX", 60, link("txx", "TX"));
+    f.db
+      .prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'state', ?, ?)")
+      .run(stateUrl("al", 1), JSON.stringify({ slug: "al", page: 1 }));
+    const base = makeRoutes({});
+    const routes: Routes = (url) => {
+      if (url === stateUrl("al", 1)) {
+        f.db.prepare("UPDATE runs SET status='done', finished_at=?, notes='failed items: 0' WHERE run_id=2").run(new Date().toISOString());
+      }
+      return base(url);
+    };
+    await tick(makeEnv(f.db, routes), "admin");
+    expect(run(f.db, 2)).toMatchObject({ status: "done", notes: "failed items: 0" });
+    expect(team(f.db, "cax").ca_run).toBe(null);
+    expect(team(f.db, "txx").pool_run).toBe(null);
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM scrape_queue WHERE run_id=2 AND kind='sched'").get()).toEqual({ n: 0 });
+  });
+
+  it("K-M25: a listed California school keeps its games even after an earlier 8-man verdict", async () => {
+    const { f, env } = world((routes, fx) => {
+      routes[stateUrl("ca", 2)] = rankPage([...ca.slice(25), { rank: 27, id: "sierra", st: "CA", rating: 20 }], 27);
+      routes[stateUrl("ca", 1)] = rankPage(ca.slice(0, 25), 27);
+      // Checked this season while unlisted, and found 8-man then.
+      fx.db
+        .prepare("INSERT INTO teams (school_id, name, home_state, eight_man, size_checked_at) VALUES ('sierra', 'Sierra', 'CA', 1, ?)")
+        .run(hoursAgo(24));
+    });
+    await drive(env);
+    expect(run(f.db, 2)!.status).toBe("done");
+    expect(team(f.db, "sierra")).toMatchObject({ ca_run: 2, eight_man: 1 });
+    expect(gameRow(f.db, "g-8man")).toMatchObject({ is_ca: 1 });
+  });
+
+  it("K-M24: an unrated California side gets no avg_score from a pool opponent", async () => {
+    const { f, env } = world((routes) => {
+      const rows = ca.slice(0, 25).map((r) => (r.id === "ca1" ? { ...r, rating: null } : r));
+      routes[stateUrl("ca", 1)] = rankPage(rows, 26);
+    });
+    await drive(env);
+    expect(run(f.db, 2)!.status).toBe("done");
+    expect(gameRow(f.db, "g-tx")).toMatchObject({ is_ca: 1, avg_score: null });
+  });
+
+  it("K-M16e: no rating page for an opponent enriched outside the 6-day cadence", async () => {
+    const { f, env } = world((_routes, fx) => {
+      // Enriched 10 days ago, never rated, and in no game of this run.
+      fx.db
+        .prepare(
+          `INSERT INTO teams (school_id, name, state, home_state, state_rank, team_url, enriched_at, size_checked_at)
+           VALUES ('oldaz', 'Old AZ', 'AZ', 'AZ', 60, ?, ?, ?)`,
+        )
+        .run(link("oldaz", "AZ"), hoursAgo(240), hoursAgo(240));
+    });
+    await drive(env);
+    expect(run(f.db, 2)!.status).toBe("done");
+    const rate = queueState(f.db)
+      .filter((i) => i.kind === "state" && JSON.parse(i.payload).rate)
+      .map((i) => `${JSON.parse(i.payload).slug} p${JSON.parse(i.payload).page}`);
+    expect(rate).toEqual(["az p2"]);
+  });
+
+  it("K-M22b: the finalize floor guard counts the run's picks, not its ranked rows", async () => {
+    const f = seedBase();
+    Object.assign(LIMITS, { caFloor: 1, poolFloorShare: 1, poolSize: 1 });
+    f.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 1, 'ca-first')")
+      .run(new Date().toISOString(), BID);
+    // Ranked by this run on both sides of the floors, but nothing was picked.
+    f.db.prepare("UPDATE teams SET ranked_run=2, home_state='CA' WHERE school_id IN ('ng1','gr1')").run();
+    f.db.prepare("UPDATE teams SET ranked_run=2, home_state='GA' WHERE school_id IN ('la1','sg1')").run();
+    f.db
+      .prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'sched', ?, ?)")
+      .run(schedUrl("ng1"), JSON.stringify({ schoolId: "ng1", name: "Team ng1" }));
+    await tick(makeEnv(f.db, makeRoutes(baseSchedules(f))), "admin");
+    expect(run(f.db, 2)!.status).toBe("failed");
+    expect(run(f.db, 2)!.notes).toContain("finalize guard: pool or CA scope below the floors");
+  });
+
+  it("K-M11: never enriches a scoped team whose schedule row kept a retired id", async () => {
+    const f = seedBase();
+    f.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 3, 'ca-first')")
+      .run(new Date().toISOString(), BID);
+    const ins = f.db.prepare(
+      "INSERT INTO teams (school_id, name, state, home_state, rating, team_url, ranked_run, ca_run, pool_run) VALUES (?, ?, ?, ?, 50, ?, 2, ?, ?)",
+    );
+    ins.run("caa", "CA A", "CA", "CA", link("caa", "CA"), 2, null);
+    ins.run("cab", "CA B", "CA", "CA", link("cab", "CA"), 2, null);
+    ins.run("txp", "TX P", "TX", "TX", link("txp", "TX"), null, 2);
+    const g = f.db.prepare(
+      "INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, last_seen_run) VALUES (?, '2026-08-21', '2026-08-21T19:00:00', '2026-08-21T22:00:00-04:00', ?, ?, 2)",
+    );
+    g.run("g-ab", "caa", "cab");
+    g.run("g-ap", "caa", "txp");
+    // Fetched before a mid-run rotation: done rows keep the retired id.
+    const q = f.db.prepare("INSERT INTO scrape_queue (run_id, kind, url, payload, status, attempts) VALUES (2, 'sched', ?, ?, 'done', 1)");
+    for (const [id, st] of [["caa", "CA"], ["cab", "CA"], ["txp", "TX"]]) {
+      q.run(scheduleUrl(STALE_BID, link(id, st)), JSON.stringify({ schoolId: id, name: id }));
+    }
+    await tick(makeEnv(f.db, makeRoutes({})), "admin");
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM scrape_queue WHERE run_id=2 AND kind='enrich'").get()).toEqual({ n: 0 });
+    expect(run(f.db, 2)!.status).toBe("done");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Circuit breaker: a batch that sees BREAKER_THRESHOLD (5) responses of 403
 // or 429 stops fetching, closes its run as tripped, and holds cron seeding
 // of both run types for two hours. The board stays on the last done run.
@@ -1199,7 +2361,7 @@ describe("circuit breaker on 403 and 429", () => {
     const f = seedBase();
     f.db
       .prepare(
-        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued) VALUES (2, ?, 'active', ?, 20)",
+        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 20, 'ca-first')",
       )
       .run(new Date().toISOString(), BID);
     const ins = f.db.prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'sched', ?, ?)");
@@ -1322,8 +2484,8 @@ describe("migration 0003 (California-first schema)", () => {
       school_id: "t1", name: "Truckee", city: null, state: "NV", state_rank: 18, natl_rank: null,
       natl_run: null, rating: 40.5, record: "3-1", team_url: null, mascot_url: null, tracked_run: 67,
       updated_at: OLD_ISO, home_state: null, team_size: null, section: null, section_division: null,
-      league: null, eight_man: null, size_checked_at: null, natl_pool_run: null, ranked_run: null,
-      enriched_at: null, schedule_at: null,
+      league: null, eight_man: null, size_checked_at: null, natl_pool_run: null, ca_run: null, pool_run: null,
+      ranked_run: null, enriched_at: null, schedule_at: null,
     });
     const game = db.prepare("SELECT matchup_score, last_seen_run, is_ca, avg_score FROM games").get();
     expect(game).toEqual({ matchup_score: 40.5, last_seen_run: 67, is_ca: null, avg_score: null });
@@ -1396,11 +2558,11 @@ describe("buildId lookups bypass stale CDN edges on the scheduled paths", () => 
     // Run 1 finished 8h ago, outside the cron reseed guard, so this seeds.
     await fireCron(makeEnv(f.db, makeRoutes({}), undefined, log), "* 3-4 * * MON");
     expect(run(f.db, 2)!.build_id).toBe(BID);
-    // All 111 ranking pages were fetched on the current id; none 404'd.
+    // All 54 seed pages were fetched on the current id; none 404'd.
     const done = f.db
       .prepare("SELECT COUNT(*) AS n FROM scrape_queue WHERE run_id=2 AND status='done' AND url LIKE ?")
       .get(`%/_next/data/${BID}/%`) as { n: number };
-    expect(done.n).toBe(111);
+    expect(done.n).toBe(54);
     expect(log.some((r) => r.url.includes(STALE_BID))).toBe(false);
     expectBustedLookups(log, 1);
   });
@@ -1424,7 +2586,7 @@ describe("buildId lookups bypass stale CDN edges on the scheduled paths", () => 
     // Run 2 was seeded while the edge was stale: its ranking URLs 404.
     f.db
       .prepare(
-        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued) VALUES (2, ?, 'active', ?, 0)",
+        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (2, ?, 'active', ?, 0, 'ca-first')",
       )
       .run(new Date().toISOString(), STALE_BID);
     const insQueue = f.db.prepare(
