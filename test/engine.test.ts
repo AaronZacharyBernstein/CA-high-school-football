@@ -1187,6 +1187,111 @@ describe("full sweep junk filters and the natl_rank reset", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Circuit breaker: a batch that sees BREAKER_THRESHOLD (5) responses of 403
+// or 429 stops fetching, closes its run as tripped, and holds cron seeding
+// of both run types for two hours. The board stays on the last done run.
+
+describe("circuit breaker on 403 and 429", () => {
+  const ids = Array.from({ length: 20 }, (_, i) => `bk${i}`);
+
+  // Full run 2 active in its schedule phase with 20 schedule pages queued.
+  function seedScheduleRun(status: (id: string, i: number) => number): { f: Fixture; env: Env; log: FetchLog } {
+    const f = seedBase();
+    f.db
+      .prepare(
+        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued) VALUES (2, ?, 'active', ?, 20)",
+      )
+      .run(new Date().toISOString(), BID);
+    const ins = f.db.prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (2, 'sched', ?, ?)");
+    const schedules: Record<string, RouteResult> = {};
+    ids.forEach((id, i) => {
+      ins.run(schedUrl(id), JSON.stringify({ schoolId: id, name: id }));
+      const code = status(id, i);
+      schedules[schedUrl(id)] = code === 200 ? schedulePayload("1-0") : { status: code, body: "refused" };
+    });
+    const log: FetchLog = [];
+    return { f, env: makeEnv(f.db, makeRoutes(schedules), undefined, log), log };
+  }
+  const dataFetches = (log: FetchLog) => log.filter((r) => r.url.includes("/_next/data/")).length;
+
+  it("trips on the fifth refusal, stops fetching the batch, and keeps the board", async () => {
+    const { f, env, log } = seedScheduleRun(() => 403);
+    const report = await tick(env, "admin");
+    expect(report.state).toBe("failed");
+    expect(report.note).toContain("circuit breaker");
+    // Six workers each stop once five refusals are in: far fewer than 20.
+    expect(dataFetches(log)).toBeLessThanOrEqual(10);
+    expect(dataFetches(log)).toBeGreaterThanOrEqual(5);
+    const r2 = run(f.db, 2)!;
+    expect(r2.status).toBe("tripped");
+    expect(r2.finished_at).toBeTruthy();
+    expect(String(r2.notes)).toMatch(/\d+ x 403, 0 x 429/);
+    // Nothing reached done, so the latest done run (the board) is still 1.
+    const done = f.db.prepare("SELECT MAX(run_id) AS id FROM runs WHERE status='done'").get() as { id: number };
+    expect(done.id).toBe(1);
+  });
+
+  it("counts 429 the same as 403", async () => {
+    const { f, env } = seedScheduleRun((_, i) => (i % 2 === 0 ? 429 : 403));
+    await tick(env, "admin");
+    expect(run(f.db, 2)!.status).toBe("tripped");
+    expect(String(run(f.db, 2)!.notes)).toMatch(/x 403, \d+ x 429/);
+  });
+
+  it("does not trip on four refusals; those pages retry like any failure", async () => {
+    const { f, env } = seedScheduleRun((_, i) => (i < 4 ? 403 : 200));
+    const report = await tick(env, "admin");
+    expect(report.state).not.toBe("failed");
+    expect(run(f.db, 2)!.status).not.toBe("tripped");
+    const retrying = f.db
+      .prepare("SELECT COUNT(*) AS n FROM scrape_queue WHERE run_id=2 AND status='pending' AND attempts=1")
+      .get() as { n: number };
+    expect(retrying.n).toBe(4);
+  });
+
+  it("holds cron seeding of both run types for two hours, lets admin through, then resumes", async () => {
+    const { f, env } = seedScheduleRun(() => 403);
+    await tick(env, "admin");
+    expect(run(f.db, 2)!.status).toBe("tripped");
+
+    const full = await tick(env, "cron");
+    expect(full.state).toBe("idle");
+    expect(full.note).toContain("cooling down");
+    const patch = await patchTick(env, "cron");
+    expect(patch.state).toBe("idle");
+    expect(patch.note).toContain("cooling down");
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM runs").get()).toEqual({ n: 2 });
+
+    // Past the cooldown, cron ticks seed again (run 3 here).
+    vi.setSystemTime(new Date(FIXED_NOW.getTime() + 2 * 3600 * 1000 + 60 * 1000));
+    const later = await tick(env, "cron");
+    expect(later.runId).toBe(3);
+  });
+
+  it("does not hold admin ticks during the cooldown", async () => {
+    const { f, env } = seedScheduleRun(() => 403);
+    await tick(env, "admin");
+    const admin = await tick(env, "admin");
+    expect(admin.runId).toBe(3);
+    expect(run(f.db, 3)).toBeDefined();
+  });
+
+  it("trips a patch run as patch_tripped and holds both cron gates", async () => {
+    const f = seedBase();
+    const schedules: Record<string, RouteResult> = {};
+    for (const id of PATCHED) schedules[schedUrl(id)] = { status: 403, body: "refused" };
+    const env = makeEnv(f.db, makeRoutes(schedules));
+    const report = await patchTick(env, "admin");
+    expect(report.state).toBe("failed");
+    expect(run(f.db, 2)!.status).toBe("patch_tripped");
+    // No record was written by the refused patch.
+    expect(team(f.db, "ng1").record).toBe("0-0");
+    expect((await tick(env, "cron")).note).toContain("cooling down");
+    expect((await patchTick(env, "cron")).note).toContain("cooling down");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Migration 0003 (California-first schema) is additive: rows written before
 // it keep their values with every pivot column NULL, and the pre-pivot
 // engine's statements (exercised by every other test in this file, which

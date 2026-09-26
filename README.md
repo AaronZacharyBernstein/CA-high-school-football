@@ -102,6 +102,13 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 - Safety floor: if a rankings pass tracks fewer than 1,500 teams (expected
   ~1,750), the run is marked failed instead of publishing a gutted board.
   Check `/api/meta` if the board looks stale.
+- Circuit breaker: when one batch gets 5 or more 403 or 429 responses
+  (MaxPreps refusing us), the batch stops fetching and the run closes as
+  `tripped` (`patch_tripped` for a patch) with the counts in its notes.
+  Cron ticks of both run types then stay idle for 2 hours, which outlasts
+  any cron window, instead of burning retries; the board stays on the last
+  done run. `/admin/run` ignores the cooldown, so a manual run is the way to
+  test whether MaxPreps is answering again.
 - Records: the rankings lists' overall field lags days behind the team
   pages, so during schedule parsing each tracked team's record is
   overwritten from its schedule payload

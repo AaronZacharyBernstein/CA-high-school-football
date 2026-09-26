@@ -51,6 +51,17 @@ const RUN_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 // board on the previous good one. Expected count is ~1750.
 const TRACKED_FLOOR = 1500;
 
+// Circuit breaker. MaxPreps refuses a blocked client with 403 (as it did
+// every cron-colo fetch on 2026-08-11/12) or 429. Retrying against a server
+// that is refusing us only burns requests, so once one batch has seen this
+// many such responses the rest of the batch is not fetched, the run closes
+// as 'tripped' ('patch_tripped' for patches), and cron ticks of BOTH run
+// types stay idle for the cooldown, which outlasts any two-hour cron
+// window. The board stays on the last done run, as with any failed run.
+// Admin ticks ignore the cooldown: a person asking for a run decides.
+const BREAKER_THRESHOLD = 5;
+const BREAKER_COOLDOWN_MS = 2 * 60 * 60 * 1000;
+
 // Daily record patch runs: a second, lightweight run type that refreshes
 // teams.record for teams that played in the last two ET days. A patch
 // enqueues only those teams' schedule pages and writes only teams.record
@@ -314,30 +325,81 @@ async function maybeRecoverBuildId(
 type FetchOutcome =
   | { item: QueueRow; kind: "ok"; payload: unknown }
   | { item: QueueRow; kind: "retry" }
-  | { item: QueueRow; kind: "retry404" };
+  | { item: QueueRow; kind: "retry404" }
+  | { item: QueueRow; kind: "blocked"; status: 403 | 429 };
 
-async function fetchPool(env: Env, items: QueueRow[]): Promise<FetchOutcome[]> {
-  const out: FetchOutcome[] = [];
+interface PoolResult {
+  outcomes: FetchOutcome[];
+  // 403 and 429 responses seen by this batch; see BREAKER_THRESHOLD.
+  blocked403: number;
+  blocked429: number;
+}
+
+// Items left unfetched after the breaker trips stay 'working' under a run
+// that is being closed, so no tick claims them again.
+async function fetchPool(env: Env, items: QueueRow[]): Promise<PoolResult> {
+  const result: PoolResult = { outcomes: [], blocked403: 0, blocked429: 0 };
   let next = 0;
   const worker = async () => {
-    while (next < items.length) {
+    while (next < items.length && result.blocked403 + result.blocked429 < BREAKER_THRESHOLD) {
       const item = items[next++];
       try {
         const res = await proxied(env, item.url);
         if (res.status === 404) {
-          out.push({ item, kind: "retry404" });
+          result.outcomes.push({ item, kind: "retry404" });
+        } else if (res.status === 403 || res.status === 429) {
+          if (res.status === 403) result.blocked403++;
+          else result.blocked429++;
+          result.outcomes.push({ item, kind: "blocked", status: res.status });
         } else if (!res.ok) {
-          out.push({ item, kind: "retry" });
+          result.outcomes.push({ item, kind: "retry" });
         } else {
-          out.push({ item, kind: "ok", payload: await res.json() });
+          result.outcomes.push({ item, kind: "ok", payload: await res.json() });
         }
       } catch {
-        out.push({ item, kind: "retry" });
+        result.outcomes.push({ item, kind: "retry" });
       }
     }
   };
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, items.length) }, worker));
-  return out;
+  return result;
+}
+
+const EMPTY_POOL: PoolResult = { outcomes: [], blocked403: 0, blocked429: 0 };
+
+function breakerTripped(pool: PoolResult): boolean {
+  return pool.blocked403 + pool.blocked429 >= BREAKER_THRESHOLD;
+}
+
+// Close a run whose batch tripped the breaker. Fenced on the live status so
+// a run another tick already finished keeps its outcome.
+async function tripRun(
+  db: D1Database,
+  run: RunRow,
+  pool: PoolResult,
+  live: "active" | "patch_active",
+): Promise<TickReport> {
+  const note = `circuit breaker: ${pool.blocked403} x 403, ${pool.blocked429} x 429 in one batch; ` +
+    `cron ticks idle for ${BREAKER_COOLDOWN_MS / 3600000}h`;
+  await db
+    .prepare("UPDATE runs SET status=?1, finished_at=?2, notes=?3 WHERE run_id=?4 AND status=?5")
+    .bind(live === "active" ? "tripped" : "patch_tripped", new Date().toISOString(), note, run.run_id, live)
+    .run();
+  console.log(`run ${run.run_id} ${note}`);
+  return { state: "failed", runId: run.run_id, note };
+}
+
+// Cron seeding of either run type waits out the cooldown after any trip.
+async function breakerCooldownNote(db: D1Database, nowMs: number): Promise<string | null> {
+  const last = await db
+    .prepare(
+      "SELECT run_id, finished_at FROM runs WHERE status IN ('tripped','patch_tripped') ORDER BY run_id DESC LIMIT 1",
+    )
+    .first<{ run_id: number; finished_at: string }>();
+  if (last && nowMs - Date.parse(last.finished_at) < BREAKER_COOLDOWN_MS) {
+    return `circuit breaker tripped by run ${last.run_id} at ${last.finished_at}; cooling down`;
+  }
+  return null;
 }
 
 // The record column is special-cased: a slow tick's writes land only when
@@ -407,6 +469,8 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
       .first<{ run_id: number }>();
     if (seeding) return { state: "idle", runId: seeding.run_id, note: "seed in progress" };
     if (trigger === "cron") {
+      const cooling = await breakerCooldownNote(db, nowMs);
+      if (cooling) return { state: "idle", runId: null, note: cooling };
       const latest = await db
         .prepare("SELECT started_at FROM runs WHERE status='done' ORDER BY run_id DESC LIMIT 1")
         .first<{ started_at: string }>();
@@ -420,7 +484,8 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
   }
 
   const items = await claimBatch(db, run.run_id, nowMs, nowIso);
-  const outcomes = items.length > 0 ? await fetchPool(env, items) : [];
+  const pool = items.length > 0 ? await fetchPool(env, items) : EMPTY_POOL;
+  const outcomes = pool.outcomes;
   const statements: D1PreparedStatement[] = [];
   const anomalies: string[] = [];
   let processed = 0;
@@ -549,6 +614,8 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
     console.log(`run ${run.run_id} undated skips: ${tbaSkips} date-TBA, ${tbdSkips} null-kickoff`);
   }
   if (anomalies.length > 0) console.log(`run ${run.run_id} anomalies:`, anomalies.slice(0, 20));
+
+  if (breakerTripped(pool)) return tripRun(db, run, pool, "active");
 
   await maybeRecoverBuildId(env, run, notFound, outcomes.length);
 
@@ -815,6 +882,8 @@ export async function patchTick(
       };
     }
     if (trigger === "cron") {
+      const cooling = await breakerCooldownNote(db, nowMs);
+      if (cooling) return { state: "idle", runId: null, note: cooling };
       const latest = await db
         .prepare("SELECT started_at FROM runs WHERE status='patch_done' ORDER BY run_id DESC LIMIT 1")
         .first<{ started_at: string }>();
@@ -879,7 +948,8 @@ export async function patchTick(
   }
 
   const items = await claimBatch(db, run.run_id, nowMs, nowIso);
-  const outcomes = items.length > 0 ? await fetchPool(env, items) : [];
+  const pool = items.length > 0 ? await fetchPool(env, items) : EMPTY_POOL;
+  const outcomes = pool.outcomes;
   const statements: D1PreparedStatement[] = [];
   const anomalies: string[] = [];
   let processed = 0;
@@ -972,6 +1042,8 @@ export async function patchTick(
       );
     }
   }
+  if (breakerTripped(pool)) return tripRun(db, run, pool, "patch_active");
+
   await maybeRecoverBuildId(env, run, notFound, outcomes.length);
 
   let finalized = false;
