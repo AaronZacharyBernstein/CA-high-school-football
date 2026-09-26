@@ -56,9 +56,11 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 - Crons (UTC), three windows aligned to MaxPreps' Sunday/Thursday ranking
   processing: `* 3-4 * * MON` (Sun ~11pm ET, digests the weekend),
     `* 11-12 * * THU` (Thu ~7am ET, after MaxPreps' Thursday rankings publish with DST margin; schedule freshness before the Thursday
-  slate), and `* 3-4 * * FRI` (Thu ~11pm ET: schedule freshness before
-  Friday, and a backstop for a late Thursday publish; the report's Phase 3
-  cron review recommends moving it to FRI 12-13 UTC, pending approval). Cloudflare cron weekdays are 1=Sunday..7=Saturday,
+  slate), and `* 12-13 * * FRI` (Fri 5-6 AM PDT, 4-5 AM PST: the Friday
+  slate's schedules as of Friday morning, and a backstop for a late
+  Thursday publish; moved from FRI 3-4 UTC on 2026-09-26 per the report's
+  Phase 3 cron review, and the daily patch 2 hours later skips what it
+  fetched). Cloudflare cron weekdays are 1=Sunday..7=Saturday,
   not standard cron's 0=Sunday; the original numeric days fired a day early,
   so the days are spelled as names. Every minute-tick inside a window drains
   one batch; the first tick of a window seeds a run (guarded so a finished

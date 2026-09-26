@@ -110,6 +110,7 @@ Answers to the questions asked during this discovery pass.
 | Placeholder opponents ("Tournament Opponent", "Varsity Opponent", empty) | Hide |
 | National rank shown | Keep the editorial MaxPreps Top 100. The schedule payloads' computer national rank was offered and declined; it appears only in 8-man payloads (`teamContext.rankingsData` rankingType 0, "National", MaxPreps' 8-man national list, e.g. Florin #1612 in fixtures/schedule-ca-florin.json, and Delta #1696 in its live payload during discovery), never in 11-man payloads |
 | California list layout (asked 2026-09-26 with mockups of the real 2026-10-30 slate) | Top 10 by average as full cards, then compact two-line rows; one flat list sorted by average (section chips filter, no section headers); every row rendered with off-screen rows lazily painted (content-visibility), no "show more" |
+| Friday sweep window (approved 2026-09-26) | FRI 12-13 UTC (Friday 5-6 AM PDT, 4-5 AM PST), moved from FRI 3-4 UTC per the G Phase 3 cron review; ships with the Phase 7 deploy |
 | Smaller F options (2026-09-26) | Yes: a local-kickoff hint on national cards, and a copy-game-line button for Instagram posts. No: stacked both-tab counts on date chips (counts follow the active tab), the national-tab explainer line |
 
 ## Headline numbers
@@ -698,7 +699,7 @@ already handle that overlap.
 |---|---|---|---|---|
 | MON 3-4 (Sun night ET) | 1,872 | about 1,535 (1,690 in November) | about 10 (7 fetch ticks plus about 3 phase boundaries) | about 110 |
 | THU 11-12 (Thu about 7am ET, 4am PT; 9-10 before 868d569) | 1,872 | same | same | about 110 |
-| FRI 3-4 (Thu 11pm ET) | 1,872 | same | same | about 110 |
+| FRI 12-13 (Fri about 8am ET, 5am PT; 3-4 UTC, Thu 11pm ET, until the Phase 7 deploy) | 1,872 | same | same | about 110 |
 | Daily 14-15 | 21 to 1,608 | near 0 to about 1,070; worst case about 1,270 if the skip rules are ever disabled | at most 6 | about 114 |
 
 Every window drains with more than 100 ticks to spare, and none needs a batch
@@ -944,10 +945,10 @@ about 25 on Saturday)**
 Every remote step is gated: nothing is deployed, migrated, or written remotely
 without explicit approval, and remote D1 changes are shown as exact SQL with a
 SELECT preview first. The decisions are captured above (the F layout
-choices were settled on 2026-09-26 from local mockups). Two items are still
-open, and neither changes without approval: the Friday sweep, which the
-Phase 3 cron review (item 10) recommends moving from FRI 3-4 UTC to FRI
-12-13 UTC, and the H.1 playoff follow-ups.
+choices were settled on 2026-09-26 from local mockups). The Friday sweep
+move the Phase 3 cron review (item 10) recommended, FRI 3-4 UTC to FRI
+12-13 UTC, was approved on 2026-09-26 and ships with the Phase 7 deploy.
+The H.1 playoff follow-ups are still open.
 
 **Phase 1: parsers and config (pure code, fixture-tested, no behavior
 change).**
@@ -1290,14 +1291,18 @@ Findings:
 
 Recommendation: **move the Friday sweep from FRI 3-4 UTC to FRI 12-13 UTC**
 (Friday 5-6 AM PDT, 4-5 AM PST, 8-9 AM EDT). Keep MON 3-4, THU 11-12 and
-the daily 14-15 windows as they are.
+the daily 14-15 windows as they are. **Approved 2026-09-26; ships with the
+Phase 7 deploy** (wrangler.jsonc, the README and this report changed
+together).
 
 - The Friday slate then reflects every change up to Friday morning, instead
   of up to Thursday evening, and any Thursday publish up to Friday 12:00 UTC.
 - The sweep finishes about 2 hours before the Friday patch, so with Phase
-  6's skip that patch drops from about 760 to 1,070 pages to about 10. That
-  saves roughly 1,000 requests a week in a full week, and the data is
-  fresher. Thursday games keep their Friday 14 UTC record refresh only if
+  6's skip that patch drops from about 760 to 1,070 pages to about 40 to
+  125 (about 100 on the 2026-10-02 slate, per the Phase 7 rehearsal's dry
+  run; this line first said about 10). Most of the remainder is Thursday
+  games' teams, refetched on purpose (next point). That saves about 700
+  to 970 requests a week, and the data is fresher. Thursday games keep their Friday 14 UTC record refresh only if
   Phase 6's record-skip threshold is the later of kickoff plus 6 hours and
   13:00 UTC the next day (Phase 6 now says so); with plain kickoff plus 6
   hours, the 12 UTC sweep would count as their last refresh.
@@ -1454,8 +1459,8 @@ Phase 5 as built (2026-09-26), per the layout decisions above:
   `julianday()` on both sides (`kickoff_est` carries an ET offset). The
   13:00 UTC floor covers a T00:00:00 kickoff (time not set, where a
   game-morning fetch would otherwise count as post-game), and keeps a
-  sweep that lands a few hours after a night game (the proposed FRI 12 UTC
-  one) from counting as the last record refresh.
+  sweep that lands a few hours after a night game (the FRI 12 UTC one)
+  from counting as the last record refresh.
 - Seed the record window and explicit dates from displayed games, both
   sides, with no per-team `tracked_run` test: enriched out-of-state
   opponents are never tracked.
@@ -1482,8 +1487,8 @@ Phase 5 as built (2026-09-26), per the layout decisions above:
   day-fraction arithmetic). An unparseable kickoff never counts as
   refreshed.
 - 6-hour skip: look-ahead rows only. Record rows ignore it, so a sweep that
-  lands between a night game and 13:00 UTC (the proposed FRI 12 UTC one)
-  does not suppress the next record refresh. It counts from the serving
+  lands between a night game and 13:00 UTC (the FRI 12 UTC one) does not
+  suppress the next record refresh. It counts from the serving
   run's start, and only stamps inside its started_at to finished_at. It
   turns off when any patch started between PATCH_TIMEOUT_MS plus one tick
   before that run and its finish: such a patch stamped inside the window,
@@ -1567,10 +1572,93 @@ Phase 5 as built (2026-09-26), per the layout decisions above:
    against the scoreboard calendar times 0.934), then watch the first
    MON 3-4 UTC (Sunday night), THU 11-12 UTC (Thursday morning, after
    MaxPreps' Thursday rankings publish), the Friday window (FRI 12-13 UTC,
-   Friday 5 AM PDT / 4 AM PST, if the item 10 move is approved; otherwise
-   FRI 3-4 UTC, Thursday night) and daily 14-15 UTC windows. For the first
+   Friday 5 AM PDT / 4 AM PST, moved from FRI 3-4 UTC and approved
+   2026-09-26) and daily 14-15 UTC windows. For the first
    THU 11-12 UTC run, confirm its notes read "CA list updated" with that
    Thursday's date; an earlier date means it read the previous publish.
+
+**Phase 7 rehearsal (2026-09-26, approved; local only).**
+
+- Setup: a local D1 rebuilt from production's 2026-09-25 export (68 runs,
+  7,845 teams, 18,195 games of which 12,962 live, 706 queue rows; serving
+  run 67), then migration 0003 applied to it exactly as it will run
+  remotely: 19 statements, about 2.5 s including wrangler startup, data
+  fingerprints identical before and after, every new column NULL. Before
+  the first pivot run the new API answered "waiting for the first
+  California-first sweep", the notice Option B's deploy shows.
+- Run 69, driven through /admin/run under `wrangler dev` against live
+  MaxPreps (from this machine, so it does not test the production Fetcher
+  DO's egress): 11 ticks, 107 s back to back, 1,580 requests (1 buildId,
+  105 ranking pages including 6 rating pages, 4 national pages, 1,406
+  schedules, 64 enrichment fetches), 0 failures, 0 retries, 0 403 or 429.
+- Matched the report: 1,406 tracked (1,052 CA list, the NIAA four
+  Truckee, Needles, North Tahoe and South Tahoe, and the 350 pool); pool cut
+  66.02 (Northshore, LA #13); TX, FL and GA pool depth 46, 39 and 36; 1,406
+  schedules; CA list stamp 2026-09-24T09:16:39; 25 out-of-state opponents
+  enriched ("typically about 25"), all 25 ending with a rating.
+- Explained deviations:
+  - 103 stage-1 ranking pages, not 102: the adaptive round also fetched OH
+    page 2. It compares each list's last row with a provisional cut, a
+    lower bound (64.52 before any page 2 loads), and OH #25 sat 0.01 above
+    it. One request, no extra tick; sweeps will flip between 102 and 103.
+    In November expect 108 pages (IL, NC and PA page 2 as well) and about
+    1,665 to 1,669 requests, under B.2's 1,690.
+  - 64 enrichment fetches = 25 out-of-state opponents plus 39 crossover
+    checks, a one-time whole-season backlog (37 confirmed 8-man; Central
+    of Fresno and Maricopa are not, so their games stay). The first
+    production run pays it again, since the stamps exist only locally.
+    That is why 1,580 requests exceed 1,514 to 1,564; without it, 1,541.
+  - 11 ticks, not about 10: the CA and NV tail pages queue only after page
+    1 reports totalCount. A sweep with nothing to enrich takes 9.
+  - Out-of-state enrichment does not reach near zero in October: weekly
+    re-enrichment, mostly the NIAA four's Nevada league opponents, runs
+    about 19 opponents plus 5 rating pages on Oct 8, falling to about 3
+    plus 1 by Nov 5, all on one weekly sweep.
+- The board, Sep 25 to Oct 30 Fridays: 319, 379, 397, 422, 429, 418
+  California games plus 20 national each. Season figures from the same
+  data: peak Friday Aug 28 at 439 (B.3 expected Oct 23 at about 435; Oct 23
+  has 429); Aug 21 266 (about 256); Thursday mean 53.6 (40 to 51); Saturday
+  mean 18.4 (19 to 24); 113 out-of-state California games (2.2%) plus 34
+  involving the NIAA four, 147 in all (B.4 said 100 to 110; the CA
+  scoreboard it sampled omits the NIAA four); 86 distinct out-of-state
+  opponents (80 to 90). National lists: every Friday exactly 20;
+  Thursdays and Saturdays 0 to 7 (Thursday Oct 22 shows 0, where C.4 says
+  1 to 7).
+- The transition: teams +764 (E.4 about +700: 662 CA schools, 49 new
+  opponents, 53 rows seen only on rankings lists); D1 about +3 MB packed
+  (E.4 +2.1 MB). 38 previously tracked teams still appear on the new board
+  (59 California games); their past-date records can lag, as step 3 notes.
+- Patch dry runs (PATCH_CANDIDATES_SQL on the rehearsal DB, no fetching):
+  the first daily patch after the first run (a Saturday, over 6 hours
+  later, Friday records not yet refreshed) seeds 730 teams (E.3 Saturday
+  720 to 960). A Thursday 14 UTC patch 3 hours after a sweep seeds 1 to 8,
+  confirming "near zero"; the residual is structural (an unlisted CA
+  opponent no sweep refetches, and enriched out-of-state opponents on
+  their 6-day cadence), not only new or failed teams. A Friday 14 UTC
+  patch 2 hours after the FRI 12 UTC sweep seeds about 100 (see the cron
+  review correction above).
+- Source data the board serves faithfully (MaxPreps keeps these contests
+  live): 3 same-team, same-date doubles on the California list (Arroyo,
+  Oct 16, including a leftover Mark Keppel game; Muir, Oct 30, at Layton
+  Christian and a neutral game against Pasadena; Grant, Aug 28), a
+  duplicated Highlands at Woodland Christian league game, and a few 7:00
+  AM kickoffs that look like AM/PM entry errors. Also 684 avg_score values
+  carry floating-point residue, which reorders 8 tied pairs.
+- Rollback hazard found: the deployed pre-pivot engine adopts any active
+  run and times runs out only after 24 hours. Rolled back while the first
+  pivot run is still active, the next pre-pivot full tick within 24 hours
+  (the THU 11 UTC cron after a Wednesday deploy, or any manual full-mode
+  /admin/run) would finalize it with no tracked teams and empty the
+  restored board. A Tuesday 16 UTC deploy is safe from the cron path (THU
+  11 UTC is 43 hours later), and the abort steps close the orphan run
+  explicitly anyway. Cron triggers are not part of Worker versions, so
+  `wrangler rollback` keeps the FRI 12-13 trigger (the old code runs it as
+  an ordinary full sweep); restoring FRI 3-4 takes `wrangler triggers
+  deploy`.
+- No cron advances a run at the 16 UTC deploy slot, so the first
+  production run is driven by /admin/run, paced about one call a minute
+  like cron (the rehearsal's back-to-back calls sustained about 15 req/s
+  for 90 s, more than production's cron cadence ever sends).
 
 **Phase 8: docs.**
 

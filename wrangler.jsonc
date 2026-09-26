@@ -10,21 +10,25 @@
     //   MON 3-4 UTC = Sun ~11pm ET, digests the weekend
     //   THU 11-12 UTC = Thu ~7am ET, after MaxPreps' Thursday rankings
     //     publish (with DST margin); schedule freshness before Thursday games
-    //   FRI 3-4 UTC = Thu ~11pm ET, catches Thursday's rankings rerun
+    //   FRI 12-13 UTC = Fri 5-6 AM PDT (4-5 AM PST, ~8am ET): the Friday
+    //     slate's schedules as of Friday morning, and a backstop for a late
+    //     Thursday rankings publish (moved from FRI 3-4 UTC on 2026-09-26,
+    //     report G Phase 3 cron review)
     // plus one daily patch window (routed to patchTick by exact event.cron
     // match against PATCH_CRON in src/engine.ts; keep the two strings
     // identical):
-    //   14-15 UTC daily = ~10am ET, refreshes teams.record for teams that
-    //   played the previous two ET days (after West Coast and Hawaii scores
-    //   post overnight) and runs the look-ahead ghost sweep over board teams
-    //   for the next three ET days. Patch runs never reach status 'done';
+    //   14-15 UTC daily = ~10am ET, refreshes records for the teams in
+    //   displayed games of the previous two ET days (after West Coast and
+    //   Hawaii scores post overnight) and runs the look-ahead ghost sweep
+    //   over displayed games for the next three ET days, skipping what a
+    //   sweep just fetched (report G Phase 6). Patch runs never reach status 'done';
     //   their only games write is stamping hidden_at on contests whose
     //   payload marks them Deleted or Canceled.
     // Cloudflare cron weekdays run 1=Sunday..7=Saturday, NOT standard
     // cron's 0=Sunday: numeric days here fired a day early until 2026-08-12.
     // Named days are unambiguous; keep them. Every tick within a window
     // drains one queue batch; the first tick seeds the run.
-    "crons": ["* 3-4 * * MON", "* 11-12 * * THU", "* 3-4 * * FRI", "* 14-15 * * *"]
+    "crons": ["* 3-4 * * MON", "* 11-12 * * THU", "* 12-13 * * FRI", "* 14-15 * * *"]
   },
   "durable_objects": {
     "bindings": [
