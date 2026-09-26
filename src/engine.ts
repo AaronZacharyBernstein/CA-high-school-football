@@ -37,6 +37,7 @@ import {
   type StateRankRow,
   type TeamContext,
 } from "./scrape";
+import { NATL_ORDER_SQL, natlCut } from "./board";
 import { addDays, todayEt } from "./util";
 
 export interface Env {
@@ -79,12 +80,16 @@ const RUN_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const BREAKER_THRESHOLD = 5;
 const BREAKER_COOLDOWN_MS = 2 * 60 * 60 * 1000;
 
-// Daily record patch runs: a second, lightweight run type that refreshes
-// teams.record for teams that played in the last two ET days. A patch
-// enqueues only those teams' schedule pages and writes only teams.record,
-// teams.schedule_at and updated_at (recordWrite, shared with full runs). Two invariants protect board visibility, which keys on
-// the latest run with status 'done' (api.ts latestDoneRun) and on
-// last_seen_run >= joins:
+// Daily record patch runs: a second, lightweight run type. A patch fetches
+// the schedule pages of the teams in displayed games (both sides, every
+// California game and the national list's top N, plus a margin on
+// look-ahead days): the last two ET days to
+// refresh records, and the next three for the look-ahead ghost sweep (see
+// patchTick for the skip rules). It writes only teams.record,
+// teams.schedule_at and updated_at (recordWrite, shared with full runs),
+// plus the ghost sweep's hidden_at. Two invariants protect board
+// visibility, which keys on the latest run with status 'done' (api.ts
+// serving) and on last_seen_run >= joins:
 //   1. A patch run row must NEVER reach status 'done'. It would become the
 //      board's serving run and every game not re-seen by it would vanish.
 //   2. A patch must NEVER insert games rows or update their scrape-derived
@@ -99,8 +104,9 @@ const BREAKER_COOLDOWN_MS = 2 * 60 * 60 * 1000;
 // patch_failed. tick() and patchTick() each match their own status strings
 // exactly, so the two state machines never adopt each other's runs.
 export const PATCH_CRON = "* 14-15 * * *";
-// A patch is a few hundred pages at most and drains within its two-hour
-// window; anything older is wedged. Kept well under the ~22h gap to the
+// A patch is at most about 1,100 pages (a heavy week's Friday look-ahead,
+// report E.3), about 5 ticks, and drains well within its two-hour window;
+// anything older is wedged. Kept well under the ~22h gap to the
 // next window so a wedged patch is failed before the next seed attempt.
 const PATCH_TIMEOUT_MS = 3 * 60 * 60 * 1000;
 
@@ -485,7 +491,9 @@ async function tripRun(
   const note = `circuit breaker: ${pool.blocked403} x 403, ${pool.blocked429} x 429 in one batch; ` +
     `cron ticks idle for ${BREAKER_COOLDOWN_MS / 3600000}h`;
   await db
-    .prepare("UPDATE runs SET status=?1, finished_at=?2, notes=?3 WHERE run_id=?4 AND status=?5")
+    .prepare(
+      "UPDATE runs SET status=?1, finished_at=?2, notes=COALESCE(notes || '; ', '') || ?3 WHERE run_id=?4 AND status=?5",
+    )
     .bind(live === "active" ? "tripped" : "patch_tripped", new Date().toISOString(), note, run.run_id, live)
     .run();
   console.log(`run ${run.run_id} ${note}`);
@@ -1419,9 +1427,100 @@ interface PatchTeam {
   team_url: string;
 }
 
+// The national list's margin on look-ahead and explicit days: the patch
+// checks the top N plus this many, so a ghost the sweep hides is replaced
+// on the board by a game that was checked too.
+const PATCH_NATL_MARGIN = 10;
+// A look-ahead team is skipped when the serving run fetched its schedule and
+// started within this long: that sweep re-saw the team's contests hours ago,
+// so a fresh fetch would rarely find a new ghost (the risk report E.3
+// accepts). Only the serving (latest done) run counts. A failed or
+// still-active sweep published nothing, so the ghosts it saw may still be on
+// the board.
+const PATCH_SWEPT_MS = 6 * 60 * 60 * 1000;
+
+type PatchKind = "record" | "ahead" | "explicit";
+
+interface PatchCandidate extends PatchTeam {
+  kind: PatchKind;
+  refreshed: number;
+  swept: number;
+}
+
+// One row per side of every displayed game on the requested days, with the
+// two skip flags:
+//   refreshed  the team's schedule_at is at or past the later of kickoff
+//              plus 6 hours and 13:00 UTC the day after the game's
+//              date_local, so its record includes the game. julianday() on
+//              both sides, since kickoff_est carries an ET offset. The
+//              13:00 UTC floor covers a T00:00:00 kickoff (time not set,
+//              where a game-morning fetch would otherwise count) and keeps
+//              a sweep that lands hours after a night game from counting as
+//              the post-game refresh. An unparseable time counts as not
+//              refreshed.
+//   swept      schedule_at falls inside the serving run's started_at to
+//              finished_at (?3, ?4; both NULL when that run started over
+//              PATCH_SWEPT_MS ago, which leaves every flag 0).
+// ?1 is a JSON array of {day, lim, kind}, one entry per distinct day, lim
+// being that day's national cut plus any margin; ?2 is the serving run.
+// The filters and NATL_ORDER_SQL are apiGames' own, so the national top N
+// here is exactly the list the API serves. CROSS JOIN keeps the days
+// outermost, so each day seeks idx_games_ca_date on (is_ca, date_local)
+// instead of walking every game of the season.
+export const PATCH_CANDIDATES_SQL = `
+WITH d AS (
+  SELECT json_extract(value, '$.day') AS day, json_extract(value, '$.lim') AS lim,
+         json_extract(value, '$.kind') AS kind
+  FROM json_each(?1)
+),
+shown AS (
+  SELECT d.kind, g.date_local, g.kickoff_est, g.home_id, g.away_id
+  FROM d CROSS JOIN games g
+  WHERE g.date_local = d.day AND g.is_ca = 1 AND g.last_seen_run >= ?2 AND g.hidden_at IS NULL
+  UNION ALL
+  SELECT kind, date_local, kickoff_est, home_id, away_id FROM (
+    SELECT d.kind, d.lim, g.date_local, g.kickoff_est, g.home_id, g.away_id,
+           ROW_NUMBER() OVER (PARTITION BY g.date_local ORDER BY ${NATL_ORDER_SQL}) AS rn
+    FROM d CROSS JOIN games g
+    JOIN teams th ON th.school_id = g.home_id AND th.natl_pool_run >= ?2
+    JOIN teams ta ON ta.school_id = g.away_id AND ta.natl_pool_run >= ?2
+    WHERE g.date_local = d.day AND g.is_ca = 0 AND g.last_seen_run >= ?2 AND g.hidden_at IS NULL
+  ) WHERE rn <= lim
+)
+SELECT t.school_id, t.team_url, s.kind,
+  COALESCE(julianday(t.schedule_at) >= MAX(julianday(s.kickoff_est, '+6 hours'),
+                                           julianday(s.date_local, '+1 day', '+13 hours')), 0) AS refreshed,
+  COALESCE(t.schedule_at BETWEEN ?3 AND ?4, 0) AS swept
+FROM shown s JOIN teams t ON t.school_id IN (s.home_id, s.away_id)
+WHERE t.team_url IS NOT NULL`;
+
+// A team is fetched when any of its rows needs it: an explicit-date row
+// always (admin patches exist to force fetches), a record row unless the
+// record is already post-game, a look-ahead row unless the serving sweep
+// just fetched it. The counts feed the run's notes.
+function pickPatchTeams(rows: PatchCandidate[]): {
+  teams: PatchTeam[];
+  total: number;
+  swept: number;
+  refreshed: number;
+} {
+  const need = new Map<string, PatchTeam>();
+  const ahead = new Set<string>();
+  const all = new Set<string>();
+  for (const r of rows) {
+    all.add(r.school_id);
+    if (r.kind === "ahead") ahead.add(r.school_id);
+    const needed = r.kind === "explicit" || (r.kind === "record" ? r.refreshed !== 1 : r.swept !== 1);
+    if (needed) need.set(r.school_id, { school_id: r.school_id, team_url: r.team_url });
+  }
+  let swept = 0;
+  for (const id of all) if (!need.has(id) && ahead.has(id)) swept++;
+  return { teams: [...need.values()], total: all.size, swept, refreshed: all.size - need.size - swept };
+}
+
 // Seed a patch run over the given teams' schedule pages; its id comes from
 // claimRunId over the patch statuses (a second patch seeder gets none).
-async function seedPatchRun(env: Env, teams: PatchTeam[]): Promise<RunRow | null> {
+async function seedPatchRun(env: Env, teams: PatchTeam[], note: string): Promise<RunRow | null> {
   const db = env.DB;
   const buildId = await resolveBuildId(env);
   const startedAt = new Date().toISOString();
@@ -1444,7 +1543,10 @@ async function seedPatchRun(env: Env, teams: PatchTeam[]): Promise<RunRow | null
     }
   }
   await runBatch(db, inserts);
-  await db.prepare("UPDATE runs SET status='patch_active' WHERE run_id=?1 AND status='patch_seeding'").bind(runId).run();
+  await db
+    .prepare("UPDATE runs SET status='patch_active', notes=?2 WHERE run_id=?1 AND status='patch_seeding'")
+    .bind(runId, note)
+    .run();
   return {
     run_id: runId,
     started_at: startedAt,
@@ -1457,15 +1559,21 @@ async function seedPatchRun(env: Env, teams: PatchTeam[]): Promise<RunRow | null
 // One patch tick: seed if eligible, drain one batch, finalize when drained.
 // See the PATCH_CRON block comment for the two invariants this path must
 // hold (no games writes beyond the hidden_at ghost sweep, never status
-// 'done'). Default seeding unions two windows: tracked teams that played
-// ET-yesterday or the day before (record refresh) plus both teams of every
-// board-visible game for ET-today through the day after tomorrow (the
-// look-ahead ghost sweep: those teams' payloads reveal contests MaxPreps
-// soft-deleted since the serving run adopted them, up to ~2 days before the
-// next full sweep would). seedDates lets the admin patch explicit days
-// instead, e.g. forcing a same-day ghost check or patching tonight's games
-// before the ET day rolls over; the ghost sweep runs on whatever payloads
-// get fetched either way.
+// 'done'). Default seeding takes both teams of every displayed game
+// (PATCH_CANDIDATES_SQL) in two windows:
+//   records     ET-yesterday and the day before, national top N, skipping
+//               a team whose record was already refreshed after its game;
+//   look-ahead  ET-today through the day after tomorrow, national top N
+//               plus PATCH_NATL_MARGIN, skipping a team the serving sweep
+//               fetched within PATCH_SWEPT_MS. Those payloads reveal
+//               contests MaxPreps soft-deleted since the serving run
+//               adopted them, up to about 2 days before the next full
+//               sweep would.
+// seedDates lets the admin patch explicit days instead (top N plus the
+// margin, no skips), e.g. forcing a same-day ghost check or patching
+// tonight's games before the ET day rolls over. The ghost sweep runs on
+// whatever payloads get fetched either way. The windows stay ET: at 14 UTC
+// the ET and Pacific dates are the same day.
 export async function patchTick(
   env: Env,
   trigger: "cron" | "admin",
@@ -1485,7 +1593,8 @@ export async function patchTick(
     .run();
   await db
     .prepare(
-      "UPDATE runs SET status='patch_failed', notes='patch timed out' WHERE status='patch_active' AND started_at < ?1",
+      `UPDATE runs SET status='patch_failed', notes=COALESCE(notes || '; ', '') || 'patch timed out'
+       WHERE status='patch_active' AND started_at < ?1`,
     )
     .bind(new Date(nowMs - PATCH_TIMEOUT_MS).toISOString())
     .run();
@@ -1494,7 +1603,7 @@ export async function patchTick(
   // write) and, like a raced full run, must never be adopted afterwards.
   await db
     .prepare(
-      `UPDATE runs SET status='patch_failed', notes='superseded by a newer completed run'
+      `UPDATE runs SET status='patch_failed', notes=COALESCE(notes || '; ', '') || 'superseded by a newer completed run'
        WHERE status IN ('patch_seeding','patch_active')
          AND run_id < (SELECT COALESCE(MAX(run_id), 0) FROM runs WHERE status='done')`,
     )
@@ -1526,58 +1635,93 @@ export async function patchTick(
         return { state: "idle", runId: null, note: "recent patch exists; not reseeding" };
       }
     }
-    // Records only exist relative to a served board: patch teams tracked by
-    // the latest done full run (>= matches the board's join; only a full
-    // run's finalize writes tracked_run, so nothing in flight changes this
-    // set) that appear in a board-visible game on the target dates. All of this is decided
-    // with two cheap queries BEFORE any network so empty ticks exit fast.
+    // Records only exist relative to a served board: the patch fetches the
+    // teams of the games the serving (latest done) run displays, both
+    // sides, with no per-team tracked_run test (enriched out-of-state
+    // opponents are never tracked). Only a full run's finalize writes
+    // is_ca, the pool marks and the scores, so nothing in flight changes
+    // this set. It is all decided with a few cheap queries BEFORE any
+    // network, so empty ticks exit fast.
     const base = await db
-      .prepare("SELECT run_id FROM runs WHERE status='done' ORDER BY run_id DESC LIMIT 1")
-      .first<{ run_id: number }>();
+      .prepare(
+        "SELECT run_id, started_at, finished_at, engine FROM runs WHERE status='done' ORDER BY run_id DESC LIMIT 1",
+      )
+      .first<{ run_id: number; started_at: string; finished_at: string | null; engine: string | null }>();
     if (!base) return { state: "idle", runId: null, note: "no completed full run to patch" };
+    // A pre-pivot serving run wrote no is_ca, so it displays nothing this
+    // path can select; patches resume with the first California-first run.
+    if (base.engine !== ENGINE) {
+      return { state: "idle", runId: null, note: "waiting for the first California-first sweep" };
+    }
     const today = todayEt(nowMs);
-    let played: { results: PatchTeam[] };
-    let windowNote: string;
-    if (seedDates) {
-      played = await db
-        .prepare(
-          `SELECT DISTINCT t.school_id, t.team_url FROM games g
-           JOIN teams t ON t.school_id IN (g.home_id, g.away_id)
-           WHERE g.date_local IN (?1, ?2) AND g.last_seen_run >= ?3
-             AND t.tracked_run >= ?3 AND t.team_url IS NOT NULL`,
+    const days: { day: string; lim: number; kind: PatchKind }[] = seedDates
+      ? [...new Set(seedDates)].map((day) => ({ day, lim: natlCut(day) + PATCH_NATL_MARGIN, kind: "explicit" }))
+      : [
+          ...[addDays(today, -1), addDays(today, -2)].map((day) => ({
+            day,
+            lim: natlCut(day),
+            kind: "record" as const,
+          })),
+          ...[today, addDays(today, 1), addDays(today, 2)].map((day) => ({
+            day,
+            lim: natlCut(day) + PATCH_NATL_MARGIN,
+            kind: "ahead" as const,
+          })),
+        ];
+    const windowNote = days.map((d) => d.day).join(" or ");
+    let sweptRecently = !!base.finished_at && nowMs - Date.parse(base.started_at) < PATCH_SWEPT_MS;
+    if (sweptRecently) {
+      // A patch that ran while the serving run was active stamped
+      // schedule_at inside its window, and those stamps are not the serving
+      // run's fetches (a cron schedule never overlaps the two; admin runs
+      // can). Bounded on the patch's start: a patch writes nothing after
+      // PATCH_TIMEOUT_MS plus one tick, and failed patch rows keep no
+      // finished_at.
+      const overlap = await db
+        .prepare("SELECT 1 AS x FROM runs WHERE status LIKE 'patch%' AND started_at > ?1 AND started_at <= ?2 LIMIT 1")
+        .bind(
+          new Date(Date.parse(base.started_at) - PATCH_TIMEOUT_MS - FETCH_BUDGET_MS - STALE_WORKING_MS).toISOString(),
+          base.finished_at,
         )
-        .bind(seedDates[0], seedDates[1] ?? seedDates[0], base.run_id)
-        .all<PatchTeam>();
-      windowNote = seedDates.join(" or ");
-    } else {
-      // Both windows in one UNION (which dedupes): the record window keeps
-      // the explicit-dates semantics above (one tracked side is enough);
-      // the look-ahead window takes both teams of every not-yet-hidden
-      // board-visible game, and board-visible means BOTH sides tracked.
-      const record = [addDays(today, -1), addDays(today, -2)];
-      const ahead = [today, addDays(today, 1), addDays(today, 2)];
-      played = await db
+        .first();
+      if (overlap) sweptRecently = false;
+    }
+    const candidates = await db
+      .prepare(PATCH_CANDIDATES_SQL)
+      .bind(
+        JSON.stringify(days),
+        base.run_id,
+        sweptRecently ? base.started_at : null,
+        sweptRecently ? base.finished_at : null,
+      )
+      .all<PatchCandidate>();
+    const pick = pickPatchTeams(candidates.results);
+    if (pick.total === 0) {
+      return { state: "idle", runId: null, note: `no displayed games on ${windowNote}` };
+    }
+    const seedNote = seedDates
+      ? `${pick.teams.length} teams on ${windowNote}, explicit dates (no skips)`
+      : `${pick.teams.length} of ${pick.total} teams; skipped ${pick.swept} fetched by run ${base.run_id} ` +
+        `within 6h and ${pick.refreshed} refreshed after their games`;
+    if (pick.teams.length === 0) {
+      // Every displayed team is fresh. Record that as a finished patch with
+      // no pages (never 'done': invariant 1), so the cron guard below
+      // idles the rest of the window instead of re-running this query each
+      // minute, and the skip counts land in the run's notes.
+      const note = `record patch; nothing to fetch on ${windowNote}: ${seedNote}`;
+      const skipped = await db
         .prepare(
-          `SELECT t.school_id, t.team_url FROM games g
-           JOIN teams t ON t.school_id IN (g.home_id, g.away_id)
-           WHERE g.date_local IN (?1, ?2) AND g.last_seen_run >= ?6
-             AND t.tracked_run >= ?6 AND t.team_url IS NOT NULL
-           UNION
-           SELECT t.school_id, t.team_url FROM games g
-           JOIN teams th ON th.school_id = g.home_id AND th.tracked_run >= ?6
-           JOIN teams ta ON ta.school_id = g.away_id AND ta.tracked_run >= ?6
-           JOIN teams t ON t.school_id IN (g.home_id, g.away_id)
-           WHERE g.date_local IN (?3, ?4, ?5) AND g.last_seen_run >= ?6
-             AND g.hidden_at IS NULL AND t.team_url IS NOT NULL`,
+          `INSERT INTO runs (run_id, started_at, finished_at, status, pages, notes, engine)
+           SELECT (SELECT COALESCE(MAX(run_id), 0) + 1 FROM runs), ?1, ?1, 'patch_done', 0, ?2, ?3
+           WHERE NOT EXISTS (SELECT 1 FROM runs WHERE status IN ('patch_seeding', 'patch_active'))
+           RETURNING run_id`,
         )
-        .bind(record[0], record[1], ahead[0], ahead[1], ahead[2], base.run_id)
-        .all<PatchTeam>();
-      windowNote = [...record, ...ahead].join(" or ");
+        .bind(nowIso, note, ENGINE)
+        .first<{ run_id: number }>();
+      if (!skipped) return { state: "idle", runId: null, note: "lost seed race" };
+      return { state: "done", runId: skipped.run_id, processed: 0, note };
     }
-    if (played.results.length === 0) {
-      return { state: "idle", runId: null, note: `no tracked teams played on ${windowNote}` };
-    }
-    run = await seedPatchRun(env, played.results);
+    run = await seedPatchRun(env, pick.teams, seedNote);
     if (!run) return { state: "idle", runId: null, note: "lost seed race" };
     seeded = true;
   }
@@ -1704,10 +1848,10 @@ export async function patchTick(
       .prepare(
         `UPDATE runs SET status='patch_done', finished_at=?1,
            pages=(SELECT COUNT(*) FROM scrape_queue WHERE run_id=?2 AND status='done'),
-           notes=?3
+           notes='record patch; ' || COALESCE(notes || '; ', '') || ?3
          WHERE run_id=?2 AND status='patch_active'`,
       )
-      .bind(new Date().toISOString(), run.run_id, `record patch; failed items: ${failedCount?.n ?? 0}`)
+      .bind(new Date().toISOString(), run.run_id, `failed items: ${failedCount?.n ?? 0}`)
       .run();
     finalized = true;
   }

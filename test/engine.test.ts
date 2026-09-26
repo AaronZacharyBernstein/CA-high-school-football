@@ -15,7 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SERVING_SQL, apiDates, apiGames, venueTzOf } from "../src/api";
-import { LIMITS, PATCH_CRON, patchTick, tick, type Env } from "../src/engine";
+import { LIMITS, PATCH_CANDIDATES_SQL, PATCH_CRON, patchTick, tick, type Env } from "../src/engine";
 import worker from "../src/index";
 import { BUILD_ID_SOURCE_URL, ORIGIN, scheduleUrl } from "../src/scrape";
 import { addDays, todayEt } from "../src/util";
@@ -241,7 +241,7 @@ function seedBase(dates?: { d1: string; d2: string }): Fixture {
   );
   for (const id of [...PATCHED, "idle1"]) insTeam.run(id, `Team ${id}`, teamUrl(id), 1, OLD_ISO);
   // The tracked Georgia teams form run 1's national pool, so run 1's games
-  // (is_ca = 0) are the national list the read API serves.
+  // (is_ca = 0, all but g3) are the national list the read API serves.
   db.prepare("UPDATE teams SET natl_pool_run = tracked_run WHERE tracked_run IS NOT NULL").run();
   db.prepare(
     "INSERT INTO teams (school_id, name, team_url, tracked_run, updated_at) VALUES ('ut1', 'Team ut1', ?, NULL, ?)",
@@ -254,8 +254,11 @@ function seedBase(dates?: { d1: string; d2: string }): Fixture {
   const kick = (d: string) => [`${d}T19:30:00`, `${d}T19:30:00-04:00`];
   insGame.run("g1", d1, ...kick(d1), "ng1", "gr1");
   insGame.run("g2", d2, ...kick(d2), "la1", "sg1");
-  // Tracked kx1 seeds even though its opponent is untracked; ut1 must not.
+  // g3 is a California game against untracked ut1: both sides seed, since
+  // the patch has no per-team tracked_run test (enriched out-of-state
+  // opponents are never tracked).
   insGame.run("g3", d1, ...kick(d1), "ut1", "kx1");
+  db.prepare("UPDATE games SET is_ca = 1 WHERE contest_id = 'g3'").run();
   // idle1's only game sits outside the window, so idle1 must not seed.
   insGame.run("g4", addDays(d2, -10), ...kick(addDays(d2, -10)), "idle1", "kx1");
   return { db, d1, d2 };
@@ -265,9 +268,10 @@ function seedBase(dates?: { d1: string; d2: string }): Fixture {
 // contest against brand9, a school that does not exist in teams (so any
 // teamsSeen insert regression materializes as a new row), and la1's
 // re-lists g2 with a shifted kickoff: a compliant patch ignores all of it.
-// kx1's page has no parseable record.
+// kx1's page has no parseable record; untracked ut1's has one.
 function baseSchedules(f: Fixture): Record<string, RouteResult> {
   return {
+    [schedUrl("ut1")]: schedulePayload("2-0"),
     [schedUrl("ng1")]: schedulePayload("1-0", [contestTuple("gNEW", "brand9", "ng1", `${f.d1}T21:00:00`)]),
     [schedUrl("gr1")]: schedulePayload("0-1"),
     [schedUrl("la1")]: schedulePayload("1-0", [contestTuple("g2", "la1", "sg1", `${f.d2}T20:45:00`)]),
@@ -299,7 +303,7 @@ describe("patch run lifecycle", () => {
     const report = await patchTick(env, "admin");
     expect(report.state).toBe("done");
     expect(report.runId).toBe(2);
-    expect(report.processed).toBe(5);
+    expect(report.processed).toBe(6);
 
     // Regression: the patch finalize status is patch_done, never done.
     const patchRun = run(f.db, 2);
@@ -316,8 +320,10 @@ describe("patch run lifecycle", () => {
       expect(t.record).toBe(rec);
       expect(String(t.updated_at) > OLD_ISO).toBe(true);
     }
-    // No harvestable record: kx1 completes without a write.
+    // No harvestable record: kx1 completes without a write. Untracked ut1
+    // gets its record like any displayed team.
     expect(team(f.db, "kx1").record).toBe("0-0");
+    expect(team(f.db, "ut1").record).toBe("2-0");
     // Outside the window: untouched.
     expect(team(f.db, "idle1").record).toBe("0-0");
     expect(team(f.db, "idle1").updated_at).toBe(OLD_ISO);
@@ -345,11 +351,11 @@ describe("patch run lifecycle", () => {
     expect(ng1.rating).toBe(50);
     expect(ng1.tracked_run).toBe(1);
 
-    // The queue held exactly the five patched teams, all settled done.
+    // The queue held exactly the six patched teams, all settled done.
     const q = f.db
       .prepare("SELECT kind, status, COUNT(*) AS n FROM scrape_queue WHERE run_id=2 GROUP BY kind, status")
       .all() as { kind: string; status: string; n: number }[];
-    expect(q).toEqual([{ kind: "patch", status: "done", n: 5 }]);
+    expect(q).toEqual([{ kind: "patch", status: "done", n: 6 }]);
   });
 
   it("keeps the read API on the last done full run (latestDoneRunId ignores patch runs)", async () => {
@@ -360,7 +366,7 @@ describe("patch run lifecycle", () => {
     const games = await bodyOf(await apiGames(env, f.d1, "natl"));
     expect(games.runId).toBe(1);
     const gameRows = games.games as { home: { record: string }; away: { record: string } }[];
-    expect(gameRows).toHaveLength(1); // g1 only: g3 has an untracked side
+    expect(gameRows).toHaveLength(1); // g1 only: g3 is a California game
     expect(gameRows[0].home.record).toBe("1-0");
     expect(gameRows[0].away.record).toBe("0-1");
 
@@ -374,21 +380,21 @@ describe("patch run lifecycle", () => {
     const env = makeEnv(f.db, makeRoutes(baseSchedules(f)));
     const report = await patchTick(env, "admin", ["2026-09-04"]);
     expect(report.state).toBe("done");
-    // Only the d1 games seed: ng1, gr1, kx1.
+    // Only the d1 games seed: ng1, gr1, and g3's kx1 and ut1.
     const seeded = f.db
       .prepare("SELECT COUNT(*) AS n FROM scrape_queue WHERE run_id=2 AND kind='patch'")
       .get() as { n: number };
-    expect(seeded.n).toBe(3);
+    expect(seeded.n).toBe(4);
     expect(team(f.db, "ng1").record).toBe("1-0");
     expect(team(f.db, "la1").record).toBe("0-0");
   });
 
-  it("creates nothing when no tracked team played in the window", async () => {
+  it("creates nothing when no displayed game falls in the window", async () => {
     const f = seedBase({ d1: "2026-09-04", d2: "2026-09-03" });
     const env = makeEnv(f.db, makeRoutes(baseSchedules(f)));
     const report = await patchTick(env, "admin", ["2001-01-01"]);
     expect(report.state).toBe("idle");
-    expect(report.note).toContain("no tracked teams played");
+    expect(report.note).toBe("no displayed games on 2001-01-01");
     const runs = f.db.prepare("SELECT COUNT(*) AS n FROM runs").get() as { n: number };
     expect(runs.n).toBe(1);
     const queue = f.db.prepare("SELECT COUNT(*) AS n FROM scrape_queue").get() as { n: number };
@@ -664,8 +670,8 @@ describe("ghost sweep (hidden_at)", () => {
     // qualifies through BOTH union arms and must still seed exactly once;
     // lk1 can only arrive through the look-ahead arm.
     insGame.run("gGhost", tomorrow, ...kick(tomorrow), "ng1", "lk1", null);
-    // gHalf: one side untracked, so it is not board-visible and must not
-    // seed lk2 (whose only game this is).
+    // gHalf: one side outside the pool and not a California game, so it is
+    // on neither list and must not seed lk2 (whose only game this is).
     insGame.run("gHalf", tomorrow, ...kick(tomorrow), "ut1", "lk2", null);
     // gHid: already hidden, so it is off the board and must not seed lk3
     // or lk4 (whose only game this is).
@@ -685,14 +691,15 @@ describe("ghost sweep (hidden_at)", () => {
     expect(report.state).toBe("done");
     expect(report.hidden).toBe(1);
 
-    // Exactly the union, deduped: the five record-window teams plus lk1.
-    // ng1 once despite qualifying via both arms; nothing for the untracked-
-    // side game, the already-hidden game, or the out-of-window idle1.
+    // Exactly the union, deduped: the six record-window teams plus lk1.
+    // ng1 once despite qualifying via both arms; nothing for the game with
+    // a side outside the pool (on neither list), the already-hidden game,
+    // or the out-of-window idle1.
     const seeded = f.db
       .prepare("SELECT url, COUNT(*) AS n FROM scrape_queue WHERE run_id=2 AND kind='patch' GROUP BY url")
       .all() as { url: string; n: number }[];
     expect(new Set(seeded.map((r) => r.url))).toEqual(
-      new Set(["ng1", "gr1", "la1", "sg1", "kx1", "lk1"].map((id) => schedUrl(id))),
+      new Set(["ng1", "gr1", "la1", "sg1", "kx1", "ut1", "lk1"].map((id) => schedUrl(id))),
     );
     expect(seeded.every((r) => r.n === 1)).toBe(true);
 
@@ -728,17 +735,25 @@ describe("ghost sweep (hidden_at)", () => {
         "INSERT INTO runs (run_id, started_at, status, build_id, engine) VALUES (2, ?, 'active', ?, 'ca-first')",
       )
       .run(new Date().toISOString(), BID);
+    // Two pool teams with no other game, so gAhead seeds them only if the
+    // patch selects gAhead itself.
+    for (const id of ["fl1", "fl2"]) {
+      f.db
+        .prepare("INSERT INTO teams (school_id, name, team_url, tracked_run, natl_pool_run, updated_at) VALUES (?, ?, ?, 1, 1, ?)")
+        .run(id, `Team ${id}`, teamUrl(id), OLD_ISO);
+    }
     f.db
       .prepare(
         `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral,
                             venue_city, venue_state, box_url, status, matchup_score, is_ca, last_seen_run)
-         VALUES ('gAhead', ?, ?, ?, 'ng1', 'gr1', 0, 'City', 'GA', NULL, 'Pregame', 50.0, 0, 2)`,
+         VALUES ('gAhead', ?, ?, ?, 'fl1', 'fl2', 0, 'City', 'GA', NULL, 'Pregame', 50.0, 0, 2)`,
       )
       .run(today, `${today}T19:30:00`, `${today}T19:30:00-04:00`);
     const schedules = baseSchedules(f);
-    schedules[schedUrl("ng1")] = schedulePayload("1-0", [
-      deadContestTuple("gAhead", "ng1", "gr1", `${today}T19:30:00`),
+    schedules[schedUrl("fl1")] = schedulePayload("1-0", [
+      deadContestTuple("gAhead", "fl1", "fl2", `${today}T19:30:00`),
     ]);
+    schedules[schedUrl("fl2")] = schedulePayload("0-1");
     const env = makeEnv(f.db, makeRoutes(schedules));
 
     const before = await bodyOf(await apiGames(env, today, "natl"));
@@ -751,6 +766,10 @@ describe("ghost sweep (hidden_at)", () => {
     const after = await bodyOf(await apiGames(env, today, "natl"));
     expect(after.games).toEqual([]);
     expect(run(f.db, 2)?.status).toBe("active");
+    const queued = f.db
+      .prepare("SELECT json_extract(payload, '$.schoolId') AS id FROM scrape_queue WHERE run_id=3 AND kind='patch'")
+      .all() as { id: string }[];
+    expect(queued.map((q) => q.id)).toEqual(expect.arrayContaining(["fl1", "fl2"]));
   });
 
   it("never un-hides: alive re-listings and repeat deletions both keep the existing stamp", async () => {
@@ -1505,7 +1524,8 @@ describe("California-first full run", () => {
     // Nothing a finalize writes happened: the board and its ranks stand.
     const done = f.db.prepare("SELECT MAX(run_id) AS id FROM runs WHERE status='done'").get() as { id: number };
     expect(done.id).toBe(1);
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM games WHERE is_ca = 1").get()).toEqual({ n: 0 });
+    // Only the fixture's own California game (g3) carries is_ca.
+    expect(f.db.prepare("SELECT contest_id FROM games WHERE is_ca = 1").all()).toEqual([{ contest_id: "g3" }]);
     expect(team(f.db, "sg1").natl_rank).toBe(9);
     expect((f.db.prepare("SELECT matchup_score FROM games WHERE contest_id='g1'").get() as { matchup_score: number }).matchup_score).toBe(50);
   });
@@ -1634,7 +1654,8 @@ describe("California-first full run", () => {
     expect(run(f.db, 2)!.notes).toContain("finalize guard: 2 of 54 schedules failed");
     // Nothing was published.
     expect(worldTeams(f.db, "tracked_run")).toBe(0);
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM games WHERE is_ca = 1").get()).toEqual({ n: 0 });
+    // Only the fixture's own California game (g3) carries is_ca.
+    expect(f.db.prepare("SELECT contest_id FROM games WHERE is_ca = 1").all()).toEqual([{ contest_id: "g3" }]);
   });
 
   it("publishes when the failed share is within the allowance", async () => {
@@ -1985,7 +2006,7 @@ describe("California-first full run", () => {
       }),
     });
     const schedules: Record<string, RouteResult> = {};
-    for (const id of PATCHED) schedules[schedUrl(id)] = ctxPayload(id, "7-7");
+    for (const id of [...PATCHED, "ut1"]) schedules[schedUrl(id)] = ctxPayload(id, "7-7");
     const strip = (rows: Record<string, unknown>[]) =>
       rows.map(({ record: _r, schedule_at: _s, updated_at: _u, ...rest }) => rest);
     const before = strip(f.db.prepare("SELECT * FROM teams ORDER BY school_id").all() as Record<string, unknown>[]);
@@ -2749,6 +2770,468 @@ describe("circuit breaker on 403 and 429", () => {
     expect(team(f.db, "ng1").record).toBe("0-0");
     expect((await tick(env, "cron")).note).toContain("cooling down");
     expect((await patchTick(env, "cron")).note).toContain("cooling down");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 6 patch seeding (report G Phase 6): the patch fetches the teams of
+// displayed games only, both sides, with the API's own national cut, and
+// skips look-ahead teams the serving sweep just fetched and record teams
+// already refreshed after their games. Admin dates skip nothing.
+
+describe("patch seeding from displayed games (Phase 6)", () => {
+  // FIXED_NOW is Wednesday 2026-08-12 16:00 UTC, 12:00 EDT: records for Tue
+  // 08-11 and Mon 08-10, look-ahead for Wed 08-12, Thu 08-13 and Fri 08-14.
+  const TUE = "2026-08-11";
+  const MON = "2026-08-10";
+  const WED = "2026-08-12";
+  const THU = "2026-08-13";
+  const FRI = "2026-08-14";
+  const at = (iso: string) => new Date(iso).toISOString();
+
+  interface TeamOpts {
+    pool?: boolean;
+    tracked?: boolean;
+    scheduleAt?: string | null;
+    noUrl?: boolean;
+  }
+  interface GameOpts {
+    ca?: boolean;
+    score?: number | null;
+    hidden?: boolean;
+    kickoffEt?: string;
+    lastSeen?: number | null;
+  }
+
+  // Run 1 is the serving run; by default it started 8h ago, outside the 6h
+  // sweep window, so only the record rule can skip.
+  function patchWorld(run1: { started?: string; finished?: string; engine?: string | null } = {}) {
+    const db = new DatabaseSync(":memory:");
+    db.exec(MIGRATION);
+    db.prepare(
+      `INSERT INTO runs (run_id, started_at, finished_at, status, build_id, engine)
+       VALUES (1, ?, ?, 'done', 'bid-old', ?)`,
+    ).run(run1.started ?? hoursAgo(8), run1.finished ?? hoursAgo(7), run1.engine === undefined ? "ca-first" : run1.engine);
+    const insTeam = db.prepare(
+      `INSERT OR IGNORE INTO teams (school_id, name, team_url, tracked_run, natl_pool_run, schedule_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const insGame = db.prepare(
+      `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral,
+                          venue_city, venue_state, box_url, status, matchup_score, is_ca, last_seen_run, hidden_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, 'City', 'CA', NULL, 'Pregame', ?, ?, ?, ?)`,
+    );
+    const team = (id: string, o: TeamOpts = {}) => {
+      insTeam.run(
+        id,
+        `Team ${id}`,
+        o.noUrl ? null : teamUrl(id),
+        o.tracked || o.pool ? 1 : null,
+        o.pool ? 1 : null,
+        o.scheduleAt ?? null,
+        OLD_ISO,
+      );
+    };
+    const game = (id: string, date: string, home: string, away: string, o: GameOpts = {}) => {
+      insGame.run(
+        id,
+        date,
+        `${date}T19:30:00`,
+        o.kickoffEt ?? `${date}T19:30:00-04:00`,
+        home,
+        away,
+        o.score === undefined ? null : o.score,
+        o.ca ? 1 : 0,
+        o.lastSeen === undefined ? 1 : o.lastSeen,
+        o.hidden ? OLD_ISO : null,
+      );
+    };
+    return {
+      db,
+      team,
+      game,
+      // A national game between two fresh pool teams, <id>h and <id>a.
+      natl(id: string, date: string, score: number | null, o: GameOpts = {}) {
+        team(`${id}h`, { pool: true });
+        team(`${id}a`, { pool: true });
+        game(id, date, `${id}h`, `${id}a`, { score, ...o });
+      },
+      // A California game: a tracked home side and an untracked,
+      // out-of-pool visitor (as enriched opponents are).
+      ca(id: string, date: string, o: GameOpts & { home?: TeamOpts; away?: TeamOpts } = {}) {
+        team(`${id}h`, { tracked: true, ...o.home });
+        team(`${id}a`, { ...o.away });
+        game(id, date, `${id}h`, `${id}a`, { ca: true, ...o });
+      },
+    };
+  }
+
+  // Every schedule page answers with a record; everything else as usual.
+  const routes: Routes = (url) =>
+    url.includes(`/_next/data/${BID}/`) && url.endsWith("/schedule/.json")
+      ? schedulePayload("1-0")
+      : makeRoutes({})(url);
+
+  const seededIds = (db: DatabaseSync) =>
+    new Set(
+      (
+        db
+          .prepare("SELECT json_extract(payload, '$.schoolId') AS id FROM scrape_queue WHERE kind='patch'")
+          .all() as { id: string }[]
+      ).map((r) => r.id),
+    );
+  const sides = (...games: string[]) => games.flatMap((g) => [`${g}h`, `${g}a`]);
+  const range = (prefix: string, from: number, to: number) =>
+    Array.from({ length: to - from + 1 }, (_, i) => `${prefix}${from + i}`);
+
+  it("takes the national top N on record days and N plus 10 on look-ahead days, per day, in the API's order", async () => {
+    const w = patchWorld();
+    // Tuesday (record, cut 10): ten scored games (a tie at the cut; the tie
+    // test below checks the order itself), unscored games last, and a
+    // higher-scored game with a side outside the pool that the national
+    // list never shows.
+    for (let i = 1; i <= 9; i++) w.natl(`n${i}`, TUE, 100 - i);
+    w.natl("n10", TUE, 90, { kickoffEt: `${TUE}T19:00:00-04:00` });
+    w.natl("n11", TUE, 90, { kickoffEt: `${TUE}T19:30:00-04:00` });
+    w.natl("n12", TUE, null);
+    w.natl("n13", TUE, null);
+    w.team("nXh", { pool: true });
+    w.team("nXa", { tracked: true });
+    w.game("nX", TUE, "nXh", "nXa", { score: 200 });
+    // Thursday (look-ahead, cut 10 + 10): the top game is hidden and takes
+    // no slot, so 22 games leave t2..t21.
+    for (let i = 1; i <= 22; i++) w.natl(`t${i}`, THU, 80 - i, i === 1 ? { hidden: true } : {});
+    // Friday (look-ahead, cut 20 + 10): 31 games leave f1..f30.
+    for (let i = 1; i <= 31; i++) w.natl(`f${i}`, FRI, 70 - i / 2);
+    const env = makeEnv(w.db, routes);
+
+    const report = await patchTick(env, "admin");
+    expect(report.runId).toBe(2);
+    const seeded = seededIds(w.db);
+    expect(seeded).toEqual(
+      new Set([...sides(...range("n", 1, 10)), ...sides(...range("t", 2, 21)), ...sides(...range("f", 1, 30))]),
+    );
+
+    // The record window is exactly what the API serves for that day.
+    const api = (await bodyOf(await apiGames(env, TUE, "natl"))) as {
+      games: { home: { schoolId: string }; away: { schoolId: string } }[];
+    };
+    const shown = new Set(api.games.flatMap((g) => [g.home.schoolId, g.away.schoolId]));
+    expect(shown).toEqual(new Set(sides(...range("n", 1, 10))));
+    expect(new Set([...seeded].filter((id) => id.startsWith("n")))).toEqual(shown);
+  });
+
+  it("a full tie at the national cut resolves by kickoff, then contest id", async () => {
+    const w = patchWorld();
+    for (let i = 1; i <= 8; i++) w.natl(`n${i}`, TUE, 100 - i);
+    // Inserted out of order; the earliest kickoff has the largest contest id.
+    w.natl("tC", TUE, 90, { kickoffEt: `${TUE}T19:30:00-04:00` });
+    w.natl("tA", TUE, 90, { kickoffEt: `${TUE}T19:30:00-04:00` });
+    w.natl("tZ", TUE, 90, { kickoffEt: `${TUE}T19:00:00-04:00` });
+    const env = makeEnv(w.db, routes);
+    await patchTick(env, "admin");
+    expect(seededIds(w.db)).toEqual(new Set(sides(...range("n", 1, 8), "tZ", "tA")));
+    const api = (await bodyOf(await apiGames(env, TUE, "natl"))) as { games: { contestId: string }[] };
+    expect(api.games.map((g) => g.contestId).slice(8)).toEqual(["tZ", "tA"]);
+  });
+
+  it("filters both arms like the API: stale, in-flight and California games between pool teams", async () => {
+    const w = patchWorld();
+    for (let i = 1; i <= 10; i++) w.natl(`n${i}`, TUE, 100 - i);
+    w.natl("sOld", TUE, 300, { lastSeen: 0 }); // stale: never takes a national slot
+    w.natl("cPool", TUE, 250, { ca: true }); // California game between pool teams: California list only
+    w.natl("fly", THU, 50, { lastSeen: 2 }); // re-stamped by an in-flight run: still shown
+    w.ca("cfly", THU, { lastSeen: 2 });
+    const env = makeEnv(w.db, routes);
+    await patchTick(env, "admin");
+    expect(seededIds(w.db)).toEqual(new Set([...sides(...range("n", 1, 10)), ...sides("cPool", "fly", "cfly")]));
+    const api = (await bodyOf(await apiGames(env, TUE, "natl"))) as { games: { contestId: string }[] };
+    expect(api.games.map((g) => g.contestId)).toEqual(range("n", 1, 10));
+  });
+
+  it("never counts or seeds a displayed team with no team_url", async () => {
+    const w = patchWorld();
+    w.ca("c1", WED);
+    w.ca("cNoUrl", THU, { away: { noUrl: true } });
+    await patchTick(makeEnv(w.db, routes), "admin");
+    expect(run(w.db, 2)!.notes).toContain("3 of 3 teams;");
+
+    // The only other team is swept: a zero-page run that counts one team.
+    const w2 = patchWorld({ started: hoursAgo(5), finished: hoursAgo(3) });
+    w2.ca("a1", THU, { home: { scheduleAt: hoursAgo(4) }, away: { noUrl: true } });
+    const report = await patchTick(makeEnv(w2.db, routes), "admin");
+    expect(report).toMatchObject({ state: "done", runId: 2, processed: 0 });
+    expect(run(w2.db, 2)!.notes).toContain(": 0 of 1 teams;");
+    expect(w2.db.prepare("SELECT COUNT(*) AS n FROM scrape_queue").get()).toEqual({ n: 0 });
+  });
+
+  it("takes every California game, both sides, with no tracked_run test and no cut", async () => {
+    const w = patchWorld();
+    // 40 California games on one day, more than any national cut; the
+    // visitors are untracked and outside the pool.
+    for (let i = 1; i <= 40; i++) w.ca(`c${i}`, WED);
+    w.ca("cHid", WED, { hidden: true });
+    w.ca("cStale", WED, { lastSeen: null });
+    w.ca("cOld", THU, { lastSeen: 0 });
+    w.ca("cNoUrl", THU, { away: { noUrl: true } });
+    // A pool team's game against a non-pool side, not flagged California:
+    // on neither list.
+    w.team("xh", { pool: true });
+    w.team("xa");
+    w.game("x", THU, "xh", "xa", { score: 99 });
+    const env = makeEnv(w.db, routes);
+
+    await patchTick(env, "admin");
+    expect(seededIds(w.db)).toEqual(new Set([...sides(...range("c", 1, 40)), "cNoUrlh"]));
+  });
+
+  it("skips look-ahead teams the serving run fetched within 6 hours, and only those", async () => {
+    // Run 1 started 5h ago and finished 3h ago.
+    const w = patchWorld({ started: hoursAgo(5), finished: hoursAgo(3) });
+    w.ca("a1", THU, { home: { scheduleAt: hoursAgo(4) }, away: { scheduleAt: hoursAgo(5) } }); // inside: skipped
+    w.ca("a2", THU, { home: { scheduleAt: hoursAgo(5.5) }, away: { scheduleAt: hoursAgo(1) } }); // before, after: fetched
+    w.ca("a3", FRI); // never fetched: both fetched
+    // A record-window team the sweep fetched before its record counts as
+    // post-game (Tuesday's games need a stamp from 13:00 UTC Wednesday on;
+    // run 1 fetched it at 12:00): the 6h rule does not apply to records.
+    // Its visitor was refreshed at 13:30, after the game: skipped.
+    w.ca("r1", TUE, {
+      home: { scheduleAt: at("2026-08-12T12:00:00Z") },
+      away: { scheduleAt: at("2026-08-12T13:30:00Z") },
+    });
+    const env = makeEnv(w.db, routes);
+
+    const report = await patchTick(env, "admin");
+    expect(seededIds(w.db)).toEqual(new Set(["a2h", "a2a", "a3h", "a3a", "r1h"]));
+    expect(report.runId).toBe(2);
+    expect(run(w.db, 2)!.notes).toContain(
+      "5 of 8 teams; skipped 2 fetched by run 1 within 6h and 1 refreshed after their games",
+    );
+  });
+
+  it("does not skip look-ahead teams when the serving run started over 6 hours ago or a newer run failed", async () => {
+    const stamps = (w: ReturnType<typeof patchWorld>) => {
+      w.ca("a1", THU, { home: { scheduleAt: hoursAgo(6.5) }, away: { scheduleAt: hoursAgo(1) } });
+      return w;
+    };
+    // Serving run 1 started 7h ago and finished 5h ago: its stamps are its
+    // own, but the rule counts from its start.
+    const old = stamps(patchWorld({ started: hoursAgo(7), finished: hoursAgo(5) }));
+    await patchTick(makeEnv(old.db, routes), "admin");
+    expect(seededIds(old.db)).toEqual(new Set(["a1h", "a1a"]));
+
+    // Just past the 6h window, stamps inside the run's own span: fetched.
+    const past = patchWorld({ started: hoursAgo(6.25), finished: hoursAgo(5) });
+    past.ca("a1", THU, { home: { scheduleAt: hoursAgo(5.5) }, away: { scheduleAt: hoursAgo(5.5) } });
+    await patchTick(makeEnv(past.db, routes), "admin");
+    expect(seededIds(past.db)).toEqual(new Set(["a1h", "a1a"]));
+
+    // Just inside it, the same stamps: skipped, so nothing is fetched.
+    const inside = patchWorld({ started: hoursAgo(5.75), finished: hoursAgo(5) });
+    inside.ca("a1", THU, { home: { scheduleAt: hoursAgo(5.5) }, away: { scheduleAt: hoursAgo(5.5) } });
+    const r = await patchTick(makeEnv(inside.db, routes), "admin");
+    expect(r).toMatchObject({ state: "done", processed: 0 });
+    expect(seededIds(inside.db)).toEqual(new Set());
+
+    // Run 2 fetched a1a an hour ago and failed: it published nothing, so
+    // its fetch removed no ghost from the board run 1 serves.
+    const failed = stamps(patchWorld({ started: hoursAgo(7), finished: hoursAgo(6) }));
+    failed.db
+      .prepare("INSERT INTO runs (run_id, started_at, finished_at, status, engine) VALUES (2, ?, ?, 'failed', 'ca-first')")
+      .run(hoursAgo(2), hoursAgo(0.5));
+    await patchTick(makeEnv(failed.db, routes), "admin");
+    expect(seededIds(failed.db)).toEqual(new Set(["a1h", "a1a"]));
+  });
+
+  it("skips a record refresh only after the later of kickoff plus 6 hours and 13:00 UTC the next day", async () => {
+    const w = patchWorld();
+    // Tuesday 7:30 PM EDT kickoff: 23:30 UTC, plus 6h is 05:30 Wednesday,
+    // so the 13:00 UTC Wednesday floor rules.
+    w.ca("t1", TUE, {
+      home: { scheduleAt: at("2026-08-12T13:00:00Z") }, // at the floor: skipped
+      away: { scheduleAt: at("2026-08-12T12:59:59Z") }, // a sweep hours after the game: fetched
+    });
+    // A Monday Hawaii night game at 04:00 EDT Tuesday (08:00 UTC): plus 6h is
+    // 14:00 UTC Tuesday, past the 13:00 floor.
+    w.ca("h1", MON, {
+      kickoffEt: "2026-08-11T04:00:00-04:00",
+      home: { scheduleAt: at("2026-08-11T13:30:00Z") }, // past the floor, before kickoff + 6h: fetched
+      away: { scheduleAt: at("2026-08-11T14:00:00Z") }, // skipped
+    });
+    // Time not set (T00:00:00): a game-morning fetch is 6h past "kickoff"
+    // but before the floor, so it does not count.
+    w.ca("z1", MON, {
+      kickoffEt: `${MON}T00:00:00-04:00`,
+      home: { scheduleAt: at("2026-08-10T15:00:00Z") },
+      away: { scheduleAt: at("2026-08-11T13:00:00Z") }, // skipped
+    });
+    // An unreadable kickoff never counts as refreshed.
+    w.ca("u1", TUE, { kickoffEt: "TBA", home: { scheduleAt: at("2026-08-12T15:00:00Z") } });
+    // m plays both days: refreshed after Monday's game but not Tuesday's.
+    w.team("m", { tracked: true, scheduleAt: at("2026-08-11T20:00:00Z") });
+    w.team("mMon");
+    w.team("mTue", { scheduleAt: at("2026-08-12T14:00:00Z") });
+    w.game("m1", MON, "m", "mMon", { ca: true });
+    w.game("m2", TUE, "mTue", "m", { ca: true });
+    const env = makeEnv(w.db, routes);
+
+    await patchTick(env, "admin");
+    expect(seededIds(w.db)).toEqual(new Set(["t1a", "h1h", "z1h", "u1h", "u1a", "m", "mMon"]));
+  });
+
+  it("national rows take their window's skip rule and their own kickoff", async () => {
+    // Run 1 started 11:00 UTC Wednesday and finished 13:00 UTC.
+    const w = patchWorld({ started: hoursAgo(5), finished: hoursAgo(3) });
+    const pair = (id: string, date: string, score: number, h: string, a: string, kickoffEt?: string) => {
+      w.team(`${id}h`, { pool: true, scheduleAt: at(h) });
+      w.team(`${id}a`, { pool: true, scheduleAt: at(a) });
+      w.game(id, date, `${id}h`, `${id}a`, { score, ...(kickoffEt ? { kickoffEt } : {}) });
+    };
+    // Record day: swept at 12:30 but before the 13:00 floor, so fetched; 13:00 counts as refreshed.
+    pair("nr", TUE, 90, "2026-08-12T12:30:00Z", "2026-08-12T13:00:00Z");
+    // Look-ahead: swept by run 1, so skipped; stamped after run 1 finished, so fetched.
+    pair("na", THU, 80, hoursAgo(4), hoursAgo(1));
+    // Late kickoff (08:00 UTC Tuesday): kickoff plus 6h (14:00) beats the 13:00 floor.
+    pair("nh", MON, 70, "2026-08-11T13:30:00Z", "2026-08-11T14:00:00Z", "2026-08-11T04:00:00-04:00");
+    await patchTick(makeEnv(w.db, routes), "admin");
+    expect(seededIds(w.db)).toEqual(new Set(["nrh", "naa", "nhh"]));
+  });
+
+  it("does not count stamps a patch wrote inside the serving run's window as that run's sweep", async () => {
+    const stamped = (w: ReturnType<typeof patchWorld>) => {
+      w.ca("g", THU, { home: { scheduleAt: hoursAgo(2.5) }, away: { scheduleAt: hoursAgo(2) } });
+      return w;
+    };
+    // Run 1 ran from 3h to 1h ago; patch run 2 ran inside it.
+    const w = stamped(patchWorld({ started: hoursAgo(3), finished: hoursAgo(1) }));
+    w.db
+      .prepare("INSERT INTO runs (run_id, started_at, finished_at, status, engine) VALUES (2, ?, ?, 'patch_done', 'ca-first')")
+      .run(hoursAgo(2), hoursAgo(1.9));
+    await patchTick(makeEnv(w.db, routes), "admin");
+    expect(seededIds(w.db)).toEqual(new Set(["gh", "ga"]));
+
+    // A patch that started 2h before run 1 could still write into its window.
+    const early = stamped(patchWorld({ started: hoursAgo(3), finished: hoursAgo(1) }));
+    early.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, engine) VALUES (2, ?, 'patch_failed', 'ca-first')")
+      .run(hoursAgo(5));
+    await patchTick(makeEnv(early.db, routes), "admin");
+    expect(seededIds(early.db)).toEqual(new Set(["gh", "ga"]));
+
+    // A failed patch from long before (no finished_at) leaves the skip on.
+    const old = stamped(patchWorld({ started: hoursAgo(3), finished: hoursAgo(1) }));
+    old.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, engine) VALUES (2, ?, 'patch_failed', 'ca-first')")
+      .run(hoursAgo(240));
+    const report = await patchTick(makeEnv(old.db, routes), "admin");
+    expect(report.note).toContain("0 of 2 teams; skipped 2 fetched by run 1 within 6h");
+  });
+
+  it("keeps the seed counts when a patch trips, is superseded or times out", async () => {
+    const answer = (status: number): Routes => (url) =>
+      url.includes(`/_next/data/${BID}/`) && url.endsWith("/schedule/.json")
+        ? { status, body: "no" }
+        : makeRoutes({})(url);
+    const counts = "of \\d+ teams; skipped 0 fetched by run 1 within 6h and 0 refreshed after their games";
+
+    const tripped = patchWorld();
+    for (let i = 1; i <= 5; i++) tripped.ca(`c${i}`, THU);
+    await patchTick(makeEnv(tripped.db, answer(403)), "admin");
+    expect(run(tripped.db, 2)!.status).toBe("patch_tripped");
+    expect(run(tripped.db, 2)!.notes).toMatch(new RegExp(`^10 ${counts}; circuit breaker: 10 x 403`));
+
+    const superseded = patchWorld();
+    superseded.ca("c1", THU);
+    const env = makeEnv(superseded.db, answer(500));
+    await patchTick(env, "admin");
+    expect(run(superseded.db, 2)!.status).toBe("patch_active");
+    superseded.db
+      .prepare("INSERT INTO runs (run_id, started_at, finished_at, status, engine) VALUES (3, ?, ?, 'done', 'ca-first')")
+      .run(hoursAgo(1), hoursAgo(0.5));
+    await patchTick(env, "admin");
+    expect(run(superseded.db, 2)!.notes).toMatch(new RegExp(`^2 ${counts}; superseded by a newer completed run$`));
+
+    const timedOut = patchWorld();
+    timedOut.ca("c1", THU);
+    const env2 = makeEnv(timedOut.db, answer(500));
+    await patchTick(env2, "admin");
+    vi.setSystemTime(new Date(FIXED_NOW.getTime() + 4 * 3600 * 1000));
+    await patchTick(env2, "cron");
+    expect(run(timedOut.db, 2)!.status).toBe("patch_failed");
+    expect(run(timedOut.db, 2)!.notes).toMatch(new RegExp(`^2 ${counts}; patch timed out$`));
+  });
+
+  it("fetches every displayed team on explicit admin dates, with the margin and neither skip", async () => {
+    const w = patchWorld({ started: hoursAgo(5), finished: hoursAgo(3) });
+    w.ca("a1", THU, { home: { scheduleAt: hoursAgo(4) }, away: { scheduleAt: hoursAgo(4) } });
+    w.ca("t1", TUE, { home: { scheduleAt: at("2026-08-12T15:00:00Z") } });
+    for (let i = 1; i <= 21; i++) w.natl(`t${i}x`, TUE, 80 - i);
+    const env = makeEnv(w.db, routes);
+
+    // A repeated date must not double the day's rows (which would halve
+    // its national cut).
+    const report = await patchTick(env, "admin", [TUE, TUE]);
+    expect(report.runId).toBe(2);
+    expect(seededIds(w.db)).toEqual(new Set(["t1h", "t1a", ...sides(...range("t", 1, 20).map((t) => `${t}x`))]));
+    expect(run(w.db, 2)!.notes).toContain(`42 teams on ${TUE}, explicit dates (no skips)`);
+
+    const w2 = patchWorld({ started: hoursAgo(5), finished: hoursAgo(3) });
+    w2.ca("a1", THU, { home: { scheduleAt: hoursAgo(4) }, away: { scheduleAt: hoursAgo(4) } });
+    await patchTick(makeEnv(w2.db, routes), "admin", [THU]);
+    expect(seededIds(w2.db)).toEqual(new Set(["a1h", "a1a"]));
+  });
+
+  it("records an all-fresh window as a zero-page patch run, fetching nothing, and idles cron after it", async () => {
+    const w = patchWorld({ started: hoursAgo(5), finished: hoursAgo(3) });
+    w.ca("a1", THU, { home: { scheduleAt: hoursAgo(4) }, away: { scheduleAt: hoursAgo(4) } });
+    w.ca("t1", TUE, { home: { scheduleAt: hoursAgo(2.5) }, away: { scheduleAt: hoursAgo(2.5) } });
+    const log: FetchLog = [];
+    const env = makeEnv(w.db, routes, undefined, log);
+    const report = await patchTick(env, "admin");
+    const note =
+      `record patch; nothing to fetch on ${TUE} or ${MON} or ${WED} or ${THU} or ${FRI}: ` +
+      "0 of 4 teams; skipped 2 fetched by run 1 within 6h and 2 refreshed after their games";
+    expect(report).toMatchObject({ state: "done", runId: 2, processed: 0, note });
+    const r2 = run(w.db, 2)!;
+    expect(r2).toMatchObject({ status: "patch_done", pages: 0, notes: note, build_id: null, engine: "ca-first" });
+    expect(r2.finished_at).toBe(r2.started_at);
+    expect(w.db.prepare("SELECT COUNT(*) AS n FROM scrape_queue").get()).toEqual({ n: 0 });
+    // No network at all, not even a buildId lookup.
+    expect(log).toEqual([]);
+    // Cron idles the rest of the window on the recent-patch guard, and the
+    // board keeps serving run 1.
+    expect((await patchTick(env, "cron")).note).toContain("recent patch exists");
+    expect(w.db.prepare("SELECT MAX(run_id) AS id FROM runs WHERE status='done'").get()).toEqual({ id: 1 });
+  });
+
+  it("idles while the serving run predates the California-first engine", async () => {
+    const w = patchWorld({ engine: null });
+    w.ca("a1", THU);
+    const log: FetchLog = [];
+    const report = await patchTick(makeEnv(w.db, routes, undefined, log), "admin");
+    expect(report).toMatchObject({ state: "idle", runId: null, note: "waiting for the first California-first sweep" });
+    expect(w.db.prepare("SELECT COUNT(*) AS n FROM runs").get()).toEqual({ n: 1 });
+    expect(log).toEqual([]);
+  });
+
+  it("keeps the seed note through finalize", async () => {
+    const w = patchWorld();
+    w.ca("a1", THU);
+    const report = await patchTick(makeEnv(w.db, routes), "admin");
+    expect(report.state).toBe("done");
+    expect(run(w.db, 2)).toMatchObject({
+      status: "patch_done",
+      notes: "record patch; 2 of 2 teams; skipped 0 fetched by run 1 within 6h and 0 refreshed after their games; failed items: 0",
+    });
+  });
+
+  it("seeks each day through idx_games_ca_date instead of walking the season", () => {
+    const w = patchWorld();
+    const plan = (
+      w.db.prepare(`EXPLAIN QUERY PLAN ${PATCH_CANDIDATES_SQL}`).all("[]", 1, null, null) as { detail: string }[]
+    ).map((r) => r.detail);
+    // Once per list: the California arm and the national arm.
+    expect(plan.filter((d) => d.includes("idx_games_ca_date (is_ca=? AND date_local=?)"))).toHaveLength(2);
   });
 });
 

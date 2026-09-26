@@ -18,7 +18,10 @@
 //   scope=natl  games between two national-pool teams (is_ca = 0), sorted by
 //               matchup_score (the weaker team's rating), cut to the top 20
 //               on Fridays and the top 10 on other days.
+// The daily patch fetches exactly these games' teams, so the cut and the
+// national order live in board.ts, shared with engine.ts.
 
+import { NATL_ORDER_SQL, natlCut } from "./board";
 import { ENGINE, type Env } from "./engine";
 import { addDays, knownZone, todayPt, tzOffsetMs } from "./util";
 
@@ -35,14 +38,6 @@ export type Scope = "ca" | "natl";
 export function parseScope(raw: string | null): Scope | null {
   if (raw === null || raw === "ca") return "ca";
   return raw === "natl" ? "natl" : null;
-}
-
-// The national list shows the top 20 on Fridays and the top 10 on other
-// days, or fewer when fewer qualify. Friday is the weekday of the games'
-// venue-local date.
-export function natlCut(date: string): number {
-  const [y, m, d] = date.split("-").map(Number);
-  return new Date(Date.UTC(y, m - 1, d)).getUTCDay() === 5 ? 20 : 10;
 }
 
 // Freshness window. A rating is shown only when a run that started within
@@ -217,7 +212,7 @@ export async function apiGames(
              JOIN teams th ON th.school_id = g.home_id AND th.natl_pool_run >= ?2
              JOIN teams ta ON ta.school_id = g.away_id AND ta.natl_pool_run >= ?2
              WHERE g.is_ca = 0 AND g.date_local = ?1 AND g.last_seen_run >= ?2 AND g.hidden_at IS NULL
-             ORDER BY (g.matchup_score IS NULL) ASC, g.matchup_score DESC, g.kickoff_est ASC, g.contest_id ASC
+             ORDER BY ${NATL_ORDER_SQL}
              LIMIT ?5`,
           )
           .bind(date, s.runId, s.freshRun, s.freshIso, cut)

@@ -37,10 +37,11 @@ export default {
         if (mode === "patch") {
           // Optional explicit seed dates for manual patches, e.g. forcing a
           // same-day ghost check (dates=today) or patching tonight's games
-          // before the ET day rolls over. The ghost sweep runs on whatever
-          // payloads get fetched, explicit dates or not. Cron patches use
-          // the default window: the last two ET days for records plus the
-          // next three for the look-ahead ghost sweep.
+          // before the ET day rolls over. Explicit dates fetch every
+          // displayed team on those days, with neither skip rule. The ghost
+          // sweep runs on whatever payloads get fetched, explicit dates or
+          // not. Cron patches use the default window: the last two ET days
+          // for records plus the next three for the look-ahead ghost sweep.
           const datesParam = url.searchParams.get("dates");
           let dates: string[] | undefined;
           if (datesParam) {

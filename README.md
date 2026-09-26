@@ -45,7 +45,7 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 | `GET /api/dates?from=&to=` | Per-date counts for the date strip, one map per list: `{ ca: {...}, natl: {...} }`, the national count capped at the day's cut |
 | `GET /api/meta` | Recent runs |
 | `GET /admin/run?key=ADMIN_KEY` | Seed a full run if none is active, then drain one batch (~250 fetches). Hit repeatedly (~10x) for a full manual refresh |
-| `GET /admin/run?key=ADMIN_KEY&mode=patch` | Seed and drain a daily patch: record refresh plus ghost sweep (see Refresh mechanics). Optional `dates=YYYY-MM-DD[,YYYY-MM-DD]` overrides the seed window, e.g. `dates=<today>` to force a same-day ghost check, or to patch tonight's records before the ET day rolls over |
+| `GET /admin/run?key=ADMIN_KEY&mode=patch` | Seed and drain a daily patch: record refresh plus ghost sweep (see Refresh mechanics). Optional `dates=YYYY-MM-DD[,YYYY-MM-DD]` overrides the seed window (every displayed team on those days, neither skip rule), e.g. `dates=<today>` to force a same-day ghost check, or to patch tonight's records before the ET day rolls over |
 | `GET /admin/status?key=ADMIN_KEY` | Latest run and queue counts |
 
 `ADMIN_KEY` is a wrangler secret. Local dev reads it from `.dev.vars`
@@ -108,11 +108,34 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   Coast and Hawaii scores post overnight), runs a lightweight patch run
   instead of a full scrape (`scheduled()` routes on the exact `event.cron`
   string; the expression in wrangler.jsonc and `PATCH_CRON` in src/engine.ts
-  must stay identical). It seeds the schedule pages of two windows, deduped:
-  tracked teams that played ET-yesterday or the day before (record refresh)
-  plus both teams of every board-visible game for ET-today through the day
-  after tomorrow (look-ahead ghost sweep). If neither window qualifies any
-  team, no run row is created and ticks exit immediately. Records: the
+  must stay identical). It seeds the schedule pages of both teams in every
+  displayed game (every California game, and the national list's top N by
+  the API's own filters, order and cut, shared in src/board.ts), with no
+  per-team tracked_run test (enriched out-of-state opponents are never
+  tracked), over two windows, deduped:
+  - Records: ET-yesterday and the day before, skipping a team whose
+    `schedule_at` is already at or past the later of kickoff plus 6 hours
+    and 13:00 UTC the day after the game (the floor covers kickoffs with no
+    time set, and keeps a sweep that lands a few hours after a night game
+    from counting as the post-game refresh).
+  - Look-ahead ghost sweep: ET-today through the day after tomorrow, with
+    the national list taken 10 games past its cut so a hidden ghost's
+    replacement was checked too, skipping a team the serving run fetched
+    when that run started within the last 6 hours (a `schedule_at` inside
+    its started_at to finished_at; a failed or active sweep published
+    nothing, so its fetches never count).
+
+  Admin `dates=` patches take every displayed team on those days, with the
+  margin, and skip nothing. The run's notes record the seed counts, e.g.
+  "12 of 1065 teams; skipped 1040 fetched by run 71 within 6h and 13
+  refreshed after their games"; a trip, timeout or supersede appends to
+  them. If no game is displayed in the window, no run row is created; if
+  every displayed team is fresh, a zero-page `patch_done` row records the
+  counts (no fetch, not even a buildId lookup) so cron idles the rest of
+  the window. A patch that ran while the serving run was active turns the
+  6-hour skip off, since its stamps are not that run's fetches. While the
+  serving run predates the California-first engine (no is_ca yet), every
+  patch idles, cron and admin alike. Records: the
   patch writes only `teams.record`, `teams.schedule_at` and `updated_at`,
   and nothing at all for a payload whose teamContext names another school. Ghost sweep: a fetched
   payload whose contest is marked Deleted or Canceled while its games row
@@ -227,9 +250,10 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   keeps its games row, but the row's last_seen_run stops advancing, so it
   drops off the board as soon as the next full run finalizes. The daily
   patch's look-ahead ghost sweep usually removes it sooner by stamping
-  hidden_at (board games for ET-today through the day after tomorrow are
-  checked every day); a later full sweep clears hidden_at if the contest
-  comes back alive upstream.
+  hidden_at (displayed games for ET-today through the day after tomorrow
+  are checked every day, except teams the serving sweep fetched in the
+  last 6 hours); a later full sweep clears hidden_at if the contest comes
+  back alive upstream.
 - Known permanent 404: Fargo Shanley's co-op schedule page. Its qualifying
   games still arrive via opponents' schedules.
 - Cron DST drift: the cron windows are UTC, so after DST ends they land one

@@ -1465,6 +1465,80 @@ Phase 5 as built (2026-09-26), per the layout decisions above:
   day.
 - Keep both patch invariants: never reach 'done', and only stamp hidden_at.
 
+**Phase 6 as built (2026-09-26).**
+
+- One query picks the patch's candidates (`PATCH_CANDIDATES_SQL` in
+  engine.ts): both sides of every displayed game on the window's days. The
+  national list uses the API's own filters, order and cut; `natlCut` and
+  `NATL_ORDER_SQL` moved to a new src/board.ts that api.ts and engine.ts
+  share. Records take the national top N; look-ahead and explicit days take
+  N plus 10. A CROSS JOIN keeps the days outermost, so each day seeks
+  idx_games_ca_date on (is_ca, date_local) instead of walking every game of
+  the season (checked with EXPLAIN on local D1 and in a test).
+- Record skip: `schedule_at` at or past the later of
+  `julianday(kickoff_est, '+6 hours')` and
+  `julianday(date_local, '+1 day', '+13 hours')`. SQLite applies the
+  modifiers in whole milliseconds, so the edges compare exactly (no
+  day-fraction arithmetic). An unparseable kickoff never counts as
+  refreshed.
+- 6-hour skip: look-ahead rows only. Record rows ignore it, so a sweep that
+  lands between a night game and 13:00 UTC (the proposed FRI 12 UTC one)
+  does not suppress the next record refresh. It counts from the serving
+  run's start, and only stamps inside its started_at to finished_at. It
+  turns off when any patch started between PATCH_TIMEOUT_MS plus one tick
+  before that run and its finish: such a patch stamped inside the window,
+  and those stamps are not the sweep's (a cron schedule never overlaps
+  them; admin runs can).
+- A team is fetched when any of its rows needs it, e.g. a team with two
+  record-window games refreshed after only the first.
+- Explicit admin dates are deduped (a repeated date would otherwise halve
+  that day's national cut), take the margin, and skip nothing.
+- A serving run that predates this engine (runs.engine not 'ca-first')
+  idles every patch, cron and explicit admin dates alike, with "waiting for
+  the first California-first sweep": it wrote no is_ca, so none of the
+  games the pre-pivot API shows can be selected. So from the G Phase 7
+  step 3 engine deploy until the first pivot run is done, the old board
+  gets no ghost sweep and no record refresh (the Phase 3 patch covered it
+  through tracked_run), and a first run that fails its floors extends
+  that until a run succeeds. Until the Phase 4 API ships, the patch seeds
+  the Phase 4 lists while the old API shows every both-tracked game with
+  no cut, so pool-vs-pool games past the national top N plus 10 get no
+  ghost check and those past N no record refresh. Step 3 below says how
+  to keep this short.
+- Observability for G Phase 7 step 5: the seed counts are the run's notes
+  from the seed on, e.g. "12 of 1065 teams; skipped 1040 fetched by run 71
+  within 6h and 13 refreshed after their games". Finalize keeps them
+  ("record patch; <seed counts>; failed items: N"), and a trip, timeout or
+  supersede appends its reason instead of replacing them.
+- A window with displayed games where every team is fresh is recorded as
+  a zero-page `patch_done` run ("record patch; nothing to fetch on <days>:
+  0 of N teams; ..."), written without any fetch or buildId lookup. The
+  cron guard then idles the rest of the window, instead of re-running
+  about nine statements (the candidate query reads about 10,000 rows in a
+  heavy week) every minute for two hours. A window with no displayed game
+  at all still creates no row.
+- Review (a 10-agent adversarial pass): no SQL, D1 or invariant bug. It
+  measured the query at about 8 ms and 1,680 rows for a synthetic heavy
+  week (1,182 teams), confirmed the national top N matches the API's in 60
+  random worlds, and ran 79 mutants. Its fixes are in: notes that survive a
+  trip, timeout or supersede; the patch-overlap guard on the 6-hour skip;
+  the rollout note above; and tests for the national arm's filters, its
+  skip rules and kickoffs, the 6-hour boundary from both sides, ties at the
+  cut, and URL-less teams.
+- Checked on local D1 against the preview seed (the real 2026-10-30
+  slate): the query runs under workerd's SQLite (json_each, ROW_NUMBER),
+  with 812 look-ahead teams for Oct 30 and 31.
+- Tests: 16 new in test/engine.test.ts (national cut per day and the API
+  cross-check, ties at the cut, both arms' filters, every California game
+  with untracked visitors, URL-less teams, both skip rules and their edges
+  on both lists, the 6-hour boundary, the patch-overlap guard, explicit
+  dates, the zero-page all-fresh run, the pre-pivot idle, notes through
+  finalize, trip, supersede and timeout, the plan). The base fixture's g3
+  is now a California game against untracked ut1, so both sides seed, and
+  the in-flight ghost test's contest now seeds only through itself.
+- Also done here: the stale "a few hundred pages at most" patch comment
+  (Phase 8) now gives the E.3 peak.
+
 **Phase 7: rehearsal and rollout.**
 
 1. Full local run with `wrangler dev` against live MaxPreps (about 1,550
@@ -1483,6 +1557,11 @@ Phase 5 as built (2026-09-26), per the layout decisions above:
    refresh in place. And because no pre-pivot record carries schedule_at,
    old-tracked teams the pivot run lists but no longer fetches show the
    rankings list's (lagging) record until a patch refetches them.
+   The Phase 6 patch idles (cron and admin) until the first pivot run is
+   done, then seeds the Phase 4 lists. So do the engine deploy, the first
+   pivot run and the Phase 4 API deploy in one sitting, starting just after
+   a 14-15 UTC patch window. If the first run fails its floors, re-drive it
+   promptly: the old board goes unpatched until a pivot run is done.
 4. First production run seeded manually via `/admin/run`.
 5. Compare the board against this report (for example, Friday CA count
    against the scoreboard calendar times 0.934), then watch the first
@@ -1498,7 +1577,7 @@ Phase 5 as built (2026-09-26), per the layout decisions above:
 - README: correct the stale "~5,600 per week", "~3 req/s" and "~1,750
   teams", and document the two scopes, the pool size and the patch rules.
 - engine.ts: correct the stale "a few hundred pages at most" patch comment
-  (patches reach 1,608 today).
+  (patches reach 1,608 today). Done in Phase 6.
 - RECON addendum, covering the facts found here:
   - teamSize and stateCode on rankings rows;
   - the teamContext filter fields;
