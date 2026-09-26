@@ -1,6 +1,7 @@
 // hs-slate worker entry: routing plus the scheduled handler. The queue
 // engine lives in engine.ts, read queries in api.ts, parsers in scrape.ts.
 
+import { alertSweep, testAlert, type AlertSweepReport } from "./alerts";
 import { apiDates, apiGames, apiMeta, json } from "./api";
 import { PATCH_CRON, patchTick, queueCounts, tick, type Env } from "./engine";
 
@@ -12,7 +13,17 @@ async function adminStatus(env: Env): Promise<Response> {
     .prepare("SELECT * FROM runs ORDER BY run_id DESC LIMIT 1")
     .first<{ run_id: number; status: string }>();
   const queue = run ? await queueCounts(env.DB, run.run_id) : {};
-  return json({ latestRun: run, queue });
+  // The status page must answer even if migration 0004 (alerts) is missing.
+  const alerts = await env.DB
+    .prepare("SELECT key, created_at, sent_at FROM alerts ORDER BY created_at DESC LIMIT 5")
+    .all<{ key: string; created_at: string; sent_at: string | null }>()
+    .then((r) => r.results, (err) => ({ error: String(err) }));
+  return json({ latestRun: run, queue, alerts });
+}
+
+// Admin tick responses name any alert the tick sent or failed to send.
+function withAlerts<T extends object>(report: T, alerts: AlertSweepReport): T | (T & { alerts: AlertSweepReport }) {
+  return alerts.sent.length > 0 || alerts.failed.length > 0 ? { ...report, alerts } : report;
 }
 
 export default {
@@ -28,7 +39,7 @@ export default {
     }
     if (path === "/api/meta") return apiMeta(env);
 
-    if (path === "/admin/run" || path === "/admin/status") {
+    if (path === "/admin/run" || path === "/admin/status" || path === "/admin/alert-test") {
       if (!env.ADMIN_KEY || url.searchParams.get("key") !== env.ADMIN_KEY) {
         return json({ error: "unauthorized" }, 401);
       }
@@ -50,11 +61,12 @@ export default {
               return json({ error: "bad dates, expected 1-2 comma-separated YYYY-MM-DD" }, 400);
             }
           }
-          return json(await patchTick(env, "admin", dates));
+          return json(withAlerts(await patchTick(env, "admin", dates), await alertSweep(env, "admin")));
         }
         if (mode !== "full") return json({ error: "bad mode, expected full or patch" }, 400);
-        return json(await tick(env, "admin"));
+        return json(withAlerts(await tick(env, "admin"), await alertSweep(env, "admin")));
       }
+      if (path === "/admin/alert-test") return json(await testAlert(env));
       return adminStatus(env);
     }
 
@@ -68,14 +80,20 @@ export default {
     // Four cron windows share this handler; event.cron carries the exact
     // expression that fired (the documented way to tell triggers apart).
     // The daily PATCH_CRON window runs the record patch, the three weekly
-    // windows run full scrapes.
+    // windows run full scrapes. Every tick ends with the alert sweep, after
+    // the tick settled (it never throws; src/alerts.ts).
     const isPatch = event.cron === PATCH_CRON;
     const label = isPatch ? "patch tick" : "cron tick";
     ctx.waitUntil(
-      (isPatch ? patchTick(env, "cron") : tick(env, "cron")).then(
-        (r) => console.log(`${label}:`, JSON.stringify(r)),
-        (err) => console.error(`${label} failed:`, String(err)),
-      ),
+      (isPatch ? patchTick(env, "cron") : tick(env, "cron"))
+        .then(
+          (r) => console.log(`${label}:`, JSON.stringify(r)),
+          (err) => console.error(`${label} failed:`, String(err)),
+        )
+        .then(() => alertSweep(env, "cron"))
+        .then((a) => {
+          if (a.sent.length > 0 || a.failed.length > 0) console.log("alerts:", JSON.stringify(a));
+        }),
     );
   },
 } satisfies ExportedHandler<Env>;

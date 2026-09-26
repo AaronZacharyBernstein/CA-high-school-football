@@ -46,7 +46,8 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 | `GET /api/meta` | Recent runs |
 | `GET /admin/run?key=ADMIN_KEY` | Seed a full run if none is active, then drain one batch (~250 fetches). Hit repeatedly (~10x) for a full manual refresh |
 | `GET /admin/run?key=ADMIN_KEY&mode=patch` | Seed and drain a daily patch: record refresh plus ghost sweep (see Refresh mechanics). Optional `dates=YYYY-MM-DD[,YYYY-MM-DD]` overrides the seed window (every displayed team on those days, neither skip rule), e.g. `dates=<today>` to force a same-day ghost check, or to patch tonight's records before the ET day rolls over |
-| `GET /admin/status?key=ADMIN_KEY` | Latest run and queue counts |
+| `GET /admin/status?key=ADMIN_KEY` | Latest run, queue counts and the 5 most recent alerts |
+| `GET /admin/alert-test?key=ADMIN_KEY` | Posts one test message to the alert webhook (`ALERT_WEBHOOK_URL`) and returns `{ configured, sent }`; not recorded as an alert |
 
 `ADMIN_KEY` is a wrangler secret. Local dev reads it from `.dev.vars`
 (gitignored).
@@ -185,6 +186,29 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   any cron window, instead of burning retries; the board stays on the last
   done run. `/admin/run` ignores the cooldown, so a manual run is the way to
   test whether MaxPreps is answering again.
+- Failure alerts (src/alerts.ts): every tick, cron or admin, ends with an
+  alert sweep that posts to a Discord webhook (the `ALERT_WEBHOOK_URL`
+  secret; unset, alerts are only logged). It reports a California-first
+  full run that ends `failed` or `tripped`, a tripped patch, a full run
+  still seeding or active 3 hours after it started, a dead man (no full run
+  finished in 4 days, once per UTC day; it runs inside ticks, so it sees
+  the full-run crons stopping or every seed failing, but not total
+  silence), at low priority once per finished run the California teams
+  with two games on one upcoming date (with city, at most 15 listed), and
+  once ever, from the first cron tick with a webhook, an "alerts armed"
+  message proving the cron egress path. Each alert is claimed once by key
+  in the `alerts` table (migration 0004), so overlapping ticks cannot
+  double-send; a failed post releases its claim for the next tick, and a
+  claim whose post never finished is retaken after 10 minutes (so a post
+  can, rarely, arrive twice). Runs started over 7 days ago and pre-pivot
+  runs never alert. At most 4 posts per sweep. Refused posts log their
+  HTTP status; nothing logged ever contains the webhook URL (it is the
+  credential). The sweep never throws into a tick. Set the secret in the
+  Cloudflare dashboard (Workers & Pages, hs-slate, Settings, Variables and
+  Secrets) or with `npx wrangler secret put ALERT_WEBHOOK_URL` in your own
+  terminal, then check it with `/admin/alert-test`, which exists only
+  once this code is deployed (the pre-pivot worker answers that path with
+  its plain-text banner and posts nothing).
 - Records: the rankings lists' overall field lags days behind the team
   pages, so during schedule parsing each tracked team's record is
   overwritten from its schedule payload

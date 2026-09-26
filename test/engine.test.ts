@@ -14,6 +14,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { alertSweep } from "../src/alerts";
 import { SERVING_SQL, apiDates, apiGames, venueTzOf } from "../src/api";
 import { LIMITS, PATCH_CANDIDATES_SQL, PATCH_CRON, patchTick, tick, type Env } from "../src/engine";
 import worker from "../src/index";
@@ -2300,6 +2301,15 @@ describe("California-first full run", () => {
     expect(gameRow(f.db, "g-8man")).toMatchObject({ is_ca: 1 });
   });
 
+  it("rounds avg_score to 3 decimals, so float residue never breaks a tie", async () => {
+    // (40 + 19.23) / 2 is 29.615000000000002 in binary floating point.
+    const { f, env } = world((routes) => {
+      routes[stateUrl("nv", 2)] = rankPage([{ ...nvPage2[0], rating: 19.23 }], 26);
+    });
+    await drive(env);
+    expect(gameRow(f.db, "g-nv")).toMatchObject({ is_ca: 1, avg_score: 29.615 });
+  });
+
   it("K-M24: an unrated California side gets no avg_score from a pool opponent", async () => {
     const { f, env } = world((routes) => {
       const rows = ca.slice(0, 25).map((r) => (r.id === "ca1" ? { ...r, rating: null } : r));
@@ -3232,6 +3242,363 @@ describe("patch seeding from displayed games (Phase 6)", () => {
     ).map((r) => r.detail);
     // Once per list: the California arm and the national arm.
     expect(plan.filter((d) => d.includes("idx_games_ca_date (is_ca=? AND date_local=?)"))).toHaveLength(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Failure alerts (src/alerts.ts; report G Phase 7): an outbox swept after
+// every tick. Each alert is claimed once by key, posted to the Discord
+// webhook, and released for a retry when the post fails.
+
+describe("failure alerts", () => {
+  const HOOK = "https://discord.test/api/webhooks/1/secret";
+  let posts: string[];
+  let calls: string[];
+  let status: number;
+  beforeEach(() => {
+    posts = [];
+    calls = [];
+    status = 204;
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      calls.push(url);
+      expect(url).toBe(HOOK);
+      posts.push(JSON.parse(String(init.body)).content as string);
+      return new Response(null, { status });
+    });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const NOW = FIXED_NOW.getTime();
+  function alertDb(): DatabaseSync {
+    const db = new DatabaseSync(":memory:");
+    db.exec(MIGRATION);
+    // The serving run: a California-first sweep that finished an hour ago.
+    addRun(db, 1, "done", hoursAgo(2), hoursAgo(1), "ca-first", "failed items: 0");
+    return db;
+  }
+  function addRun(
+    db: DatabaseSync, id: number, status: string, started: string, finished: string | null,
+    engine: string | null, notes: string | null,
+  ): void {
+    db.prepare(
+      "INSERT INTO runs (run_id, started_at, finished_at, status, notes, engine) VALUES (?, ?, ?, ?, ?, ?)",
+    ).run(id, started, finished, status, notes, engine);
+  }
+  // hook null means no webhook configured.
+  const envOf = (db: DatabaseSync, hook: string | null = HOOK): Env => {
+    const env = makeEnv(db, makeRoutes({}), "test-key");
+    env.ALERT_WEBHOOK_URL = hook ?? undefined;
+    return env;
+  };
+  const alertRows = (db: DatabaseSync) =>
+    db.prepare("SELECT key, sent_at IS NOT NULL AS sent, text IS NOT NULL AS has_text FROM alerts ORDER BY key").all();
+
+  it("alerts once for each failed or tripped California-first run, and never for history", async () => {
+    const db = alertDb();
+    addRun(db, 2, "failed", hoursAgo(3), hoursAgo(2.5), "ca-first", "finalize guard: 2 of 54 schedules failed");
+    addRun(db, 3, "tripped", hoursAgo(2.4), hoursAgo(2.3), "ca-first", "circuit breaker: 5 x 403, 0 x 429 in one batch");
+    addRun(db, 4, "patch_tripped", hoursAgo(2.2), hoursAgo(2.1), "ca-first", "circuit breaker: 6 x 429");
+    addRun(db, 5, "failed", hoursAgo(2), hoursAgo(1.9), null, "pre-pivot failure");
+    addRun(db, 6, "failed", hoursAgo(8 * 24), hoursAgo(8 * 24), "ca-first", "too old");
+    addRun(db, 7, "patch_failed", hoursAgo(1.8), hoursAgo(1.7), "ca-first", "patch timed out");
+    const env = envOf(db);
+
+    const first = await alertSweep(env, "admin", NOW);
+    expect(first).toEqual({ sent: ["run:2:failed", "run:3:tripped", "run:4:patch_tripped"], failed: [] });
+    expect(posts[0]).toBe(
+      "hs-slate: full run 2 FAILED (started 2026-08-12 13:00 UTC): finalize guard: 2 of 54 schedules failed. " +
+        "The board keeps serving run 1.",
+    );
+    expect(posts[1]).toContain("circuit breaker tripped full run 3");
+    expect(posts[2]).toBe(
+      "hs-slate: circuit breaker tripped patch run 4 (started 2026-08-12 13:48 UTC): circuit breaker: 6 x 429.",
+    );
+    // The run-1 double-booking check found nothing: recorded, never posted.
+    expect(alertRows(db)).toContainEqual({ key: "doubles:1", sent: 1, has_text: 0 });
+
+    expect(await alertSweep(env, "admin", NOW + 60_000)).toEqual({ sent: [], failed: [] });
+    expect(posts).toHaveLength(3);
+  });
+
+  it("releases a claim when the post fails, so the next tick retries it, and retakes a claim left unsent", async () => {
+    const db = alertDb();
+    addRun(db, 2, "failed", hoursAgo(3), hoursAgo(2.5), "ca-first", "abandoned seed");
+    const env = envOf(db);
+    status = 500;
+    expect(await alertSweep(env, "admin", NOW)).toEqual({ sent: [], failed: ["run:2:failed"] });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM alerts WHERE key='run:2:failed'").get()).toEqual({ n: 0 });
+    status = 204;
+    expect((await alertSweep(env, "admin", NOW + 60_000)).sent).toEqual(["run:2:failed"]);
+    expect(posts).toHaveLength(2);
+
+    // A claim whose invocation died before posting: left alone while fresh,
+    // retaken once it is 10 minutes old.
+    const db2 = alertDb();
+    addRun(db2, 2, "failed", hoursAgo(3), hoursAgo(2.5), "ca-first", "abandoned seed");
+    db2.prepare("INSERT INTO alerts (key, created_at) VALUES ('run:2:failed', ?)").run(new Date(NOW - 5 * 60_000).toISOString());
+    const env2 = envOf(db2);
+    expect((await alertSweep(env2, "admin", NOW)).sent).toEqual([]);
+    expect((await alertSweep(env2, "admin", NOW + 6 * 60_000)).sent).toEqual(["run:2:failed"]);
+  });
+
+  it("warns once about a full run still unfinished 3 hours after it started", async () => {
+    const db = alertDb();
+    addRun(db, 2, "active", hoursAgo(3.5), null, "ca-first", null);
+    db.prepare("INSERT INTO scrape_queue (run_id, kind, url, status) VALUES (2, 'sched', 'u1', 'pending'), (2, 'sched', 'u2', 'done')").run();
+    addRun(db, 3, "patch_active", hoursAgo(4), null, "ca-first", null);
+    const env = envOf(db);
+    expect((await alertSweep(env, "admin", NOW)).sent).toEqual(["run:2:stuck"]);
+    expect(posts[0]).toBe(
+      'hs-slate: full run 2 is still active 3h after it started (2026-08-12 12:30 UTC). Queue {"done":1,"pending":1}. ' +
+        "The board keeps serving run 1.",
+    );
+    expect((await alertSweep(env, "admin", NOW + 3_600_000)).sent).toEqual([]);
+
+    const db2 = alertDb();
+    addRun(db2, 2, "active", hoursAgo(2.5), null, "ca-first", null);
+    expect((await alertSweep(envOf(db2), "admin", NOW)).sent).toEqual([]);
+  });
+
+  it("fires the dead man once per UTC day while no full run has finished for 4 days", async () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(MIGRATION);
+    addRun(db, 1, "done", hoursAgo(5 * 24 + 1), hoursAgo(5 * 24), "ca-first", null);
+    const env = envOf(db);
+    expect((await alertSweep(env, "admin", NOW)).sent).toEqual(["deadman:2026-08-12"]);
+    expect(posts[0]).toBe(
+      "hs-slate: no full run has finished in 5 days (last 2026-08-07 16:00 UTC). " +
+        "The full-run crons may have stopped firing, or every seed fails before creating a run. Check /admin/status.",
+    );
+    expect((await alertSweep(env, "admin", NOW + 3_600_000)).sent).toEqual([]);
+    expect((await alertSweep(env, "admin", NOW + 24 * 3_600_000)).sent).toEqual(["deadman:2026-08-13"]);
+
+    const fresh = new DatabaseSync(":memory:");
+    fresh.exec(MIGRATION);
+    addRun(fresh, 1, "done", hoursAgo(3 * 24 + 1), hoursAgo(3 * 24), "ca-first", null);
+    expect((await alertSweep(envOf(fresh), "admin", NOW)).sent).toEqual([]);
+  });
+
+  it("lists California teams with two games on one upcoming date, once per finished run", async () => {
+    const db = alertDb();
+    const insTeam = db.prepare("INSERT INTO teams (school_id, name, home_state, city) VALUES (?, ?, ?, ?)");
+    for (const [id, name, st] of [["ar", "Arroyo", "CA"], ["mk", "Mark Keppel", "CA"], ["rs", "Rosemead", "CA"],
+      ["lc", "Layton Christian", "UT"], ["mu", "Muir", "CA"], ["x1", "Nevada A", "NV"], ["x2", "Nevada B", "NV"]]) {
+      insTeam.run(id, name, st, id === "ar" ? "El Monte" : null);
+    }
+    const insGame = db.prepare(
+      `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral, is_ca, last_seen_run, hidden_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+    );
+    const g = (id: string, d: string, t: string, home: string, away: string, o: { neutral?: number; isCa?: number; hidden?: string } = {}) =>
+      insGame.run(id, d, `${d}T${t}:00`, `${d}T${t}:00-04:00`, home, away, o.neutral ?? 0, o.isCa ?? 1, o.hidden ?? null);
+    g("g1", "2026-08-14", "19:00", "ar", "mk"); // Arroyo's double on Friday
+    g("g2", "2026-08-14", "19:00", "ar", "rs");
+    g("g3", "2026-08-15", "19:00", "lc", "mu"); // Muir's double, one of them neutral
+    g("g4", "2026-08-15", "18:00", "rs", "mu", { neutral: 1 });
+    g("g5", "2026-08-11", "19:00", "ar", "mk"); // a past double: ignored
+    g("g6", "2026-08-11", "19:00", "ar", "rs");
+    g("g7", "2026-08-21", "19:00", "ar", "mk"); // a hidden second game: ignored
+    g("g8", "2026-08-21", "19:00", "ar", "rs", { hidden: OLD_ISO });
+    g("g9", "2026-08-22", "19:00", "x1", "x2", { isCa: 0 }); // no California list game
+    g("g10", "2026-08-22", "20:00", "x1", "mk", { isCa: 0 });
+    const env = envOf(db);
+
+    expect((await alertSweep(env, "admin", NOW)).sent).toEqual(["doubles:1"]);
+    const text = posts[0];
+    // Two team-dates: Arroyo on Aug 14 and Muir on Aug 15. Their opponents
+    // play once per date, so they are not listed.
+    expect(text.split("\n")).toHaveLength(3);
+    expect(text.split("\n")[0]).toBe(
+      "hs-slate (low priority): run 1 lists 2 California team-date(s) with two games; MaxPreps still lists both, so check before posting:",
+    );
+    // Names carry the city when known (three California schools are named Arroyo).
+    expect(text).toContain("- Arroyo (El Monte), 2026-08-14: ");
+    expect(text).toContain("Mark Keppel at Arroyo 19:00");
+    expect(text).toContain("Rosemead at Arroyo 19:00");
+    expect(text).toContain("- Muir, 2026-08-15: ");
+    expect(text).toContain("Muir at Layton Christian 19:00");
+    expect(text).toContain("Muir vs Rosemead 18:00");
+    expect(text).not.toContain("2026-08-11");
+    expect(text).not.toContain("2026-08-21");
+    expect(text).not.toContain("Nevada");
+    expect((await alertSweep(env, "admin", NOW + 60_000)).sent).toEqual([]);
+
+    // The next finished run gets its own check.
+    addRun(db, 2, "done", hoursAgo(0.5), hoursAgo(0.2), "ca-first", null);
+    db.prepare("UPDATE games SET last_seen_run = 2").run();
+    expect((await alertSweep(env, "admin", NOW + 120_000)).sent).toEqual(["doubles:2"]);
+  });
+
+  it("without a webhook only logs, then sends once one is set", async () => {
+    const db = alertDb();
+    addRun(db, 2, "failed", hoursAgo(3), hoursAgo(2.5), "ca-first", "abandoned seed");
+    expect(await alertSweep(envOf(db, null), "admin", NOW)).toEqual({ sent: [], failed: [] });
+    expect(posts).toEqual([]);
+    // Nothing is claimed, and the double-booking check does not even run.
+    expect(alertRows(db)).toEqual([]);
+    expect((await alertSweep(envOf(db), "admin", NOW + 60_000)).sent).toEqual(["run:2:failed"]);
+  });
+
+  it("posts at most four alerts per sweep and truncates long texts", async () => {
+    const db = alertDb();
+    for (let i = 2; i <= 7; i++) addRun(db, i, "failed", hoursAgo(3), hoursAgo(2.5), "ca-first", "x".repeat(3000));
+    const env = envOf(db);
+    expect((await alertSweep(env, "admin", NOW)).sent).toHaveLength(4);
+    expect((await alertSweep(env, "admin", NOW + 60_000)).sent).toHaveLength(2);
+    for (const p of posts) expect(p.length).toBeLessThanOrEqual(1903);
+  });
+
+  it("never throws into a tick", async () => {
+    const broken = { ...envOf(alertDb()), DB: { prepare: () => { throw new Error("D1 down"); } } } as unknown as Env;
+    expect(await alertSweep(broken, "admin", NOW)).toEqual({ sent: [], failed: [] });
+    const db = alertDb();
+    addRun(db, 2, "failed", hoursAgo(3), hoursAgo(2.5), "ca-first", "abandoned seed");
+    vi.stubGlobal("fetch", async () => {
+      throw new Error("network down");
+    });
+    expect(await alertSweep(envOf(db), "admin", NOW)).toEqual({ sent: [], failed: ["run:2:failed"] });
+  });
+
+  it("runs after every admin and cron tick, and /admin/alert-test posts a test message", async () => {
+    const db = alertDb();
+    addRun(db, 2, "failed", hoursAgo(3), hoursAgo(2.5), "ca-first", "abandoned seed");
+    const env = envOf(db);
+    // An admin patch tick that idles still ends with the sweep.
+    const res = await worker.fetch(
+      new Request("https://hs-slate.test/admin/run?key=test-key&mode=patch&dates=2001-01-01"),
+      env,
+    );
+    const body = (await res.json()) as { state: string; alerts?: { sent: string[] } };
+    expect(body.state).toBe("idle");
+    expect(body.alerts?.sent).toEqual(["run:2:failed"]);
+
+    // A cron tick too.
+    addRun(db, 3, "tripped", hoursAgo(1), hoursAgo(0.9), "ca-first", "circuit breaker: 5 x 403");
+    const pending: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => pending.push(p) } as unknown as ExecutionContext;
+    await worker.scheduled({ cron: PATCH_CRON, scheduledTime: Date.now() } as unknown as ScheduledController, env, ctx);
+    await Promise.all(pending);
+    expect(posts).toContainEqual(expect.stringContaining("circuit breaker tripped full run 3"));
+    // The first cron sweep with a webhook proves the cron egress path once.
+    expect(posts.at(-1)).toBe(
+      "hs-slate: failure alerts are armed. This message was posted from a cron tick, the path real alerts use.",
+    );
+
+    const status = (await (await worker.fetch(new Request("https://hs-slate.test/admin/status?key=test-key"), env)).json()) as {
+      alerts: { key: string }[];
+    };
+    expect(status.alerts.map((a) => a.key)).toEqual(expect.arrayContaining(["run:2:failed", "run:3:tripped"]));
+
+    expect((await worker.fetch(new Request("https://hs-slate.test/admin/alert-test"), env)).status).toBe(401);
+    const test = await worker.fetch(new Request("https://hs-slate.test/admin/alert-test?key=test-key"), env);
+    expect(await test.json()).toEqual({ configured: true, sent: true, status: 204 });
+    expect(posts.at(-1)).toMatch(/^hs-slate: test alert from \/admin\/alert-test at 2026-08-12 16:00 UTC/);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM alerts WHERE key LIKE '%test%'").get()).toEqual({ n: 0 });
+    const unset = await worker.fetch(new Request("https://hs-slate.test/admin/alert-test?key=test-key"), envOf(db, null));
+    expect(await unset.json()).toEqual({ configured: false, sent: false, status: null });
+  });
+
+  it("says the board is empty when the serving run predates the California-first engine", async () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(MIGRATION);
+    addRun(db, 71, "done", hoursAgo(20), hoursAgo(19.9), null, "failed items: 0");
+    addRun(db, 72, "failed", hoursAgo(1), hoursAgo(0.5), "ca-first", "finalize guard: CA scope 900 of floor 1000");
+    expect((await alertSweep(envOf(db), "admin", NOW)).sent).toEqual(["run:72:failed"]);
+    expect(posts[0]).toBe(
+      "hs-slate: full run 72 FAILED (started 2026-08-12 15:00 UTC): finalize guard: CA scope 900 of floor 1000. " +
+        'The board is empty ("waiting for the first California-first sweep"); the latest done run, 71, is pre-pivot.',
+    );
+  });
+
+  it("posts the one-time armed message only from a cron sweep with a webhook", async () => {
+    const db = alertDb();
+    expect((await alertSweep(envOf(db), "admin", NOW)).sent).toEqual([]);
+    expect((await alertSweep(envOf(db, null), "cron", NOW)).sent).toEqual([]);
+    expect((await alertSweep(envOf(db), "cron", NOW)).sent).toEqual(["armed:cron"]);
+    expect((await alertSweep(envOf(db), "cron", NOW + 60_000)).sent).toEqual([]);
+    expect(posts).toHaveLength(1);
+  });
+
+  it("never logs the webhook URL, and logs a refused post's status", async () => {
+    const db = alertDb();
+    addRun(db, 2, "failed", hoursAgo(3), hoursAgo(2.5), "ca-first", "abandoned seed");
+    const logged: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => {
+      logged.push(a.map(String).join(" "));
+    });
+    try {
+      // A secret pasted with quotes: rejected before any fetch.
+      expect((await alertSweep(envOf(db, `"${HOOK}"`), "admin", NOW)).failed).toEqual(["run:2:failed"]);
+      // A plain-http URL: rejected too.
+      expect((await alertSweep(envOf(db, HOOK.replace("https:", "http:")), "admin", NOW + 60_000)).failed).toEqual([
+        "run:2:failed",
+      ]);
+      // Neither bad value was ever fetched.
+      expect(calls).toEqual([]);
+      expect(posts).toEqual([]);
+      // Discord refusing the post: the status and retry hint are logged.
+      status = 429;
+      expect((await alertSweep(envOf(db), "admin", NOW + 120_000)).failed).toEqual(["run:2:failed"]);
+      // A network error whose message quotes the URL: only its name is logged.
+      vi.stubGlobal("fetch", async () => {
+        throw new TypeError(`Fetch API cannot load: ${HOOK}`);
+      });
+      expect((await alertSweep(envOf(db), "admin", NOW + 180_000)).failed).toEqual(["run:2:failed"]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(logged.some((l) => l.includes("alert post HTTP 429"))).toBe(true);
+    expect(logged.some((l) => l === "alert post failed: TypeError")).toBe(true);
+    for (const l of logged) expect(l).not.toContain("discord.test");
+  });
+
+  it("caps the double-booking list and says how many there are", async () => {
+    const db = alertDb();
+    const insTeam = db.prepare("INSERT INTO teams (school_id, name, home_state) VALUES (?, ?, 'CA')");
+    const insGame = db.prepare(
+      `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral, is_ca, last_seen_run)
+       VALUES (?, '2026-08-14', '2026-08-14T19:00:00', '2026-08-14T22:00:00-04:00', ?, ?, 0, 1, 1)`,
+    );
+    for (let i = 1; i <= 17; i++) {
+      for (const suffix of ["", "a", "b"]) insTeam.run(`t${i}${suffix}`, `Team ${i}${suffix}`);
+      insGame.run(`d${i}a`, `t${i}`, `t${i}a`);
+      insGame.run(`d${i}b`, `t${i}`, `t${i}b`);
+    }
+    expect((await alertSweep(envOf(db), "admin", NOW)).sent).toEqual(["doubles:1"]);
+    const lines = posts[0].split("\n");
+    expect(lines[0]).toBe(
+      "hs-slate (low priority): run 1 lists 17 California team-date(s) with two games (the first 15 below); " +
+        "MaxPreps still lists both, so check before posting:",
+    );
+    expect(lines).toHaveLength(16);
+  });
+
+  it("keeps /admin/status answering when the alerts table is missing", async () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(MIGRATION);
+    db.exec("DROP TABLE alerts");
+    addRun(db, 1, "done", hoursAgo(2), hoursAgo(1), "ca-first", null);
+    const res = await worker.fetch(new Request("https://hs-slate.test/admin/status?key=test-key"), envOf(db));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { latestRun: { run_id: number }; alerts: { error: string } };
+    expect(body.latestRun.run_id).toBe(1);
+    expect(body.alerts.error).toContain("no such table: alerts");
+  });
+
+  it("migration 0004 adds only the alerts outbox", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(MIGRATION);
+    const cols = db.prepare("SELECT name, pk, [notnull] AS nn FROM pragma_table_info('alerts') ORDER BY cid").all();
+    expect(cols).toEqual([
+      { name: "key", pk: 1, nn: 0 },
+      { name: "created_at", pk: 0, nn: 1 },
+      { name: "sent_at", pk: 0, nn: 0 },
+      { name: "text", pk: 0, nn: 0 },
+    ]);
+    db.prepare("INSERT INTO alerts (key, created_at) VALUES ('a', 'x')").run();
+    expect(() => db.prepare("INSERT INTO alerts (key, created_at) VALUES ('a', 'y')").run()).toThrow();
   });
 });
 

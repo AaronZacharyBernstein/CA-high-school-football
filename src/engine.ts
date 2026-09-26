@@ -44,6 +44,9 @@ export interface Env {
   DB: D1Database;
   FETCHER: DurableObjectNamespace;
   ADMIN_KEY?: string;
+  // Discord webhook for failure alerts (src/alerts.ts), a wrangler secret.
+  // Unset, alerts are only logged.
+  ALERT_WEBHOOK_URL?: string;
 }
 
 const BATCH_LIMIT = 250;
@@ -1025,8 +1028,11 @@ const IS_CA_EXPR = `CASE
 
 // The average of both ratings when both are fresh; otherwise the
 // California-scope side's own rating (report B.4 fallback).
+// Ratings carry 2 decimals, so their average needs 3; ROUND drops the binary
+// float residue ((40 + 19.23) / 2 is 29.615000000000002), which would
+// otherwise order tied games by noise instead of by kickoff.
 const AVG_EXPR = `(SELECT CASE
-    WHEN hf AND af THEN (hr + ar) / 2.0
+    WHEN hf AND af THEN ROUND((hr + ar) / 2.0, 3)
     WHEN hca AND hf THEN hr
     WHEN aca AND af THEN ar
   END

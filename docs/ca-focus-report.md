@@ -119,11 +119,11 @@ Answers to the questions asked during this discovery pass.
 |---|---|---|---|
 | Tracked teams | 1,760 | 1,406 (1,556 from Nov 1) | -354 (-20%) |
 | Requests per full sweep | 1,872 | about 1,535 (about 1,690 from Nov 1) | about -337 (-18%) |
-| MaxPreps requests per in-season week | about 11,000 (measured 10,240 to 11,337) | about 6,900 to 7,900 | about -32% |
+| MaxPreps requests per in-season week | about 11,000 (measured 10,240 to 11,337) | about 6,200 to 6,900 (6,900 to 7,900 before the approved FRI 12 UTC sweep) | about -40% |
 | Board games per regular season | 3,554 | about 5,600 (about 5,250 CA + 340 national) | about +57% |
 | Board games per in-season Friday (mean) | 254.9 | about 408 (388 CA + 20 national) | about +60% |
 | Peak Friday | 334 | about 455 | about +36% |
-| Largest daily patch | 1,608 | about 1,070 | about -33% |
+| Largest daily patch | 1,608 | about 1,020 (Wednesday; Friday's 1,070 before the approved FRI 12 UTC sweep) | about -37% |
 | Thursday 14 UTC patch | median 693.5, max 862 | near zero (look-ahead set about 760 to 1,065 teams, nearly all fetched about 3 hours earlier by the THU 11 UTC sweep) | about -99% |
 
 **The CA-first pivot needs fewer requests than today.** Pulling every
@@ -262,11 +262,11 @@ Caveats on these counts:
 | Metric | Value | Notes |
 |---|---|---|
 | Tracked teams | 1,406 | 1,052 CA list + 4 NIAA CA schools + 350 national pool; 1,556 from Nov 1 |
-| Ranking pages per sweep | 102 (105 from Nov 1) | see breakdown below |
+| Ranking pages per sweep | 102 (105 from Nov 1) | see breakdown below. Rehearsal (G Phase 7): 102 or 103, since OH page 2 is fetched when its page 1 ends within the provisional cut; 108 from Nov 1 |
 | Schedule fetches per sweep | 1,406 (1,556 from Nov 1) | |
 | Out-of-state enrichment per sweep | about 5 to 55, typically about 25 | see below |
-| Crossover checks | about 20 to 40 per season in total, cached per school | about 0 to 5 per sweep |
-| Requests per full sweep | about 1,535 (range 1,514 to 1,564); about 1,690 from Nov 1 | 1 buildId + ranking pages + schedules + enrichment |
+| Crossover checks | about 20 to 40 per season in total, cached per school | about 0 to 5 per sweep; the first California-first run pays the whole season's backlog at once (39 in the rehearsal) |
+| Requests per full sweep | about 1,535 (range 1,514 to 1,564); about 1,690 from Nov 1 | 1 buildId + ranking pages + schedules + enrichment. Rehearsal: 1,541 plus the one-time 39-check backlog (1,580); about 1,665 to 1,669 from Nov 1 |
 | Full sweeps per week | 3 | unchanged |
 | Daily patches per week | 7 | unchanged |
 
@@ -280,13 +280,17 @@ The 102 ranking pages break down as follows:
 
 At 500, TX and FL need a third page and OH a second (its #30,
 Austintown-Fitch at 62.61, is above the 62.15 floor), which is where the
-three extra November pages come from.
+three extra November pages come from. (The rehearsal simulated November
+with the 2026-09-24 ratings: 108 pages, with page 2 for FL, GA, IL, NC, OH,
+PA and TX and page 3 for TX and FL.)
 
 **Out-of-state enrichment** means one schedule fetch per out-of-state
 opponent that is in neither scope, plus one ranking page per (state, page)
 needed for its rating. Each opponent is refreshed at most weekly, for CA
 games from ET-today minus 7 days onward. Enrichment is busiest in August and
-near zero from October.
+tapers through October rather than reaching zero: the rehearsal projects
+about 19 opponents plus 5 rating pages on Oct 8, falling to about 3 plus 1
+by Nov 5, mostly the NIAA four's Nevada league opponents.
 
 Daily patches, weekly volume and drain times are in section E; the totals are
 in section D.
@@ -322,10 +326,10 @@ against an unlisted or out-of-state opponent, halved, gives about 5,330.
 | Regular season (Aug 13 to Nov 7) | about 5,250 (range 5,100 to 5,400): 5,110 to 5,300 by calendar, 5,330 per team |
 | All Fridays | about 4,430 (84%) |
 | In-season Friday (mean) | about 388 |
-| Peak Friday (Oct 23) | about 435 |
-| Lightest in-season Friday (Aug 21) | about 256 |
-| In-season Thursday (mean) | about 40 to 51 |
-| In-season Saturday (mean) | about 19 to 24 |
+| Peak Friday (Oct 23) | about 435 (rehearsal: Oct 23 429; the season's peak is Aug 28 at 439) |
+| Lightest in-season Friday (Aug 21) | about 256 (rehearsal 266) |
+| In-season Thursday (mean) | about 40 to 51 (rehearsal 50.3) |
+| In-season Saturday (mean) | about 19 to 24 (rehearsal 18.4) |
 | All non-Friday dates | about 680 to 870 |
 | CIF playoffs (mid-November to mid-December) | not measurable yet. A rough bracket-size estimate is 450 to 750 more games; re-measure from the scoreboard calendar once brackets post. |
 
@@ -353,8 +357,11 @@ Aug 28, 18 on Sep 4, then 1 to 3 per week in league play. Combining the
 scoreboards with the full-season schedules in D1:
 
 - **Games:** at least 95 in the season, best estimate 100 to 110, about 2% of
-  CA games.
-- **Distinct opponents:** at least 76, best estimate 80 to 90.
+  CA games. The rehearsal counted 113 (2.2%) for CIF schools, plus 34
+  involving the NIAA four, which the CA scoreboard sampled here omits: 147
+  in all.
+- **Distinct opponents:** at least 76, best estimate 80 to 90. The rehearsal
+  counted 86 for CIF schools, 103 with the NIAA four's opponents.
 
 They also cluster by program:
 
@@ -584,7 +591,8 @@ This was chosen during Q&A.
 - **Cost.** 350 schedules plus 52 non-CA ranking pages, against 1,659
   schedules and 103 non-CA ranking pages today.
 - **What it gives up.** Thursday and Saturday lists keep 89 of 259 truth
-  slots (34%). In-season they show 1 to 7 games, which becomes the "Top
+  slots (34%). In-season they show 0 to 7 games (the rehearsal has none on
+  Thursday Oct 22), which becomes the "Top
   games" list. At 500 this rises to 53% of slots.
 - **November.** Widening to 500 (floor 62.15 today) makes Nov 6 exact, for
   about +150 schedules and +3 ranking pages per sweep. 450 would not be
@@ -652,30 +660,30 @@ of both methods.
 | Metric | Current | Proposed | Absolute | Percent |
 |---|---|---|---|---|
 | Tracked teams | 1,760 | 1,406 | -354 | -20.1% |
-| Ranking pages per sweep | 111 | 102 | -9 | -8.1% |
+| Ranking pages per sweep | 111 | 102 (103 when OH page 2 is fetched, as in the rehearsal) | -9 | -8.1% |
 | Schedule fetches per sweep | 1,760 | 1,406 | -354 | -20.1% |
 | Out-of-state enrichment per sweep | 0 | about 25 (5 to 55) | about +25 | new |
 | Requests per full sweep | 1,872 | about 1,535 | about -337 | about -18.0% |
-| Full sweep drain | 9 ticks, 7.7 min | about 10 ticks (6.3 min of fetching plus added phases), about 9 to 10 min | about +1 tick | about +5% to +30% |
+| Full sweep drain | 9 ticks, 7.7 min | about 10 ticks (6.3 min of fetching plus added phases), about 9 to 10 min; the rehearsal took 11 (9 with nothing to enrich) | about +1 tick | about +5% to +30% |
 | Full sweeps per week | 3 | 3 | 0 | 0% |
 | Daily patches per week | 7 | 7 | 0 | 0% |
-| Median daily patch | 675 | about 80 to 90 (only Wed, Fri and Sat are large, at about 700 to 1,070) | about -590 | about -87% |
-| Peak daily patch | 1,608 | about 1,070 | about -540 | about -33% |
+| Median daily patch | 675 | about 80 to 90 (only Wed and Sat are large, at about 700 to 1,020; Friday is about 40 to 125 with the approved FRI 12 UTC sweep, about 760 to 1,070 before it) | about -590 | about -87% |
+| Peak daily patch | 1,608 | about 1,020 (Wednesday; Friday's 1,070 before the FRI 12 UTC sweep) | about -590 | about -37% |
 | Thursday 14 UTC patch | 693.5 median, 862 max | near zero with the freshness skip | about -690 | about -99% |
 | Thursday look-ahead set (before the skip) | 693.5 median | about 760 to 1,065 teams | about +70 to +370 | about +10% to +54% |
-| Patch pages per week | 4,617 to 5,714 (mean 5,338) | about 2,300 to 3,250 | about -2,560 at the midpoint | about -48% |
-| Requests per week | 10,240 to 11,337 (mean 10,961) | about 6,900 to 7,900 | about -3,560 at the midpoint | about -32% |
+| Patch pages per week | 4,617 to 5,714 (mean 5,338) | about 1,650 to 2,260 (2,300 to 3,250 before the FRI 12 UTC sweep) | about -3,380 at the midpoint | about -63% |
+| Requests per week | 10,240 to 11,337 (mean 10,961) | about 6,200 to 6,900 (6,900 to 7,900 before the FRI 12 UTC sweep) | about -4,410 at the midpoint | about -40% |
 | Board games per regular season | 3,554 | about 5,600 (about 5,250 CA + 340 national) | about +2,040 | about +57% |
 | Board games, all Fridays | 2,910 over 16 dates (mean 181.9) | about 4,680 over 14 dates (mean 334) | about +1,770 | about +61% |
 | Board games, in-season Friday mean | 254.9 | about 408 | about +153 | about +60% |
 | Board games, peak Friday | 334 | about 455 | about +121 | about +36% |
 | Board games, non-Fridays | 644 over 40 dates (mean 16.1) | about 870 over 34 dates (mean 25.6) | about +225 | about +35% |
-| Thursday mean (dates with games) | 21.0 | about 40 (in-season about 49) | about +19 | about +90% |
+| Thursday mean (dates with games) | 21.0 | about 40 (in-season about 49; rehearsal 50.3 for California alone, 53.6 with the national list) | about +19 | about +90% |
 | Saturday mean (dates with games) | 20.5 | about 24 (in-season about 26) | about +3 | about +15% |
 | National-scope games per season | 3,554 (the whole board) | 340 (246 on Fridays, 94 on other days) | about -3,210 | about -90% |
-| D1 teams rows | 7,845 | about 8,550 | about +700 | about +9% |
+| D1 teams rows | 7,845 | about 8,550 (8,609 after the rehearsal's first run) | about +700 | about +9% |
 | D1 games rows (end of regular season) | 18,195 | about 22,600 | about +4,400 | about +24% |
-| D1 size | 11.6 MB | about 13.7 MB | about +2.1 MB | about +18% |
+| D1 size | 11.6 MB | about 13.7 MB (about 14.7 MB per the rehearsal, +3 MB after one run) | about +2.1 MB | about +18% |
 | D1 rows written per full sweep (base rows, excluding index rows) | about 66,600 | about 55,000 | about -11,600 | about -18% |
 
 ## E. Operational impact
@@ -700,7 +708,7 @@ already handle that overlap.
 | MON 3-4 (Sun night ET) | 1,872 | about 1,535 (1,690 in November) | about 10 (7 fetch ticks plus about 3 phase boundaries) | about 110 |
 | THU 11-12 (Thu about 7am ET, 4am PT; 9-10 before 868d569) | 1,872 | same | same | about 110 |
 | FRI 12-13 (Fri about 8am ET, 5am PT; 3-4 UTC, Thu 11pm ET, until the Phase 7 deploy) | 1,872 | same | same | about 110 |
-| Daily 14-15 | 21 to 1,608 | near 0 to about 1,070; worst case about 1,270 if the skip rules are ever disabled | at most 6 | about 114 |
+| Daily 14-15 | 21 to 1,608 | near 0 to about 1,020 (1,070 before the FRI 12 UTC sweep); worst case about 1,270 if the skip rules are ever disabled | at most 6 | about 114 |
 
 Every window drains with more than 100 ticks to spare, and none needs a batch
 size change.
@@ -733,10 +741,10 @@ refreshed after its game (kickoff plus about 6 hours).
 | Tuesday | about 45 | about 90 | about 90 | about 90 | 63 |
 | Wednesday | about 705 | about 1,020 | about 1,020 | about 1,010 | 654 |
 | **Thursday** | **about 10 (look-ahead set about 760)** | **about 10 (look-ahead set about 1,065)** | **about 10** | **about 1,065** | **693.5** |
-| Friday | about 760 | about 1,070 | about 1,070 | about 1,080 | 748 |
+| Friday | about 760 (about 40 to 125 after the approved FRI 12 UTC sweep) | about 1,070 (about 40 to 125 after it) | about 1,070 | about 1,080 | 748 |
 | Saturday | about 720 | about 960 | about 1,050 | about 1,270 | 1,536 |
 | Sunday | about 80 | about 90 | about 960 | about 1,170 | 1,379 |
-| Week | about 2,330 | about 3,250 | about 4,250 | about 5,745 | 5,338 (mean) |
+| Week | about 2,330 (about 1,650 after the FRI 12 UTC sweep) | about 3,250 (about 2,260 after it) | about 4,250 | about 5,745 | 5,338 (mean) |
 
 **Thursday 14 UTC.** With all CA teams playing Friday, the look-ahead covers
 ET Thursday, Friday and Saturday. In a heavy week that is about 1,000 CA-side
@@ -744,7 +752,9 @@ teams (every CA team with a game those days plus their out-of-state
 opponents) and about 66 national teams: about 1,065 in total, against 693.5
 median and 862 max today. The THU 11 UTC full sweep fetched all of them
 about 3 hours earlier, so the 6-hour freshness skip leaves only a handful: new
-opponents, or anything that sweep failed on. If the Thursday sweep ever fails,
+opponents, anything that sweep failed on, and a structural residue of
+unlisted CA opponents no sweep refetches and enriched out-of-state opponents
+between their 6-day refreshes (1 to 8 teams in the rehearsal's dry run). If the Thursday sweep ever fails,
 the skip does not apply and the patch fetches the full 1,065. That drains in
 about 5 ticks, so the window has room for this fallback.
 
@@ -773,7 +783,9 @@ about 5 ticks, so the window has room for this fallback.
   teams. Playoffs will add several hundred more. The table ends the regular
   season at about 22,600 rows.
 - **Teams.** About +700 rows: 662 CA list schools not yet in D1, plus about
-  25 to 40 unlisted and out-of-state opponents. That makes about 8,550.
+  25 to 40 unlisted and out-of-state opponents. That makes about 8,550. The
+  rehearsal's first run added 764 (662, 49 new opponents and 53 rows seen
+  only on rankings lists), making 8,609.
 - **No cleanup needed.** The board filters by run, so no pruning is
   required. Rows of non-CA teams that leave the pool simply stop advancing
   last_seen_run.
@@ -781,7 +793,8 @@ about 5 ticks, so the window has room for this fallback.
   1,871 today.
 
 **Size.** At a measured 421 bytes per games row and 364 bytes per teams row
-(indexes included), the database grows about +2.1 MB, to about 13.7 MB. The
+(indexes included), the database grows about +2.1 MB, to about 13.7 MB (the
+rehearsal measured about +3 MB packed after one run, about 14.7 MB). The
 D1 limit is 10 GB per database, and 5 GB of account storage is included on
 Workers Paid.
 
@@ -1552,6 +1565,10 @@ Phase 5 as built (2026-09-26), per the layout decisions above:
    preview first). The Phase 3 engine writes runs.engine, teams.ca_run and
    teams.pool_run, so without it every seed of both run types fails.
    Additive: the deployed pre-pivot worker keeps running against it.
+   Applied 2026-09-26 (Phase 7 decisions below). Migration 0004 (the alerts
+   table) must also be applied before the deploy: the new code reads it on
+   every tick and on /admin/status. NEEDS APPROVAL the same way; it is one
+   CREATE TABLE the pre-pivot worker never reads.
 3. Deploy. NEEDS APPROVAL. Deploy in two steps so the board is never
    empty: first the Phase 3 engine with the current API (its
    both-tracked join keeps serving a valid board), then drive the first
@@ -1617,7 +1634,7 @@ Phase 5 as built (2026-09-26), per the layout decisions above:
 - The board, Sep 25 to Oct 30 Fridays: 319, 379, 397, 422, 429, 418
   California games plus 20 national each. Season figures from the same
   data: peak Friday Aug 28 at 439 (B.3 expected Oct 23 at about 435; Oct 23
-  has 429); Aug 21 266 (about 256); Thursday mean 53.6 (40 to 51); Saturday
+  has 429); Aug 21 266 (about 256); Thursday mean 50.3 (40 to 51; 53.6 with the national list); Saturday
   mean 18.4 (19 to 24); 113 out-of-state California games (2.2%) plus 34
   involving the NIAA four, 147 in all (B.4 said 100 to 110; the CA
   scoreboard it sampled omits the NIAA four); 86 distinct out-of-state
@@ -1659,6 +1676,147 @@ Phase 5 as built (2026-09-26), per the layout decisions above:
   production run is driven by /admin/run, paced about one call a minute
   like cron (the rehearsal's back-to-back calls sustained about 15 req/s
   for 90 s, more than production's cron cadence ever sends).
+
+**Phase 7 decisions (Aaron, 2026-09-26).**
+
+- Rehearsal approved and run (block above).
+- Migration 0003 applied remotely on 2026-09-26 at about 14:15 UTC, after
+  that day's patch run 72 finished: the read-only preview matched
+  (personal account 53707670fa34619d593a16e116692aff; only
+  0003_ca_first.sql pending; teams, games and runs at 13, 14 and 8 columns;
+  no live run), `npx wrangler d1 migrations apply hs-slate --remote` ran 20
+  commands in 73 ms, and the post-check showed 26, 16 and 9 columns, row
+  counts unchanged (7,845 teams, 18,196 games, 72 runs), every new column
+  NULL, and the live board still serving run 71. The pre-pivot worker runs
+  on this schema until the deploy.
+- Deploy: Option B, one deploy, Tuesday 2026-09-29 at 16:00 UTC, clear of
+  every sweep and patch window, scheduled in the working session (preflight
+  from 15:40 UTC). Tuesday rather than Wednesday because of the rollback
+  hazard in the rehearsal block.
+- Abort criteria: the first production run not finalized within 30
+  minutes of the first /admin/run call, or a circuit-breaker trip. Then,
+  in order:
+  1. Stop driving: no further /admin/run call until step 3 is done (the
+     pre-pivot worker would adopt the orphaned run).
+  2. `npx wrangler rollback` with the version id recorded in preflight and
+     `--message "abort CA-first deploy"`. Never without the id: without
+     one, wrangler rolls back to the newest deployment but one, and after
+     any later secret change that is the pivot deploy itself. If a secret
+     changed since that version, wrangler asks to confirm (it
+     auto-accepts outside a terminal).
+  3. Pre-approved: log the orphan with a read-only
+     `SELECT run_id, status, engine, started_at, notes FROM runs WHERE
+     status IN ('seeding','active')`, then run, with that run's id,
+     `UPDATE runs SET status='failed', finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+     notes=COALESCE(notes || '; ', '') || 'deploy aborted and rolled back; board kept on the previous run'
+     WHERE run_id = (that id) AND status IN ('seeding','active') AND engine='ca-first'`
+     through `npx wrangler d1 execute hs-slate --remote --command`.
+  4. Bring master in sync with production: push a branch ca-first-pivot at
+     the current tip, `git revert` the pivot commits on master back to
+     5600935's code (no history rewrite), push, and run `npx wrangler
+     triggers deploy` so the live crons match master (FRI 3-4 UTC) again,
+     since a rollback does not revert triggers.
+  5. Check /api/meta and /api/games serve the previous board, and report.
+- Friday sweep moved to FRI 12-13 UTC, shipping with the deploy.
+- Failure alerts: Discord webhook, built before the deploy (below).
+- avg_score rounded to 3 decimals at finalize (ratings carry 2), so float
+  residue no longer reorders tied games.
+
+**Deploy runbook (Tuesday 2026-09-29).**
+
+1. Preflight from 15:40 UTC; any failure stops the deploy:
+   - `npx wrangler whoami` shows the personal account
+     (53707670fa34619d593a16e116692aff) and nothing else;
+   - `git status` clean, and after `git fetch`, `git rev-parse master`
+     equals `git rev-parse origin/master`;
+   - `npx vitest run`, `npx tsc --noEmit -p .`, and in web/ `npx tsc
+     --noEmit -p .` then `npx vite build` (web/dist is gitignored, so it
+     must be built from the verified checkout, last, right before step 2);
+   - `npx wrangler deployments list`: record the active version id as the
+     rollback target;
+   - production /admin/status and /api/meta: no run seeding or active of
+     either type, and the 14 UTC patch finished (the pre-pivot
+     /admin/status has no alerts field; that is expected);
+   - `npx wrangler d1 migrations list hs-slate --remote` shows nothing
+     pending: 0003 and 0004 both applied. If 0004 is pending, stop.
+2. At 16:00 UTC, `npx wrangler deploy` (code, frontend and the new cron).
+   The board then shows "waiting for the first California-first sweep".
+   Right after: /admin/status must return 200 with an `alerts` array, and
+   if the webhook secret is set, /admin/alert-test must return
+   `{"configured":true,"sent":true,"status":204}` with the message arriving
+   in Discord.
+3. Drive the first run with /admin/run about once a minute (no cron fires
+   at 16 UTC), stopping on done or failed; a trip reports failed with a
+   note starting "circuit breaker:". Never call it again after it ends: an
+   admin tick would seed a second run.
+4. On success, check the board against the rehearsal (about 379 California
+   games and 20 national on Fri Oct 2), take phone screenshots, report. Then
+   watch the Wednesday 14 UTC patch (about 700 to 1,000 pages), the
+   Thursday 11 UTC sweep (its notes should read that Thursday's CA list
+   date), the Thursday 14 UTC patch (1 to 8), and the Friday 12 UTC sweep
+   and 14 UTC patch (about 100).
+5. On an abort, the numbered steps in the decisions above.
+6. The next cron tick with the webhook set (the Wednesday 14 UTC patch)
+   posts the one-time "alerts armed" message; if it does not arrive, cron
+   egress to Discord is refused and alerts need another route.
+
+**Failure alerts as built (2026-09-26).**
+
+- src/alerts.ts: every tick, cron or admin, ends with `alertSweep` (wired
+  in index.ts after the tick settles; it never throws). It posts to the
+  Discord webhook in the `ALERT_WEBHOOK_URL` secret, and only logs when it
+  is unset.
+- Triggers (chosen by Aaron): a California-first full run ending `failed`
+  (finalize guard, abandoned seed, timeout, superseded) or `tripped`, a
+  `patch_tripped` patch, a full run still seeding or active 3 hours after
+  it started, a dead man (no full run finished in 4 days, once per UTC
+  day), and, at low priority once per finished run, California teams with
+  two games on one upcoming Pacific date (the rehearsal found Arroyo on Oct
+  16 and Muir on Oct 30; teams carry their city, at most 15 lines, with the
+  total in the header). Patch timeouts do not alert. Once ever, the first
+  cron tick with a webhook posts "alerts armed", proving the cron egress
+  path real alerts use (MaxPreps once refused every cron-context request).
+- The dead man runs inside ticks, so it sees the full-run crons stopping or
+  every seed failing, not total silence (every trigger gone, the account
+  suspended, a Worker that throws at startup). A failed Friday sweep can go
+  unreported until Tuesday (Thursday to Monday is 3.6 days).
+- Texts name the board truthfully: "The board keeps serving run N" only when
+  N is California-first; before the first one finishes they say the board
+  is empty ("waiting for the first California-first sweep").
+- Delivery: an outbox in the new `alerts` table (migration 0004, one
+  CREATE TABLE). Each alert is claimed once by key (`run:73:failed`,
+  `run:73:stuck`, `deadman:2026-10-05`, `doubles:73`); a failed post
+  deletes the claim so the next tick retries, and a claim whose post never
+  finished is retaken after 10 minutes. A finished run with no double
+  bookings records its key without posting, so the check does not repeat;
+  without a webhook the check does not run at all. A post the invocation
+  dies after, before sent_at is written, goes out again 10 minutes later
+  (at least once; Discord webhooks take no idempotency key). At most 4
+  posts per sweep; texts are cut to Discord's limit. Runs started over 7
+  days ago and pre-pivot runs never alert, so history does not replay on
+  the first deploy or when the secret is set late.
+- The webhook URL is the credential: it is validated before any fetch (a
+  quoted or non-https value is refused), and no log line contains it; a
+  refused post logs its HTTP status and retry-after.
+- /admin/alert-test posts one unrecorded test message and returns
+  `{ configured, sent, status }`; it exists only once this code is deployed
+  (the pre-pivot worker answers the path with its plain-text banner and
+  posts nothing). /admin/status lists the 5 newest alerts, and still
+  answers if the alerts table is missing.
+- Tests: 15 in test/engine.test.ts (each trigger, dedupe, retry after a
+  failed post, retaking a stale claim, lookback and pre-pivot exclusions,
+  the empty-board wording, the armed message, no webhook, the post and
+  list caps, truncation, URL redaction and refused-post logging, never
+  throwing, a missing alerts table, and the wiring into admin ticks, cron
+  ticks, /admin/status and /admin/alert-test).
+- Setup (Aaron): create a webhook in a Discord server (Server Settings,
+  Integrations, Webhooks, New Webhook, Copy Webhook URL). Then add it in the
+  Cloudflare dashboard (Workers & Pages, hs-slate, Settings, Variables and
+  Secrets, Add, type Secret, name ALERT_WEBHOOK_URL, paste, Deploy), or with
+  `npx wrangler secret put ALERT_WEBHOOK_URL` in your own terminal, so the
+  URL never passes through a chat. Setting a secret deploys a new version of
+  the currently live code, which ignores it; the Tuesday preflight records
+  whatever version is active then as the rollback target.
 
 **Phase 8: docs.**
 
