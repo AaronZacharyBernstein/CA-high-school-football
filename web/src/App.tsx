@@ -1,145 +1,292 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ALL,
+  FEATURED,
+  PT,
+  addDays,
+  dateParts,
+  featuredHeading,
+  filterGames,
+  filtersActive,
+  gameLine,
+  isNiaa,
+  isOos,
+  kickoffPt,
+  localHint,
+  nameHit,
+  rankTag,
+  scopedOptions,
+  scoreOf,
+  scoreTitle,
+  sectionCounts,
+  sectionKey,
+  sectionSlug,
+  shortSection,
+  slugLabel,
+  todayPt,
+  weakerRating,
+  type DatesResponse,
+  type Game,
+  type GamesResponse,
+  type Scope,
+  type TeamInfo,
+} from "./lib";
 
-interface TeamInfo {
-  schoolId: string;
-  name: string;
-  city: string | null;
-  state: string | null;
-  stateRank: number | null;
-  natlRank: number | null;
-  rating: number | null;
-  record: string | null;
-  mascotUrl: string | null;
-}
+// California-first board (docs/ca-focus-report.md, section F and G Phase 5).
+// Layout decided 2026-09-26: the California tab shows the top 10 games by
+// average rating as cards, then every other game as a compact row, in one
+// flat list; every row renders, with off-screen rows lazily painted. The
+// National tab is the day's top games between national-pool teams.
 
-interface Game {
-  contestId: string;
-  dateLocal: string;
-  kickoffLocal: string;
-  kickoffEt: string;
-  neutral: boolean;
-  venueCity: string | null;
-  venueState: string | null;
-  boxUrl: string | null;
-  status: string;
-  matchupScore: number | null;
-  home: TeamInfo;
-  away: TeamInfo;
-}
+// A list older than this refetches when shown again (the tab returns to the
+// foreground, or its date is revisited), so a daily patch or a new sweep
+// shows without a reload.
+const STALE_MS = 5 * 60 * 1000;
 
-interface GamesResponse {
-  date: string;
-  runId: number | null;
-  games: Game[];
-  note?: string;
-}
+// ---------------------------------------------------------------------------
+// Small pieces
 
-const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
-function todayEt(): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/New_York",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date());
-}
-
-function addDays(date: string, days: number): string {
-  const [y, m, d] = date.split("-").map(Number);
-  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
-}
-
-function dateParts(date: string): { weekday: string; day: number; month: string } {
-  const [y, m, d] = date.split("-").map(Number);
-  const wd = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
-  return { weekday: WEEKDAYS[wd], day: d, month: MONTHS[m - 1] };
-}
-
-// "2026-08-28T20:30:00-04:00" -> "Fri 8:30 PM ET"
-function fmtKickoffEt(iso: string): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(iso);
-  if (!m) return iso;
-  const { weekday } = dateParts(`${m[1]}-${m[2]}-${m[3]}`);
-  const h = Number(m[4]);
-  const h12 = h % 12 === 0 ? 12 : h % 12;
-  return `${weekday} ${h12}:${m[5]} ${h < 12 ? "AM" : "PM"} ET`;
-}
-
-function rankLine(t: TeamInfo): string {
-  const st = t.stateRank != null && t.state ? `#${t.stateRank} ${t.state}` : (t.state ?? "");
-  const natl = t.natlRank != null ? `#${t.natlRank} natl` : "- natl";
-  return `${st} / ${natl}`;
-}
-
-function TeamRow({ team, prefix }: { team: TeamInfo; prefix?: string }) {
-  const [imgOk, setImgOk] = useState(true);
+function Mascot({ team }: { team: TeamInfo }) {
+  const [ok, setOk] = useState(true);
+  if (team.mascotUrl && ok) {
+    return (
+      <img
+        src={team.mascotUrl}
+        alt=""
+        loading="lazy"
+        onError={() => setOk(false)}
+        className="size-6 shrink-0 rounded-full bg-zinc-800 object-contain"
+      />
+    );
+  }
+  const initials = team.name
+    .split(/[\s.-]+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((w) => w[0])
+    .join("")
+    .toUpperCase();
   return (
-    <div className="flex items-center gap-2 min-w-0">
-      {prefix ? (
-        <span className="w-5 shrink-0 text-right text-xs text-zinc-500">{prefix}</span>
-      ) : (
-        <span className="w-5 shrink-0" />
+    <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-zinc-800 text-[9px] font-bold text-zinc-300">
+      {initials}
+    </span>
+  );
+}
+
+function Tags({ team }: { team: TeamInfo }) {
+  if (isNiaa(team)) {
+    return (
+      <span className="shrink-0 rounded bg-emerald-900/60 px-1 text-[9px] font-bold uppercase text-emerald-300">NIAA</span>
+    );
+  }
+  if (isOos(team)) {
+    // The rank already names the state ("#57 NV") whenever it shows.
+    const state = rankTag(team, "ca") === "-" && team.homeState ? ` ${team.homeState}` : "";
+    return (
+      <span className="shrink-0 rounded bg-sky-900/60 px-1 text-[9px] font-bold uppercase text-sky-300">OOS{state}</span>
+    );
+  }
+  return null;
+}
+
+function Name({ team, prefix, hit }: { team: TeamInfo; prefix?: string; hit: boolean }) {
+  const text = `${prefix ? `${prefix} ` : ""}${team.name}`;
+  return <span className={"truncate font-semibold " + (hit ? "text-amber-300" : "")}>{text}</span>;
+}
+
+// Copy for pages served without the Clipboard API (plain http, e.g. the dev
+// server opened from a phone).
+function legacyCopy(text: string): boolean {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  }
+  ta.remove();
+  return ok;
+}
+
+function CopyButton({ g }: { g: Game }) {
+  const [state, setState] = useState<"idle" | "done" | "failed">("idle");
+  const timer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  const flash = (s: "done" | "failed") => {
+    setState(s);
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setState("idle"), 1500);
+  };
+  const label = state === "done" ? "Copied" : state === "failed" ? "Copy failed" : "Copy";
+  return (
+    <button
+      type="button"
+      aria-label={state === "idle" ? "Copy game line" : label}
+      onClick={async () => {
+        const text = gameLine(g);
+        try {
+          if (!navigator.clipboard) throw new Error("no Clipboard API");
+          await navigator.clipboard.writeText(text);
+          flash("done");
+        } catch {
+          flash(legacyCopy(text) ? "done" : "failed");
+        }
+      }}
+      className={
+        "rounded px-1.5 py-1 text-xs hover:text-amber-300 " + (state === "failed" ? "text-red-400" : "text-zinc-500")
+      }
+    >
+      {label}
+    </button>
+  );
+}
+
+const BADGE =
+  "rounded-md border border-amber-400/20 bg-amber-400/10 px-2 py-0.5 text-sm font-bold text-amber-300 tabular-nums";
+
+function ScoreBadge({ g, scope }: { g: Game; scope: Scope }) {
+  const [open, setOpen] = useState(false);
+  const s = scoreOf(g, scope);
+  const text = s != null ? s.toFixed(1) : "-";
+  const title = scoreTitle(g, scope);
+  // The national score already is the weaker side's rating.
+  if (scope === "natl") {
+    return (
+      <span title={title} className={BADGE}>
+        {text}
+      </span>
+    );
+  }
+  // The California average: a tap (hover has no touch equivalent) shows
+  // the weaker side's rating under it.
+  const weaker = weakerRating(g);
+  return (
+    <span className="flex flex-col items-end">
+      <button
+        type="button"
+        title={title}
+        aria-label={title}
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+        className={BADGE}
+      >
+        {text}
+      </button>
+      {open && (
+        <span className="text-[10px] text-zinc-400 tabular-nums">
+          {weaker != null ? `min ${weaker.toFixed(1)}` : "CA rating only"}
+        </span>
       )}
-      {team.mascotUrl && imgOk ? (
-        <img
-          src={team.mascotUrl}
-          alt=""
-          loading="lazy"
-          onError={() => setImgOk(false)}
-          className="size-6 shrink-0 rounded-full bg-zinc-800 object-contain"
-        />
-      ) : (
-        <span className="size-6 shrink-0 rounded-full bg-zinc-800" />
-      )}
-      <span className="truncate font-semibold">{team.name}</span>
+    </span>
+  );
+}
+
+function TeamLine({ team, prefix, scope, hit }: { team: TeamInfo; prefix?: string; scope: Scope; hit: boolean }) {
+  return (
+    <div className="flex min-w-0 items-center gap-2">
+      <Mascot team={team} />
+      <Name team={team} prefix={prefix} hit={hit} />
+      {/* On the national list every team is out of state: no tags there. */}
+      {scope === "ca" && <Tags team={team} />}
       <span className="shrink-0 text-sm text-zinc-400 tabular-nums">{team.record ?? ""}</span>
-      <span className="ml-auto shrink-0 pl-2 text-xs text-zinc-400 tabular-nums">
-        {rankLine(team)}
+      {/* State rank / national rank, a dash when absent (report B.1, F Shared 1). */}
+      <span className="ml-auto shrink-0 whitespace-nowrap pl-2 text-xs text-zinc-400 tabular-nums">
+        {rankTag(team, scope)} / {team.natlRank != null ? `#${team.natlRank}` : "-"} natl
       </span>
     </div>
   );
 }
 
-function GameCard({ game }: { game: Game }) {
+const GameCard = memo(function GameCard({
+  g,
+  scope,
+  hitAway,
+  hitHome,
+  index,
+}: {
+  g: Game;
+  scope: Scope;
+  hitAway: boolean;
+  hitHome: boolean;
+  index?: number;
+}) {
+  const hint = scope === "natl" ? localHint(g) : null;
+  const sections = scope === "ca" ? [...new Set([sectionKey(g.away), sectionKey(g.home)].filter(Boolean))] : [];
   return (
     <article className="rounded-xl border border-zinc-800 bg-zinc-900 p-3">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-sm font-medium text-zinc-300">
-          {fmtKickoffEt(game.kickoffEt)}
-          {game.neutral && (
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2 pt-0.5 text-sm font-medium text-zinc-300">
+          {index != null && <span className="w-5 shrink-0 font-black text-amber-400 tabular-nums">{index}</span>}
+          <span className="truncate">
+            {kickoffPt(g)}
+            {hint && <span className="text-zinc-500"> ({hint})</span>}
+          </span>
+          {g.neutral && (
             <span className="rounded bg-sky-900/60 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-300">
               Neutral
             </span>
           )}
         </div>
-        <span className="rounded-md border border-amber-400/20 bg-amber-400/10 px-2 py-0.5 text-sm font-bold text-amber-300 tabular-nums">
-          {game.matchupScore != null ? game.matchupScore.toFixed(1) : "-"}
-        </span>
+        <ScoreBadge g={g} scope={scope} />
       </div>
       <div className="mt-2 flex flex-col gap-1.5">
-        <TeamRow team={game.away} />
-        <TeamRow team={game.home} prefix={game.neutral ? "vs" : "at"} />
+        <TeamLine team={g.away} scope={scope} hit={hitAway} />
+        <TeamLine team={g.home} prefix={g.neutral ? "vs" : "at"} scope={scope} hit={hitHome} />
       </div>
-      <div className="mt-2 flex items-center justify-between border-t border-zinc-800/60 pt-2 text-xs text-zinc-500">
-        <span>
-          {game.venueCity ?? "?"}, {game.venueState ?? "?"}
+      <div className="mt-2 flex items-center justify-between gap-2 border-t border-zinc-800/60 pt-2 text-xs text-zinc-500">
+        <span className="truncate">
+          {g.venueCity ?? "?"}, {g.venueState ?? "?"}
+          {sections.length > 0 && ` · ${sections.map((s) => shortSection(s as string)).join(" / ")}`}
         </span>
-        {game.boxUrl && (
-          <a
-            href={game.boxUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="font-medium text-amber-400/90 hover:text-amber-300"
-          >
-            MaxPreps &#8599;
-          </a>
-        )}
+        <span className="flex shrink-0 items-center gap-2">
+          <CopyButton g={g} />
+          {g.boxUrl && (
+            <a href={g.boxUrl} target="_blank" rel="noreferrer" className="font-medium text-amber-400/90 hover:text-amber-300">
+              MaxPreps &#8599;
+            </a>
+          )}
+        </span>
       </div>
     </article>
   );
+});
+
+function RowTeam({ team, prefix, hit }: { team: TeamInfo; prefix?: string; hit: boolean }) {
+  const rank = rankTag(team, "ca");
+  return (
+    <div className="flex min-w-0 items-center gap-1.5 text-[13px]">
+      <span className="w-12 shrink-0 whitespace-nowrap text-right text-[11px] text-zinc-500 tabular-nums">
+        {rank === "-" ? "" : rank}
+      </span>
+      <Mascot team={team} />
+      <Name team={team} prefix={prefix} hit={hit} />
+      <Tags team={team} />
+      <span className="shrink-0 text-xs text-zinc-400 tabular-nums">{team.record ?? ""}</span>
+    </div>
+  );
 }
+
+const GameRow = memo(function GameRow({ g, hitAway, hitHome }: { g: Game; hitAway: boolean; hitHome: boolean }) {
+  return (
+    <div className="lazy-row grid grid-cols-[1fr_auto] items-center gap-x-2 gap-y-0.5 border-b border-zinc-800/70 py-1.5">
+      <RowTeam team={g.away} hit={hitAway} />
+      <div className="row-span-2 flex flex-col items-end gap-0.5">
+        <ScoreBadge g={g} scope="ca" />
+        <span className="flex items-center gap-1 text-[11px] text-zinc-400">
+          {kickoffPt(g).replace(/^\w+ /, "").replace(" PT", "")}
+          <CopyButton g={g} />
+        </span>
+      </div>
+      <RowTeam team={g.home} prefix={g.neutral ? "vs" : "at"} hit={hitHome} />
+    </div>
+  );
+});
 
 function DateChip({
   date,
@@ -155,7 +302,10 @@ function DateChip({
   const { weekday, day, month } = dateParts(date);
   return (
     <button
+      type="button"
       onClick={onClick}
+      aria-pressed={selected}
+      aria-label={`${weekday} ${month} ${day}${count != null ? `, ${count} ${count === 1 ? "game" : "games"}` : ""}`}
       className={
         "flex min-w-[3.4rem] shrink-0 flex-col items-center rounded-lg border px-2 py-1.5 transition-colors " +
         (selected
@@ -164,114 +314,307 @@ function DateChip({
       }
     >
       <span className="text-[10px] font-medium uppercase">{weekday}</span>
-      <span className="text-base font-bold leading-tight tabular-nums">
-        {day === 1 || selected ? `${month} ${day}` : day}
-      </span>
+      <span className="text-base font-bold leading-tight tabular-nums">{day === 1 || selected ? `${month} ${day}` : day}</span>
       <span
         className={
           "mt-0.5 rounded-full px-1.5 text-[10px] font-semibold tabular-nums " +
           (selected ? "bg-zinc-950/15 text-zinc-900" : count ? "bg-zinc-800 text-zinc-300" : "text-zinc-600")
         }
       >
-        {count ?? 0}
+        {/* A dot while the count is unknown (loading, or /api/dates failed). */}
+        {count ?? "·"}
       </span>
     </button>
   );
 }
 
-export default function App() {
-  const [selected, setSelected] = useState(todayEt);
-  const [games, setGames] = useState<Game[] | null>(null);
-  const [note, setNote] = useState<string | null>(null);
-  const [counts, setCounts] = useState<Record<string, number>>({});
-  const [updatedAt, setUpdatedAt] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [stateFilter, setStateFilter] = useState<string | null>(null);
-
-  const stripDates = useMemo(
-    () => Array.from({ length: 14 }, (_, i) => addDays(selected, i - 3)),
-    [selected],
+function Chip({ label, ariaLabel, on, onClick }: { label: string; ariaLabel: string; on: boolean; onClick: () => void }) {
+  const ref = useRef<HTMLButtonElement | null>(null);
+  // Bring the active chip into the bar's view, horizontally only (never
+  // scrolling the page).
+  useEffect(() => {
+    const el = ref.current;
+    const bar = el?.parentElement;
+    if (!on || !el || !bar) return;
+    const start = el.offsetLeft;
+    const end = start + el.offsetWidth;
+    if (start < bar.scrollLeft || end > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = Math.max(0, start - 16);
+  }, [on]);
+  return (
+    <button
+      ref={ref}
+      type="button"
+      onClick={onClick}
+      aria-pressed={on}
+      aria-label={ariaLabel}
+      className={
+        "shrink-0 rounded-full border px-3 py-1 text-xs font-medium " +
+        (on ? "border-amber-400/60 bg-amber-400/10 text-amber-300" : "border-zinc-800 bg-zinc-900 text-zinc-400")
+      }
+    >
+      {label}
+    </button>
   );
+}
 
-  const loadGames = useCallback(async (date: string) => {
-    setGames(null);
-    setError(null);
+// 16 px on touch screens: iOS zooms the page into any smaller focused field.
+const FIELD =
+  "min-w-0 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 pointer-coarse:text-base";
+
+function Select({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  options: string[];
+  onChange: (v: string) => void;
+}) {
+  // A value missing from this date's options (kept across a date change or
+  // from a shared link) still shows as selected, so it can be cleared.
+  const opts = value !== ALL && !options.includes(value) ? [value, ...options] : options;
+  return (
+    <select aria-label={label} value={value} onChange={(e) => onChange(e.target.value)} className={`${FIELD} flex-1`}>
+      <option value={ALL}>{`${label}: all`}</option>
+      {opts.map((o) => (
+        <option key={o} value={o}>
+          {o}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// URL state: tab, date and California filters, so a slate can be shared.
+
+interface View {
+  tab: Scope;
+  date: string;
+  // A sectionSlug, or ALL; division and league apply only with a section.
+  section: string;
+  division: string;
+  league: string;
+  q: string;
+}
+
+const isRealDate = (d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d) && addDays(d, 0) === d;
+
+function readView(): View {
+  const p = new URLSearchParams(window.location.search);
+  const date = p.get("date");
+  const section = sectionSlug(p.get("section") ?? "");
+  return {
+    tab: p.get("tab") === "natl" ? "natl" : "ca",
+    date: date && isRealDate(date) ? date : todayPt(),
+    section: section || ALL,
+    division: section ? (p.get("division") ?? ALL) : ALL,
+    league: section ? (p.get("league") ?? ALL) : ALL,
+    q: p.get("q") ?? "",
+  };
+}
+
+function writeView(v: View): void {
+  const p = new URLSearchParams();
+  if (v.tab !== "ca") p.set("tab", v.tab);
+  // Always dated, so a shared link keeps its slate on later days.
+  p.set("date", v.date);
+  if (v.tab === "ca") {
+    if (v.section !== ALL) {
+      p.set("section", v.section);
+      if (v.division !== ALL) p.set("division", v.division);
+      if (v.league !== ALL) p.set("league", v.league);
+    }
+    if (v.q) p.set("q", v.q);
+  }
+  window.history.replaceState(null, "", `?${p.toString()}`);
+}
+
+// ---------------------------------------------------------------------------
+
+type Counts = { ca: Record<string, number>; natl: Record<string, number> };
+
+export default function App() {
+  const [view, setView] = useState<View>(readView);
+  const [today, setToday] = useState(todayPt);
+  const [data, setData] = useState<Record<string, GamesResponse>>({});
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [counts, setCounts] = useState<Counts>({ ca: {}, natl: {} });
+  const [updatedAt, setUpdatedAt] = useState<string | null>(null);
+  // Bumped when the page returns to the foreground: counts and "updated"
+  // refetch, and the current list if it is stale.
+  const [refresh, setRefresh] = useState(0);
+  const key = `${view.tab}|${view.date}`;
+  const resp = data[key];
+  const error = errors[key];
+
+  // The URL mirrors the view once the user changes it (a bare "/" keeps
+  // meaning today). It is written outside the state updater, debounced so
+  // typing stays under Safari's history rate limit, and guarded so a
+  // throttled write cannot take the page down.
+  const touched = useRef(false);
+  const update = useCallback((patch: Partial<View>) => {
+    touched.current = true;
+    setView((v) => ({ ...v, ...patch }));
+    // A new tab, date or filter is a new list: open it at its top.
+    if (Object.keys(patch).some((k) => k !== "q")) window.scrollTo({ top: 0 });
+  }, []);
+  useEffect(() => {
+    if (!touched.current) return;
+    const t = window.setTimeout(() => {
+      try {
+        writeView(view);
+      } catch {
+        // Rate limited: the next change writes the URL again.
+      }
+    }, 250);
+    return () => window.clearTimeout(t);
+  }, [view]);
+
+  const stripDates = useMemo(() => Array.from({ length: 14 }, (_, i) => addDays(view.date, i - 3)), [view.date]);
+
+  const inflight = useRef(new Set<string>());
+  const fetchedAt = useRef<Record<string, number>>({});
+  const load = useCallback(async (tab: Scope, date: string) => {
+    const k = `${tab}|${date}`;
+    if (inflight.current.has(k)) return;
+    inflight.current.add(k);
+    setErrors((e) => ({ ...e, [k]: "" }));
     try {
-      const res = await fetch(`/api/games?date=${date}`);
+      const res = await fetch(`/api/games?date=${date}&scope=${tab}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as GamesResponse;
-      setGames(data.games);
-      setNote(data.note ?? null);
+      const body = (await res.json()) as GamesResponse;
+      fetchedAt.current[k] = Date.now();
+      setData((d) => ({ ...d, [k]: body }));
     } catch (err) {
-      setError(String(err));
+      setErrors((e) => ({ ...e, [k]: String(err) }));
+    } finally {
+      inflight.current.delete(k);
     }
   }, []);
 
+  // Load the current list when missing or stale. A failed load waits for
+  // Retry instead of looping.
   useEffect(() => {
-    void loadGames(selected);
-    setStateFilter(null);
-  }, [selected, loadGames]);
+    const stale = Date.now() - (fetchedAt.current[key] ?? 0) > STALE_MS;
+    if ((!data[key] || stale) && !errors[key]) void load(view.tab, view.date);
+  }, [key, view.tab, view.date, data, errors, load, refresh]);
 
   useEffect(() => {
     const from = stripDates[0];
     const to = stripDates[stripDates.length - 1];
+    let live = true;
     fetch(`/api/dates?from=${from}&to=${to}`)
-      .then((r) => r.json())
-      .then((d: { dates: Record<string, number> }) => setCounts((c) => ({ ...c, ...d.dates })))
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json() as Promise<DatesResponse>;
+      })
+      .then((d) => {
+        if (!live) return;
+        // Every day in the window is written, so a date the API stops
+        // returning drops to 0 instead of keeping an old count.
+        setCounts((c) => {
+          const ca = { ...c.ca };
+          const natl = { ...c.natl };
+          for (const day of stripDates) {
+            ca[day] = d.ca?.[day] ?? 0;
+            natl[day] = d.natl?.[day] ?? 0;
+          }
+          return { ca, natl };
+        });
+      })
       .catch(() => undefined);
-  }, [stripDates]);
+    return () => {
+      live = false;
+    };
+  }, [stripDates, refresh]);
 
   useEffect(() => {
     fetch("/api/meta")
-      .then((r) => r.json())
-      .then((d: { runs: { status: string; finished_at: string | null }[] }) => {
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json() as Promise<{ runs: { status: string; finished_at: string | null }[] }>;
+      })
+      .then((d) => {
         const done = d.runs.find((r) => r.status === "done");
-        if (done?.finished_at) setUpdatedAt(done.finished_at.slice(0, 10));
+        if (done?.finished_at) {
+          setUpdatedAt(
+            new Intl.DateTimeFormat("en-US", { timeZone: PT, month: "short", day: "numeric" }).format(
+              new Date(done.finished_at),
+            ),
+          );
+        }
       })
       .catch(() => undefined);
+  }, [refresh]);
+
+  // Back in the foreground: move an undated board to the new day and
+  // refresh what may have changed.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      const t = todayPt();
+      setToday(t);
+      if (!touched.current && !new URLSearchParams(window.location.search).has("date")) {
+        setView((v) => (v.date === t ? v : { ...v, date: t }));
+      }
+      setRefresh((n) => n + 1);
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
   }, []);
 
-  const states = useMemo(() => {
-    const s = new Map<string, number>();
-    for (const g of games ?? []) {
-      for (const st of new Set([g.home.state, g.away.state])) {
-        if (st) s.set(st, (s.get(st) ?? 0) + 1);
-      }
-    }
-    return [...s.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  }, [games]);
+  const games = resp?.games ?? null;
 
+  // California filters (pure, in lib.ts). The search runs on a deferred
+  // value so typing stays responsive over about 450 rows.
+  const q = useDeferredValue(view.q);
+  const query = q.trim();
+  const sections = useMemo(() => (view.tab === "ca" ? sectionCounts(games ?? []) : []), [games, view.tab]);
+  const chips = useMemo(() => {
+    const list = sections.map(([s, n]) => ({ slug: sectionSlug(s), label: shortSection(s), n }));
+    // The active section stays visible (lit, with 0) on a date where it has
+    // no games, so it can be cleared.
+    if (view.section !== ALL && !list.some((c) => c.slug === view.section)) {
+      list.push({ slug: view.section, label: slugLabel(view.section), n: 0 });
+    }
+    return list;
+  }, [sections, view.section]);
+  const scoped = useMemo(() => scopedOptions(games ?? [], view.section), [games, view.section]);
   const visible = useMemo(
     () =>
-      (games ?? []).filter(
-        (g) => !stateFilter || g.home.state === stateFilter || g.away.state === stateFilter,
-      ),
-    [games, stateFilter],
+      view.tab === "ca"
+        ? filterGames(games ?? [], { section: view.section, division: view.division, league: view.league, q })
+        : (games ?? []),
+    [games, view.tab, view.section, view.division, view.league, q],
   );
+  const anyFilter = filtersActive({ ...view, q });
 
-  // Right-edge fade on the state chip bar: shown only while more chips sit
-  // past the visible edge, so it reads as "scroll for more" and disappears
-  // at the end of the row.
+  // Right-edge fade on the section chip bar while chips sit past the edge.
   const chipBarRef = useRef<HTMLDivElement | null>(null);
   const [chipFade, setChipFade] = useState(false);
   const updateChipFade = useCallback(() => {
     const el = chipBarRef.current;
-    // 16 is the row's own px-4 trailing padding, which counts toward
-    // scrollWidth; below that only padding is left to scroll, so every chip
-    // is already fully visible and the fade must not show.
-    if (el) setChipFade(el.scrollWidth - el.clientWidth - el.scrollLeft > 16);
+    setChipFade(!!el && el.scrollWidth - el.clientWidth - el.scrollLeft > 16);
   }, []);
   useEffect(() => {
     updateChipFade();
     window.addEventListener("resize", updateChipFade);
     return () => window.removeEventListener("resize", updateChipFade);
-  }, [updateChipFade, states]);
+  }, [updateChipFade, chips]);
 
-  const today = todayEt();
+  // The active tab's badge is its loaded list; the other tab's is the count.
+  const tabCount = (tab: Scope) => (tab === view.tab && resp ? resp.games.length : counts[tab][view.date]);
+  const ready = !!resp?.pivotReady;
+  const total = games?.length ?? 0;
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100">
-      <header className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-950/85 backdrop-blur">
+      {/* Only the title, tabs and date strip stay pinned; the California
+          filters scroll with the list. */}
+      <header className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-950/90 backdrop-blur">
         <div className="mx-auto max-w-3xl px-4 pt-4">
           <div className="flex items-baseline justify-between">
             <h1 className="text-xl font-black tracking-tight">
@@ -279,9 +622,10 @@ export default function App() {
             </h1>
             <div className="flex items-center gap-3 text-xs text-zinc-500">
               {updatedAt && <span>updated {updatedAt}</span>}
-              {selected !== today && (
+              {view.date !== today && (
                 <button
-                  onClick={() => setSelected(today)}
+                  type="button"
+                  onClick={() => update({ date: today })}
                   className="rounded-md border border-zinc-700 px-2 py-0.5 font-medium text-zinc-300 hover:border-zinc-500"
                 >
                   Today
@@ -289,9 +633,36 @@ export default function App() {
               )}
             </div>
           </div>
+
+          <div className="mt-3 flex gap-1.5" role="group" aria-label="Game list">
+            {(["ca", "natl"] as Scope[]).map((tab) => {
+              const name = tab === "ca" ? "California" : "National";
+              const n = tabCount(tab);
+              return (
+                <button
+                  key={tab}
+                  type="button"
+                  aria-pressed={view.tab === tab}
+                  aria-label={n != null ? `${name}, ${n} ${n === 1 ? "game" : "games"}` : name}
+                  onClick={() => update({ tab })}
+                  className={
+                    "flex-1 rounded-lg border py-1.5 text-sm font-bold " +
+                    (view.tab === tab
+                      ? "border-amber-400 bg-amber-400 text-zinc-950"
+                      : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-600")
+                  }
+                >
+                  {name}
+                  <span className="ml-1.5 font-semibold opacity-70 tabular-nums">{n ?? "·"}</span>
+                </button>
+              );
+            })}
+          </div>
+
           <div className="no-scrollbar -mx-4 flex items-center gap-1.5 overflow-x-auto px-4 py-3">
             <button
-              onClick={() => setSelected((d) => addDays(d, -7))}
+              type="button"
+              onClick={() => update({ date: addDays(view.date, -7) })}
               aria-label="Back one week"
               className="shrink-0 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-3 text-zinc-400 hover:border-zinc-600"
             >
@@ -301,13 +672,14 @@ export default function App() {
               <DateChip
                 key={d}
                 date={d}
-                count={counts[d]}
-                selected={d === selected}
-                onClick={() => setSelected(d)}
+                count={counts[view.tab][d]}
+                selected={d === view.date}
+                onClick={() => update({ date: d })}
               />
             ))}
             <button
-              onClick={() => setSelected((d) => addDays(d, 7))}
+              type="button"
+              onClick={() => update({ date: addDays(view.date, 7) })}
               aria-label="Forward one week"
               className="shrink-0 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-3 text-zinc-400 hover:border-zinc-600"
             >
@@ -318,84 +690,161 @@ export default function App() {
       </header>
 
       <main className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-4">
-        {states.length > 1 && (
-          <div className="relative -mx-4">
-            <div
-              ref={chipBarRef}
-              onScroll={updateChipFade}
-              className="chip-scroll flex flex-nowrap gap-1.5 overflow-x-auto px-4 pb-1.5"
-            >
-              <button
-                onClick={() => setStateFilter(null)}
-                className={
-                  "shrink-0 rounded-full border px-3 py-1 text-xs font-medium " +
-                  (stateFilter === null
-                    ? "border-amber-400/60 bg-amber-400/10 text-amber-300"
-                    : "border-zinc-800 bg-zinc-900 text-zinc-400")
-                }
-              >
-                All {games?.length ?? 0}
-              </button>
-              {states.map(([st, n]) => (
-                <button
-                  key={st}
-                  onClick={() => setStateFilter((cur) => (cur === st ? null : st))}
-                  className={
-                    "shrink-0 rounded-full border px-3 py-1 text-xs font-medium " +
-                    (stateFilter === st
-                      ? "border-amber-400/60 bg-amber-400/10 text-amber-300"
-                      : "border-zinc-800 bg-zinc-900 text-zinc-400")
-                  }
-                >
-                  {st} {n}
-                </button>
-              ))}
-            </div>
-            {chipFade && (
+        {view.tab === "ca" && ready && total > 0 && (
+          <div className="flex flex-col gap-2">
+            <div className="relative -mx-4">
               <div
-                aria-hidden
-                className="pointer-events-none absolute inset-y-0 right-0 w-10 bg-gradient-to-l from-zinc-950 to-transparent"
-              />
+                ref={chipBarRef}
+                onScroll={updateChipFade}
+                className="chip-scroll flex flex-nowrap gap-1.5 overflow-x-auto px-4 pb-1"
+              >
+                <Chip
+                  label={`All ${total}`}
+                  ariaLabel={`All sections, ${total} ${total === 1 ? "game" : "games"}`}
+                  on={view.section === ALL}
+                  onClick={() => update({ section: ALL, division: ALL, league: ALL })}
+                />
+                {chips.map((c) => (
+                  <Chip
+                    key={c.slug}
+                    label={`${c.label} ${c.n}`}
+                    ariaLabel={`${c.label}, ${c.n} ${c.n === 1 ? "game" : "games"}`}
+                    on={view.section === c.slug}
+                    onClick={() =>
+                      update({ section: view.section === c.slug ? ALL : c.slug, division: ALL, league: ALL })
+                    }
+                  />
+                ))}
+              </div>
+              {chipFade && (
+                <div
+                  aria-hidden
+                  className="pointer-events-none absolute inset-y-0 right-0 w-10 bg-gradient-to-l from-zinc-950 to-transparent"
+                />
+              )}
+            </div>
+            <input
+              type="search"
+              value={view.q}
+              placeholder="Search team"
+              aria-label="Search team"
+              onChange={(e) => update({ q: e.target.value })}
+              className={`${FIELD} w-full placeholder:text-zinc-500`}
+            />
+            {view.section !== ALL && (
+              <div className="flex gap-1.5">
+                <Select
+                  label="Division"
+                  value={view.division}
+                  options={scoped.divisions}
+                  onChange={(division) => update({ division })}
+                />
+                <Select
+                  label="League"
+                  value={view.league}
+                  options={scoped.leagues}
+                  onChange={(league) => update({ league })}
+                />
+              </div>
             )}
           </div>
         )}
 
         {error && (
           <div className="rounded-xl border border-red-900 bg-red-950/40 p-4 text-sm text-red-300">
-            Could not load the board ({error}).{" "}
-            <button onClick={() => void loadGames(selected)} className="font-semibold underline">
+            {resp ? "Could not refresh the board" : "Could not load the board"} ({error}).{" "}
+            <button type="button" onClick={() => void load(view.tab, view.date)} className="font-semibold underline">
               Retry
             </button>
           </div>
         )}
 
-        {!error && games === null && (
+        {!error && !resp && (
           <>
             {[0, 1, 2, 3].map((i) => (
-              <div key={i} className="h-32 animate-pulse rounded-xl border border-zinc-800 bg-zinc-900" />
+              <div key={i} className="h-28 animate-pulse rounded-xl border border-zinc-800 bg-zinc-900" />
             ))}
           </>
         )}
 
-        {!error && games !== null && note && (
+        {resp && (resp.runId === null || resp.pivotReady === false) && (
           <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-6 text-center text-sm text-zinc-400">
-            No completed refresh yet. The board fills in after the first scrape run finishes.
+            {resp.runId === null
+              ? "No completed refresh yet. The board fills in after the first scrape run finishes."
+              : "The California-first board fills in after its first sweep finishes."}
           </div>
         )}
 
-        {!error && games !== null && !note && visible.length === 0 && (
+        {ready && total === 0 && (
           <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-6 text-center text-sm text-zinc-400">
-            No qualifying games on this date.
+            {view.tab === "ca" ? "No California games on this date." : "No national top games on this date."}
           </div>
         )}
 
-        {visible.map((g) => (
-          <GameCard key={g.contestId} game={g} />
-        ))}
+        {ready && total > 0 && visible.length === 0 && (
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-6 text-center text-sm text-zinc-400">
+            No games match these filters.{" "}
+            <button
+              type="button"
+              onClick={() => update({ section: ALL, division: ALL, league: ALL, q: "" })}
+              className="font-semibold text-amber-300 underline"
+            >
+              Clear filters
+            </button>
+          </div>
+        )}
+
+        {ready && view.tab === "ca" && visible.length > 0 && (
+          <>
+            <h2 className="text-[11px] font-extrabold uppercase tracking-wider text-zinc-500">
+              {featuredHeading(visible.length, anyFilter)}
+            </h2>
+            {visible.slice(0, FEATURED).map((g) => (
+              <GameCard
+                key={g.contestId}
+                g={g}
+                scope="ca"
+                hitAway={nameHit(g.away, query)}
+                hitHome={nameHit(g.home, query)}
+              />
+            ))}
+            {visible.length > FEATURED && (
+              <>
+                <h2 className="mt-2 text-[11px] font-extrabold uppercase tracking-wider text-zinc-500">
+                  Everything else, {visible.length - FEATURED} games
+                </h2>
+                <div className="flex flex-col">
+                  {visible.slice(FEATURED).map((g) => (
+                    <GameRow
+                      key={g.contestId}
+                      g={g}
+                      hitAway={nameHit(g.away, query)}
+                      hitHome={nameHit(g.home, query)}
+                    />
+                  ))}
+                </div>
+              </>
+            )}
+          </>
+        )}
+
+        {ready && view.tab === "natl" && visible.length > 0 && (
+          <>
+            <h2 className="text-[11px] font-extrabold uppercase tracking-wider text-zinc-500">
+              Top games{resp?.cut ? `, up to ${resp.cut}` : ""}
+            </h2>
+            {visible.map((g, i) => (
+              <GameCard key={g.contestId} g={g} scope="natl" hitAway={false} hitHome={false} index={i + 1} />
+            ))}
+          </>
+        )}
       </main>
 
-      <footer className="pb-8 pt-2 text-center text-xs text-zinc-600">
-        Matchup score is the weaker team's rating. Data from MaxPreps, private use only.
+      <footer className="px-4 pb-8 pt-2 text-center text-xs text-zinc-600">
+        {view.tab === "ca"
+          ? "Sorted by the average of both teams' ratings (the California team's own when the opponent has no fresh rating). "
+          : "Sorted by the weaker team's rating: a matchup is only as good as its weaker side. "}
+        Kickoffs in Pacific time. Data from MaxPreps, private use only.
       </footer>
     </div>
   );

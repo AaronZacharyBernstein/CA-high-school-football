@@ -40,7 +40,7 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 
 | Route | Description |
 |---|---|
-| `GET /` | The board (React SPA served as worker static assets) |
+| `GET /` | The board (React SPA served as worker static assets): California and National tabs, a date strip with the active tab's counts, and on the California tab section chips, division and league selects scoped to the chosen section, and a team search. The top 10 California games show as cards, the rest as compact rows (all rendered, off-screen rows lazily painted); national cards add the venue's local kickoff. Each game has a Copy button for an Instagram-ready line. Tab, date and filters live in the URL (`?tab=natl&date=2026-10-30`, `?date=2026-10-30&section=southern`), always dated once the view changes, so a shared slate keeps its day |
 | `GET /api/games?date=YYYY-MM-DD&scope=ca\|natl` | One list for a date (default today PT, scope `ca`), joined with both teams (list and physical state, section, division, league, guarded rank, rating and record). `ca` sorts by avg_score, `natl` by matchup_score with the day's cut (`cut` in the response). `pivotReady: false` while the serving run predates the California-first engine (read from runs.engine) |
 | `GET /api/dates?from=&to=` | Per-date counts for the date strip, one map per list: `{ ca: {...}, natl: {...} }`, the national count capped at the day's cut |
 | `GET /api/meta` | Recent runs |

@@ -45,3 +45,11 @@ html {
     display: none;
   }
 }
+
+/* California list rows: every row renders (decided 2026-09-26), and the
+   browser skips painting rows far off screen. The intrinsic size keeps the
+   scrollbar honest before a row is painted. */
+.lazy-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 52px;
+}

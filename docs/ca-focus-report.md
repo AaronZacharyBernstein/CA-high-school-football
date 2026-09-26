@@ -109,6 +109,8 @@ Answers to the questions asked during this discovery pass.
 | Default date and kickoff display | Pacific time (game dates stay venue-local `date_local`) |
 | Placeholder opponents ("Tournament Opponent", "Varsity Opponent", empty) | Hide |
 | National rank shown | Keep the editorial MaxPreps Top 100. The schedule payloads' computer national rank was offered and declined; it appears only in 8-man payloads (`teamContext.rankingsData` rankingType 0, "National", MaxPreps' 8-man national list, e.g. Florin #1612 in fixtures/schedule-ca-florin.json, and Delta #1696 in its live payload during discovery), never in 11-man payloads |
+| California list layout (asked 2026-09-26 with mockups of the real 2026-10-30 slate) | Top 10 by average as full cards, then compact two-line rows; one flat list sorted by average (section chips filter, no section headers); every row rendered with off-screen rows lazily painted (content-visibility), no "show more" |
+| Smaller F options (2026-09-26) | Yes: a local-kickoff hint on national cards, and a copy-game-line button for Instagram posts. No: stacked both-tab counts on date chips (counts follow the active tab), the national-tab explainer line |
 
 ## Headline numbers
 
@@ -941,14 +943,11 @@ about 25 on Saturday)**
 
 Every remote step is gated: nothing is deployed, migrated, or written remotely
 without explicit approval, and remote D1 changes are shown as exact SQL with a
-SELECT preview first. The discovery Q&A decisions are captured above. Three
-items are still open, and none of them changes without approval: the F
-layout options (density, grouping and rendering, plus F's smaller choices:
-stacked date-strip counts, a local-time hint on national cards, where the
-MIN badge shows, the national-tab note and the optional helpers), settled
-at the start of Phase 5 from local mockups; the Friday sweep, which the
+SELECT preview first. The decisions are captured above (the F layout
+choices were settled on 2026-09-26 from local mockups). Two items are still
+open, and neither changes without approval: the Friday sweep, which the
 Phase 3 cron review (item 10) recommends moving from FRI 3-4 UTC to FRI
-12-13 UTC; and the H.1 playoff follow-ups.
+12-13 UTC, and the H.1 playoff follow-ups.
 
 **Phase 1: parsers and config (pure code, fixture-tested, no behavior
 change).**
@@ -1366,6 +1365,73 @@ Phase 4 as built (2026-09-25):
 **Phase 5: frontend.** Tabs, filters and the chosen badges as in F. Density,
 grouping, rendering and the remaining F options are settled at the start of
 this phase, from local mockups.
+
+Phase 5 as built (2026-09-26), per the layout decisions above:
+
+- web/src/App.tsx: California and National tabs (California first), the
+  date strip showing the active tab's counts, today and kickoffs in Pacific
+  time. California tab: section chips (CIF sections plus NIAA, counting a
+  game under each of its California sides' sections), division and league
+  selects scoped to the chosen section (with an Unassigned bucket), a team
+  search that filters and highlights either side, OOS and NIAA tags, the
+  top 10 as cards and the rest as compact rows (content-visibility), and
+  distinct empty states for no games and filters that hide everything.
+  National tab: numbered cards with state and national ranks, the MIN
+  score badge and the venue's local kickoff. Each game has a Copy button
+  for an Instagram line. The average badge's hover shows the weaker team's
+  rating. Tab, date and filters persist in the URL.
+- The API adds `venueTz` per game for the local kickoff hint. games stores
+  no zip, so it is recovered from the stored kickoff_local and kickoff_est
+  pair (the offset the scraper applied, zip3 overrides included): east
+  Tennessee reads Eastern, north Idaho Pacific (no hint), El Paso Mountain.
+- Review fixes (a 27-agent review with a skeptic per finding; 21
+  confirmed, all fixed):
+  - Only the title, tabs and date strip stay sticky (181 px at phone
+    width, down from 263); the California filters scroll with the list.
+    A new tab, date or filter opens its list at the top.
+  - Search and selects are 16 px on touch screens (iOS zooms into smaller
+    fields). The division and league selects show only once a section is
+    chosen, and one side must match both.
+  - Filters that do not fit the date stay visible: a section with no games
+    shows as a lit chip with 0, and a division or league missing from the
+    date's options still shows as selected, so each can be cleared.
+    Without a section, division and league do not apply.
+  - URLs use section slugs (`section=southern`, as in F item 3; a full
+    name also resolves) and always carry the date once the view changes, so
+    a shared slate keeps its day. A bare "/" still means today, and an
+    undated board moves to the new day when the page returns to the
+    foreground; the current list refetches when over 5 minutes old.
+  - Loads are deduplicated per tab and date, an error clears on success,
+    and a failed refresh keeps the list with a Retry banner. The URL is
+    written outside React's state updater, debounced (Safari rate-limits
+    history writes), and an error boundary replaces a blank page.
+  - Counts show a dot while unknown instead of 0; the active tab's badge is
+    its loaded list.
+  - Ranks: compact rows show out-of-state and NIAA ranks with their state
+    ("#5 NV"), and the OOS tag drops the state when the rank carries it.
+    Cards keep the "state / national" line with a dash when absent on both
+    tabs (B.1, F Shared 1); compact rows show the state rank only.
+  - The copy line always carries the rank's state and any national rank
+    ("St. John Bosco (4-1, #1 CA, #3 natl) at ..."), since a pasted line
+    has no tab for context.
+  - A game with no kickoff time (local midnight) reads "Fri TBA", with no
+    local hint.
+  - The California average badge is a button: a tap shows the weaker
+    team's rating ("min 72.4"), since hover does not exist on touch.
+  - The Copy button falls back to a hidden textarea without the Clipboard
+    API (plain http) and says "Copy failed" when both fail.
+  - Tabs, date chips and section chips are toggle buttons with
+    aria-pressed and names that include their counts.
+  - Rows are memoized and the search filters on a deferred value, so typing
+    does not re-render about 450 rows per keystroke.
+  - The heading says "Top 10" only when rows follow the cards ("2 matching
+    games" otherwise).
+- Pure logic (filters, section keys, formatting, the copy line) lives in
+  web/src/lib.ts and is covered by test/web-lib.test.ts.
+- Verified end to end under `wrangler dev` against a local D1 seeded from
+  the discovery data (all California teams, a 350-team pool, the real
+  2026-10-30 slate): headless screenshots of both tabs, a section filter,
+  search, and an out-of-state opponent.
 
 **Phase 6: patch path.**
 

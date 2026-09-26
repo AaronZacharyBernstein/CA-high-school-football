@@ -135,7 +135,7 @@ function dtfFor(zone: string): Intl.DateTimeFormat {
 
 // Milliseconds to ADD to a UTC instant to get the zone's wall clock.
 // Negative for US zones, e.g. -4h for EDT.
-function tzOffsetMs(zone: string, utcMs: number): number {
+export function tzOffsetMs(zone: string, utcMs: number): number {
   const parts = dtfFor(zone).formatToParts(utcMs);
   const p: Record<string, number> = {};
   for (const { type, value } of parts) {

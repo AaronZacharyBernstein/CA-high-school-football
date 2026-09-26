@@ -20,7 +20,7 @@
 //               on Fridays and the top 10 on other days.
 
 import { ENGINE, type Env } from "./engine";
-import { addDays, todayPt } from "./util";
+import { addDays, knownZone, todayPt, tzOffsetMs } from "./util";
 
 const JSON_HEADERS = { "content-type": "application/json" };
 
@@ -152,6 +152,31 @@ function side(r: GameJoinRow, p: "h" | "a") {
   };
 }
 
+// US zones a venue can be in, for venueTzOf. Los_Angeles precedes Phoenix
+// so a Pacific venue in summer (both UTC-7) resolves to Pacific.
+const VENUE_ZONES = [
+  "America/New_York",
+  "America/Chicago",
+  "America/Denver",
+  "America/Los_Angeles",
+  "America/Phoenix",
+  "America/Anchorage",
+  "Pacific/Honolulu",
+];
+
+// The venue's IANA zone, or null. games stores no zip, so a state lookup
+// alone would miss the scraper's zip3 overrides (east Tennessee, the Florida
+// panhandle, north Idaho, El Paso and others). The stored kickoff_local and
+// kickoff_est pair records the offset the scraper applied, so the zone is
+// the state's own when it fits that offset, else the first zone that does.
+export function venueTzOf(state: string | null, local: string, et: string): string | null {
+  const at = Date.parse(et);
+  const off = Date.parse(`${local}Z`) - at;
+  const guess = knownZone(state);
+  if (!Number.isFinite(off)) return guess;
+  return [guess, ...VENUE_ZONES].find((z) => z != null && tzOffsetMs(z, at) === off) ?? null;
+}
+
 const GAME_COLS = `g.contest_id, g.date_local, g.kickoff_local, g.kickoff_est, g.neutral,
   g.venue_city, g.venue_state, g.box_url, g.status, g.matchup_score, g.avg_score,
   ${teamCols("h", "th")}, ${teamCols("a", "ta")}`;
@@ -211,6 +236,9 @@ export async function apiGames(
       neutral: r.neutral === 1,
       venueCity: r.venue_city,
       venueState: r.venue_state,
+      // The venue's IANA zone, for the frontend's local-kickoff hint on
+      // national cards.
+      venueTz: venueTzOf(r.venue_state, r.kickoff_local, r.kickoff_est),
       boxUrl: r.box_url,
       status: r.status,
       matchupScore: r.matchup_score,

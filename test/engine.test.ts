@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SERVING_SQL, apiDates, apiGames } from "../src/api";
+import { SERVING_SQL, apiDates, apiGames, venueTzOf } from "../src/api";
 import { LIMITS, PATCH_CRON, patchTick, tick, type Env } from "../src/engine";
 import worker from "../src/index";
 import { BUILD_ID_SOURCE_URL, ORIGIN, scheduleUrl } from "../src/scrape";
@@ -2396,6 +2396,8 @@ describe("California-first full run", () => {
     expect(fri.cut).toBe(20);
     expect(fri.games.map((g) => g.contestId)).toEqual(["g-natl"]);
     expect(fri.games[0].matchupScore).toBe(99);
+    // The Texas venue's zone, for the local-kickoff hint.
+    expect((fri.games[0] as unknown as { venueTz: string }).venueTz).toBe("America/Chicago");
     const thu = await gamesOf(env, "2026-08-20", "natl");
     expect(thu.cut).toBe(10);
     expect(thu.games).toHaveLength(10);
@@ -2629,6 +2631,26 @@ describe("California-first full run", () => {
 // Circuit breaker: a batch that sees BREAKER_THRESHOLD (5) responses of 403
 // or 429 stops fetching, closes its run as tripped, and holds cron seeding
 // of both run types for two hours. The board stays on the last done run.
+
+describe("the venue zone for the local-kickoff hint", () => {
+  it("recovers the scraper's zone, zip overrides included, from the stored kickoff pair", () => {
+    // Games store no zip. The stored local and ET kickoffs carry the offset
+    // the scraper applied, so a state's split zones resolve correctly.
+    expect(venueTzOf("TN", "2026-10-30T19:30:00", "2026-10-30T19:30:00-04:00")).toBe("America/New_York"); // Knoxville
+    expect(venueTzOf("TN", "2026-10-30T19:30:00", "2026-10-30T20:30:00-04:00")).toBe("America/Chicago"); // Nashville
+    // North Idaho is Pacific (no hint), south Idaho Mountain.
+    expect(venueTzOf("ID", "2026-10-30T19:00:00", "2026-10-30T22:00:00-04:00")).toBe("America/Los_Angeles");
+    expect(venueTzOf("ID", "2026-10-30T19:00:00", "2026-10-30T21:00:00-04:00")).toBe("America/Boise");
+    // Arizona in summer shares Pacific's offset and keeps its own zone.
+    expect(venueTzOf("AZ", "2026-08-21T19:00:00", "2026-08-21T22:00:00-04:00")).toBe("America/Phoenix");
+    // El Paso, and the Florida panhandle in winter.
+    expect(venueTzOf("TX", "2026-10-30T19:00:00", "2026-10-30T21:00:00-04:00")).toBe("America/Denver");
+    expect(venueTzOf("FL", "2026-11-06T19:00:00", "2026-11-06T20:00:00-05:00")).toBe("America/Chicago");
+    // An unknown state falls to the zone that fits; an unreadable time to the state's.
+    expect(venueTzOf(null, "2026-10-30T19:00:00", "2026-10-30T22:00:00-04:00")).toBe("America/Los_Angeles");
+    expect(venueTzOf("GA", "TBA", "2026-10-30T19:30:00-04:00")).toBe("America/New_York");
+  });
+});
 
 describe("circuit breaker on 403 and 429", () => {
   const ids = Array.from({ length: 20 }, (_, i) => `bk${i}`);
