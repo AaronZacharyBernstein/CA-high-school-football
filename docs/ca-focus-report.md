@@ -1719,6 +1719,12 @@ Phase 5 as built (2026-09-26), per the layout decisions above:
   5. Check /api/meta and /api/games serve the previous board, and report.
 - Friday sweep moved to FRI 12-13 UTC, shipping with the deploy.
 - Failure alerts: Discord webhook, built before the deploy (below).
+  Migration 0004 applied remotely on 2026-09-26 at about 16:00 UTC after a
+  matching read-only preview (only 0004_alerts.sql pending, no alerts
+  table, no live run): 2 commands in 2 ms; the post-check showed the
+  alerts table with 4 columns and 0 rows, row counts unchanged (7,845
+  teams, 18,196 games, 72 runs), nothing pending, and the live board
+  answering 200.
 - avg_score rounded to 3 decimals at finalize (ratings carry 2), so float
   residue no longer reorders tied games.
 
