@@ -1666,9 +1666,9 @@ Phase 5 as built (2026-09-26), per the layout decisions above:
   pivot run is still active, the next pre-pivot full tick within 24 hours
   (the THU 11 UTC cron after a Wednesday deploy, or any manual full-mode
   /admin/run) would finalize it with no tracked teams and empty the
-  restored board. A Tuesday 16 UTC deploy is safe from the cron path (THU
-  11 UTC is 43 hours later), and the abort steps close the orphan run
-  explicitly anyway. Cron triggers are not part of Worker versions, so
+  restored board. A Monday or Tuesday 16 UTC deploy is safe from the cron
+  path (THU 11 UTC is 67 or 43 hours later), and the abort steps close the
+  orphan run explicitly anyway. Cron triggers are not part of Worker versions, so
   `wrangler rollback` keeps the FRI 12-13 trigger (the old code runs it as
   an ordinary full sweep); restoring FRI 3-4 takes `wrangler triggers
   deploy`.
@@ -1689,10 +1689,25 @@ Phase 5 as built (2026-09-26), per the layout decisions above:
   counts unchanged (7,845 teams, 18,196 games, 72 runs), every new column
   NULL, and the live board still serving run 71. The pre-pivot worker runs
   on this schema until the deploy.
-- Deploy: Option B, one deploy, Tuesday 2026-09-29 at 16:00 UTC, clear of
-  every sweep and patch window, scheduled in the working session (preflight
-  from 15:40 UTC). Tuesday rather than Wednesday because of the rollback
-  hazard in the rehearsal block.
+- Deploy: Option B, one deploy, Monday 2026-09-28 at 16:00 UTC (moved on
+  2026-09-27 from Tuesday 2026-09-29), clear of every sweep and patch
+  window, scheduled in the working session (preflight from 15:40 UTC). Not
+  Wednesday because of the rollback hazard in the rehearsal block. Not
+  Sunday 2026-09-27 for the same reason: when Aaron asked, at 03:27 UTC,
+  the MON 03 UTC sweep was 23.5 hours away, and the pre-pivot engine times
+  out an active run only 24 hours after its started_at, so that sweep could
+  adopt a Sunday run left active by a rollback, with the stuck-run close as
+  the only guard. The earliest slot with more than 24 hours of margin was
+  Monday 05:00 UTC, once the Monday sweep had finished; Aaron chose 16:00
+  UTC.
+- Discord alerts skipped for now (2026-09-27): ALERT_WEBHOOK_URL stays
+  unset, so alerts only log. The runbook's /admin/alert-test and "alerts
+  armed" checks are skipped until it is set.
+- Unattended deploy (2026-09-27): Aaron may be away during the deploy, so
+  every runbook step is one fixed command, and each command that changes
+  production or the repository goes through `scripts/hs-admin.mjs` (see
+  the runbook). Exact allow rules for those commands in
+  `.claude/settings.local.json` keep auto mode from blocking or prompting.
 - Abort criteria: the first production run not finalized within 30
   minutes of the first /admin/run call, or a circuit-breaker trip. Then,
   in order:
@@ -1729,43 +1744,69 @@ Phase 5 as built (2026-09-26), per the layout decisions above:
 - avg_score rounded to 3 decimals at finalize (ratings carry 2), so float
   residue no longer reorders tied games.
 
-**Deploy runbook (Tuesday 2026-09-29).**
+**Deploy runbook (Monday 2026-09-28).**
+
+`node scripts/hs-admin.mjs <step>` runs the steps that need the admin key
+or change production, with every value pinned in the script: `status`,
+`runs-check`, `wait-until`, `deploy`, `drive`, `board`, and the abort steps
+`rollback`, `close-orphan` and `sync-master`. It reads the key from
+ADMIN_KEY.txt and never prints it. Wrangler runs through its JS entry point
+without a shell, so the SQL reaches D1 exactly as written.
 
 1. Preflight from 15:40 UTC; any failure stops the deploy:
    - `npx wrangler whoami` shows the personal account
      (53707670fa34619d593a16e116692aff) and nothing else;
    - `git status` clean, and after `git fetch`, `git rev-parse master`
      equals `git rev-parse origin/master`;
-   - `npx vitest run`, `npx tsc --noEmit -p .`, and in web/ `npx tsc
-     --noEmit -p .` then `npx vite build` (web/dist is gitignored, so it
-     must be built from the verified checkout, last, right before step 2);
-   - `npx wrangler deployments list`: record the active version id as the
-     rollback target;
-   - production /admin/status and /api/meta: no run seeding or active of
-     either type, and the 14 UTC patch finished (the pre-pivot
-     /admin/status has no alerts field; that is expected);
+   - `npx vitest run`, `npx tsc --noEmit -p .`, and for web/ `npm
+     --prefix web run typecheck` then `npm --prefix web run build` (the
+     same `tsc --noEmit` and `vite build`, run in web/; web/dist is
+     gitignored, so it must be built from the verified checkout, last,
+     right before step 2);
+   - `npx wrangler deployments list`: the active version must be
+     bf31ead3-8b6a-4333-8933-564c61de9dd2, the rollback target pinned in
+     scripts/hs-admin.mjs. If it is not, stop;
+   - `runs-check 2026-09-28`: the Monday 03 UTC sweep's run finished
+     `done` and no run of either type is seeding or active. If not, stop
+     and report instead of deploying. It also prints the 14 UTC patch,
+     which must have finished; `status` shows the latest run (the
+     pre-pivot /admin/status has no alerts field; that is expected);
    - `npx wrangler d1 migrations list hs-slate --remote` shows nothing
      pending: 0003 and 0004 both applied. If 0004 is pending, stop.
-2. At 16:00 UTC, `npx wrangler deploy` (code, frontend and the new cron).
-   The board then shows "waiting for the first California-first sweep".
-   Right after: /admin/status must return 200 with an `alerts` array, and
-   if the webhook secret is set, /admin/alert-test must return
+2. `wait-until 2026-09-28T16:00:00Z` (it fails once the slot is over 10
+   minutes past, so a session that slept through it never deploys at an
+   unplanned time), then `deploy` (`wrangler deploy`:
+   code, frontend and the new cron). The board then shows "waiting for the
+   first California-first sweep". Right after: `status` must return 200
+   with an `alerts` array. If the webhook secret is set (it is not, as of
+   2026-09-27), /admin/alert-test must return
    `{"configured":true,"sent":true,"status":204}` with the message arriving
    in Discord.
-3. Drive the first run with /admin/run about once a minute (no cron fires
-   at 16 UTC), stopping on done or failed; a trip reports failed with a
-   note starting "circuit breaker:". Never call it again after it ends: an
-   admin tick would seed a second run.
-4. On success, check the board against the rehearsal (about 379 California
-   games and 20 national on Fri Oct 2), take phone screenshots, report. Then
-   watch the Wednesday 14 UTC patch (about 700 to 1,000 pages), the
-   Thursday 11 UTC sweep (its notes should read that Thursday's CA list
-   date), the Thursday 14 UTC patch (1 to 8), and the Friday 12 UTC sweep
-   and 14 UTC patch (about 100).
-5. On an abort, the numbered steps in the decisions above.
-6. The next cron tick with the webhook set (the Wednesday 14 UTC patch)
-   posts the one-time "alerts armed" message; if it does not arrive, cron
-   egress to Discord is refused and alerts need another route.
+3. `drive` calls /admin/run about once a minute (no cron fires at 16 UTC)
+   and stops on done or failed; a trip reports failed with a note starting
+   "circuit breaker:". Never call it again after it ends: an admin tick
+   would seed a second run. It exits 0 on done and non-zero on every abort
+   criterion: 2 failed or tripped, 3 an unexpected state, 4 five request
+   errors in a row, 5 not done 30 minutes after the first call, 6 key
+   refused.
+4. On success, `board 2026-10-02` checks the board against the rehearsal
+   (about 379 California games and 20 national on Fri Oct 2); take phone
+   screenshots and report. Then watch the Tuesday 14 UTC patch (the first
+   on the new engine; the rehearsal's 700 to 1,000 page estimate was for a
+   Wednesday patch, whose look-ahead reaches Friday), the Thursday 11 UTC
+   sweep (its notes should read that Thursday's CA list date), the Thursday
+   14 UTC patch (1 to 8), and the Friday 12 UTC sweep and 14 UTC patch
+   (about 100).
+5. On an abort, the numbered steps in the decisions above: step 2 is
+   `rollback`, step 3 is `close-orphan` (it updates only when exactly one
+   seeding or active run exists and its engine is ca-first; anything else
+   is left for Aaron), step 4 is `sync-master` (it also runs `wrangler
+   triggers deploy`, and it deletes the helper, since the helper is part
+   of the reverted commits), and step 5 is `curl -s` on /api/meta and
+   /api/games.
+6. Once the webhook is set, the next cron tick posts the one-time "alerts
+   armed" message; if it does not arrive, cron egress to Discord is refused
+   and alerts need another route.
 
 **Failure alerts as built (2026-09-26).**
 
@@ -1822,8 +1863,10 @@ Phase 5 as built (2026-09-26), per the layout decisions above:
   Secrets, Add, type Secret, name ALERT_WEBHOOK_URL, paste, Deploy), or with
   `npx wrangler secret put ALERT_WEBHOOK_URL` in your own terminal, so the
   URL never passes through a chat. Setting a secret deploys a new version of
-  the currently live code, which ignores it; the Tuesday preflight records
-  whatever version is active then as the rollback target.
+  the currently live code, which ignores it. Set it only after the deploy:
+  a secret change before it would make a new active version, and the
+  preflight stops when the active version is not the pinned rollback
+  target.
 
 **Phase 8: docs.**
 
