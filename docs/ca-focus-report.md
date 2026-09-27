@@ -1680,7 +1680,7 @@ Phase 5 as built (2026-09-26), per the layout decisions above:
 **Phase 7 decisions (Aaron, 2026-09-26).**
 
 - Rehearsal approved and run (block above).
-- Migration 0003 applied remotely on 2026-09-26 at about 14:15 UTC, after
+- Migration 0003 applied remotely on 2026-09-26 at 14:18 UTC (d1_migrations), after
   that day's patch run 72 finished: the read-only preview matched
   (personal account 53707670fa34619d593a16e116692aff; only
   0003_ca_first.sql pending; teams, games and runs at 13, 14 and 8 columns;
@@ -1719,7 +1719,8 @@ Phase 5 as built (2026-09-26), per the layout decisions above:
   5. Check /api/meta and /api/games serve the previous board, and report.
 - Friday sweep moved to FRI 12-13 UTC, shipping with the deploy.
 - Failure alerts: Discord webhook, built before the deploy (below).
-  Migration 0004 applied remotely on 2026-09-26 at about 16:00 UTC after a
+  Migration 0004 applied remotely on 2026-09-27 at 02:22 UTC (22:22 EDT on
+  the 26th; d1_migrations), outside every cron window, after a
   matching read-only preview (only 0004_alerts.sql pending, no alerts
   table, no live run): 2 commands in 2 ms; the post-check showed the
   alerts table with 4 columns and 0 rows, row counts unchanged (7,845
