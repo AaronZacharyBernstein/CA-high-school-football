@@ -1743,6 +1743,23 @@ Phase 5 as built (2026-09-26), per the layout decisions above:
   answering 200.
 - avg_score rounded to 3 decimals at finalize (ratings carry 2), so float
   residue no longer reorders tied games.
+- Deployed on Monday 2026-09-28, unattended, with no abort. Preflight
+  passed from 15:40 to 15:42 UTC: the Monday 03 UTC sweep, run 74, was done
+  (03:01 to 03:08 UTC, 1,871 pages), the 14 UTC patch, run 75, was
+  patch_done (103 pages), nothing was live, bf31ead3 was active, and no
+  migration was pending. At 16:00 UTC `wrangler deploy` published worker
+  version ace995ef-01cd-4ead-a901-90d67534a1d1 with the MON 3-4, THU 11-12,
+  FRI 12-13 and daily 14-15 UTC crons; /admin/status answered 200 with an
+  empty alerts array (alert-test skipped, webhook unset). The first
+  California-first run, run 76, started at 16:00:46 UTC and was done at
+  16:10:47 UTC, 10 minutes after the first /admin/run call: 11 admin ticks
+  about a minute apart, 1,577 pages, 0 failed, 0 not found; national pool
+  350 of 350 (cut rating 69.77), California scope 1,056 teams (CA list
+  updated 2026-09-27T09:17:49), 1,406 schedules, 63 enriched out-of-state
+  opponents, 2 undated California contests. The board for Fri Oct 2 serves
+  run 76 with pivotReady true: 379 California games and 20 national,
+  matching the rehearsal. No abort criterion was hit, so nothing was
+  rolled back and master stays on the pivot.
 
 **Deploy runbook (Monday 2026-09-28).**
 
