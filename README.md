@@ -40,7 +40,7 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 
 | Route | Description |
 |---|---|
-| `GET /` | The board (React SPA served as worker static assets): California and National tabs, a date strip with the active tab's counts, and on the California tab section chips, division and league selects scoped to the chosen section, and a team search. The top 10 California games show as cards, the rest as compact rows (all rendered, off-screen rows lazily painted); national cards add the venue's local kickoff. Each game has a Copy button for an Instagram-ready line. Tab, date and filters live in the URL (`?tab=natl&date=2026-10-30`, `?date=2026-10-30&section=southern`), always dated once the view changes, so a shared slate keeps its day |
+| `GET /` | The site (React SPA served as worker static assets), two top-level tabs: Games (the default) and Prompts (`?page=prompts`, see Prompts below; links without `page` open Games). Games is the board: California and National tabs, a date strip with the active tab's counts, and on the California tab section chips, division and league selects scoped to the chosen section, and a team search. The top 10 California games show as cards, the rest as compact rows (all rendered, off-screen rows lazily painted); national cards add the venue's local kickoff. Each game has a Copy button for an Instagram-ready line. Tab, date and filters live in the URL (`?tab=natl&date=2026-10-30`, `?date=2026-10-30&section=southern`), always dated once the view changes, so a shared slate keeps its day |
 | `GET /api/games?date=YYYY-MM-DD&scope=ca\|natl` | One list for a date (default today PT, scope `ca`), joined with both teams (list and physical state, section, division, league, guarded rank, rating and record). `ca` sorts by avg_score, `natl` by matchup_score with the day's cut (`cut` in the response). `pivotReady: false` while the serving run predates the California-first engine (read from runs.engine) |
 | `GET /api/dates?from=&to=` | Per-date counts for the date strip, one map per list: `{ ca: {...}, natl: {...} }`, the national count capped at the day's cut |
 | `GET /api/meta` | Recent runs |
@@ -302,6 +302,35 @@ npx wrangler deploy
 
 A full local refresh: hit `http://127.0.0.1:8787/admin/run?key=<dev key>`
 until `state` is `done` (the dev key lives in `.dev.vars`).
+
+## Prompts
+
+The Prompts tab (`?page=prompts`) builds ChatGPT image prompts for the
+ca_HSFB graphics. Frontend only: no API, schema or cron involvement.
+
+- One file per prompt in `web/src/prompts/` (the file name is its id), with
+  its title, reference image, field groups, template and checklist;
+  `web/src/promptRegistry.ts` picks every file up, so a new prompt is one
+  new file (plus its reference image in `web/public/prompts/`). The
+  template's `{NAME}` placeholders map to fields through `slots`; a line
+  whose placeholder reads only optional fields that are all empty is dropped
+  with one adjacent blank line. `test/prompts.test.ts` validates every
+  prompt file.
+- Top 10 California (`top10-california.ts`, reference
+  `/prompts/top10-reference.jpg`): week, teams 1-10 and the photo credit
+  are required (Copy stays disabled and the missing ones are listed); the
+  three teams to watch are optional, joined with ", ", and the whole
+  "(Small text...)" line is dropped when all three are empty.
+- Actions: Copy prompt; Download reference image; on phones (coarse
+  pointer) Save/Share image through the Web Share API, on desktops Copy
+  image (the JPEG redrawn as a PNG on a canvas); each hides where the
+  browser lacks support.
+- Per-device storage (decided 2026-09-28), localStorage only: the form
+  autosaves as a draft (`hs-slate.prompt.<id>.draft`), and every
+  successful Copy saves the week, the ten teams and the teams to watch
+  (`hs-slate.prompt.<id>.saved`). "Fill last week's Top 10" loads that
+  list with the week plus one and the photo credit blank (Undo restores the
+  form). Nothing syncs between devices.
 
 ## Auth
 

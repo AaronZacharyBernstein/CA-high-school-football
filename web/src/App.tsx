@@ -31,6 +31,8 @@ import {
   type Scope,
   type TeamInfo,
 } from "./lib";
+import { copyText } from "./copy";
+import PromptsPage from "./PromptsPage";
 
 // California-first board (docs/ca-focus-report.md, section F and G Phase 5).
 // Layout decided 2026-09-26: the California tab shows the top 10 games by
@@ -94,26 +96,6 @@ function Name({ team, prefix, hit }: { team: TeamInfo; prefix?: string; hit: boo
   return <span className={"truncate font-semibold " + (hit ? "text-amber-300" : "")}>{text}</span>;
 }
 
-// Copy for pages served without the Clipboard API (plain http, e.g. the dev
-// server opened from a phone).
-function legacyCopy(text: string): boolean {
-  const ta = document.createElement("textarea");
-  ta.value = text;
-  ta.setAttribute("readonly", "");
-  ta.style.position = "fixed";
-  ta.style.opacity = "0";
-  document.body.appendChild(ta);
-  ta.select();
-  let ok = false;
-  try {
-    ok = document.execCommand("copy");
-  } catch {
-    ok = false;
-  }
-  ta.remove();
-  return ok;
-}
-
 function CopyButton({ g }: { g: Game }) {
   const [state, setState] = useState<"idle" | "done" | "failed">("idle");
   const timer = useRef<number | undefined>(undefined);
@@ -128,16 +110,7 @@ function CopyButton({ g }: { g: Game }) {
     <button
       type="button"
       aria-label={state === "idle" ? "Copy game line" : label}
-      onClick={async () => {
-        const text = gameLine(g);
-        try {
-          if (!navigator.clipboard) throw new Error("no Clipboard API");
-          await navigator.clipboard.writeText(text);
-          flash("done");
-        } catch {
-          flash(legacyCopy(text) ? "done" : "failed");
-        }
-      }}
+      onClick={async () => flash((await copyText(gameLine(g))) ? "done" : "failed")}
       className={
         "rounded px-1.5 py-1 text-xs hover:text-amber-300 " + (state === "failed" ? "text-red-400" : "text-zinc-500")
       }
@@ -328,18 +301,32 @@ function DateChip({
   );
 }
 
-function Chip({ label, ariaLabel, on, onClick }: { label: string; ariaLabel: string; on: boolean; onClick: () => void }) {
+function Chip({
+  label,
+  ariaLabel,
+  on,
+  shown,
+  onClick,
+}: {
+  label: string;
+  ariaLabel: string;
+  on: boolean;
+  // False while the board is hidden under Prompts: the bar has no size then,
+  // so the scroll below waits until the board shows.
+  shown: boolean;
+  onClick: () => void;
+}) {
   const ref = useRef<HTMLButtonElement | null>(null);
   // Bring the active chip into the bar's view, horizontally only (never
   // scrolling the page).
   useEffect(() => {
     const el = ref.current;
     const bar = el?.parentElement;
-    if (!on || !el || !bar) return;
+    if (!on || !shown || !el || !bar) return;
     const start = el.offsetLeft;
     const end = start + el.offsetWidth;
     if (start < bar.scrollLeft || end > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = Math.max(0, start - 16);
-  }, [on]);
+  }, [on, shown]);
   return (
     <button
       ref={ref}
@@ -388,7 +375,20 @@ function Select({
 }
 
 // ---------------------------------------------------------------------------
-// URL state: tab, date and California filters, so a slate can be shared.
+// URL state: the top-level page, and the board's tab, date and California
+// filters, so a slate can be shared.
+
+// Games (the board) is the default and never shows in the URL, so every
+// link from before the Prompts tab still opens the board.
+type Page = "games" | "prompts";
+
+const PAGES: [Page, string][] = [
+  ["games", "Games"],
+  ["prompts", "Prompts"],
+];
+
+const readPage = (): Page =>
+  new URLSearchParams(window.location.search).get("page") === "prompts" ? "prompts" : "games";
 
 interface View {
   tab: Scope;
@@ -416,20 +416,49 @@ function readView(): View {
   };
 }
 
-function writeView(v: View): void {
+// board: whether the board's view was changed here; until then the URL
+// keeps the board state the link opened with.
+function writeView(v: View, page: Page, board: boolean): void {
   const p = new URLSearchParams();
-  if (v.tab !== "ca") p.set("tab", v.tab);
-  // Always dated, so a shared link keeps its slate on later days.
-  p.set("date", v.date);
-  if (v.tab === "ca") {
-    if (v.section !== ALL) {
-      p.set("section", v.section);
-      if (v.division !== ALL) p.set("division", v.division);
-      if (v.league !== ALL) p.set("league", v.league);
+  if (page !== "games") p.set("page", page);
+  if (board) {
+    if (v.tab !== "ca") p.set("tab", v.tab);
+    // Always dated, so a shared link keeps its slate on later days.
+    p.set("date", v.date);
+    if (v.tab === "ca") {
+      if (v.section !== ALL) {
+        p.set("section", v.section);
+        if (v.division !== ALL) p.set("division", v.division);
+        if (v.league !== ALL) p.set("league", v.league);
+      }
+      if (v.q) p.set("q", v.q);
     }
-    if (v.q) p.set("q", v.q);
+  } else {
+    for (const [k, val] of new URLSearchParams(window.location.search)) if (k !== "page") p.append(k, val);
   }
-  window.history.replaceState(null, "", `?${p.toString()}`);
+  const qs = p.toString();
+  window.history.replaceState(null, "", qs ? `?${qs}` : window.location.pathname);
+}
+
+function PageTabs({ page, onChange }: { page: Page; onChange: (p: Page) => void }) {
+  return (
+    <div role="group" aria-label="Page" className="flex rounded-lg border border-zinc-800 bg-zinc-900 p-0.5">
+      {PAGES.map(([p, name]) => (
+        <button
+          key={p}
+          type="button"
+          aria-pressed={page === p}
+          onClick={() => onChange(p)}
+          className={
+            "rounded-md px-2.5 py-1 text-xs font-bold " +
+            (page === p ? "bg-zinc-100 text-zinc-950" : "text-zinc-400 hover:text-zinc-200")
+          }
+        >
+          {name}
+        </button>
+      ))}
+    </div>
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -437,6 +466,10 @@ function writeView(v: View): void {
 type Counts = { ca: Record<string, number>; natl: Record<string, number> };
 
 export default function App() {
+  const [page, setPage] = useState<Page>(readPage);
+  // Once opened, Prompts stays mounted (hidden under Games) so its Undo and
+  // checklist ticks survive a look at the board.
+  const [promptsOpened, setPromptsOpened] = useState(page === "prompts");
   const [view, setView] = useState<View>(readView);
   const [today, setToday] = useState(todayPt);
   const [data, setData] = useState<Record<string, GamesResponse>>({});
@@ -455,23 +488,34 @@ export default function App() {
   // typing stays under Safari's history rate limit, and guarded so a
   // throttled write cannot take the page down.
   const touched = useRef(false);
+  const pageTouched = useRef(false);
   const update = useCallback((patch: Partial<View>) => {
     touched.current = true;
     setView((v) => ({ ...v, ...patch }));
     // A new tab, date or filter is a new list: open it at its top.
     if (Object.keys(patch).some((k) => k !== "q")) window.scrollTo({ top: 0 });
   }, []);
+  const goTo = useCallback((p: Page) => {
+    pageTouched.current = true;
+    setPage(p);
+    if (p === "prompts") setPromptsOpened(true);
+    window.scrollTo({ top: 0 });
+  }, []);
   useEffect(() => {
-    if (!touched.current) return;
+    if (!touched.current && !pageTouched.current) return;
     const t = window.setTimeout(() => {
       try {
-        writeView(view);
+        writeView(view, page, touched.current);
       } catch {
         // Rate limited: the next change writes the URL again.
       }
     }, 250);
     return () => window.clearTimeout(t);
-  }, [view]);
+  }, [view, page]);
+
+  useEffect(() => {
+    document.title = page === "prompts" ? "Prompts · hs-slate" : "hs-slate";
+  }, [page]);
 
   const stripDates = useMemo(() => Array.from({ length: 14 }, (_, i) => addDays(view.date, i - 3)), [view.date]);
 
@@ -603,7 +647,7 @@ export default function App() {
     updateChipFade();
     window.addEventListener("resize", updateChipFade);
     return () => window.removeEventListener("resize", updateChipFade);
-  }, [updateChipFade, chips]);
+  }, [updateChipFade, chips, page]);
 
   // The active tab's badge is its loaded list; the other tab's is the count.
   const tabCount = (tab: Scope) => (tab === view.tab && resp ? resp.games.length : counts[tab][view.date]);
@@ -615,26 +659,38 @@ export default function App() {
       {/* Only the title, tabs and date strip stay pinned; the California
           filters scroll with the list. */}
       <header className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-950/90 backdrop-blur">
-        <div className="mx-auto max-w-3xl px-4 pt-4">
-          <div className="flex items-baseline justify-between">
-            <h1 className="text-xl font-black tracking-tight">
-              hs<span className="text-amber-400">/</span>slate
-            </h1>
-            <div className="flex items-center gap-3 text-xs text-zinc-500">
-              {updatedAt && <span>updated {updatedAt}</span>}
-              {view.date !== today && (
-                <button
-                  type="button"
-                  onClick={() => update({ date: today })}
-                  className="rounded-md border border-zinc-700 px-2 py-0.5 font-medium text-zinc-300 hover:border-zinc-500"
-                >
-                  Today
-                </button>
-              )}
+        <div className={"mx-auto px-4 pt-4 " + (page === "games" ? "max-w-3xl" : "max-w-5xl pb-3")}>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-3">
+              <h1 className="text-xl font-black tracking-tight">
+                hs<span className="text-amber-400">/</span>slate
+              </h1>
+              <PageTabs page={page} onChange={goTo} />
             </div>
+            {page === "games" && (
+              <div className="flex items-center gap-3 text-xs text-zinc-500">
+                {/* A phone has room for one of the two: Today wins while it
+                    shows. Under 360px the date stands alone. */}
+                {updatedAt && (
+                  <span className={"whitespace-nowrap " + (view.date !== today ? "hidden sm:inline" : "")}>
+                    <span className="hidden min-[360px]:inline">updated </span>
+                    {updatedAt}
+                  </span>
+                )}
+                {view.date !== today && (
+                  <button
+                    type="button"
+                    onClick={() => update({ date: today })}
+                    className="rounded-md border border-zinc-700 px-2 py-0.5 font-medium text-zinc-300 hover:border-zinc-500"
+                  >
+                    Today
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
-          <div className="mt-3 flex gap-1.5" role="group" aria-label="Game list">
+          <div className="mt-3 flex gap-1.5" role="group" aria-label="Game list" hidden={page !== "games"}>
             {(["ca", "natl"] as Scope[]).map((tab) => {
               const name = tab === "ca" ? "California" : "National";
               const n = tabCount(tab);
@@ -659,7 +715,10 @@ export default function App() {
             })}
           </div>
 
-          <div className="no-scrollbar -mx-4 flex items-center gap-1.5 overflow-x-auto px-4 py-3">
+          <div
+            className="no-scrollbar -mx-4 flex items-center gap-1.5 overflow-x-auto px-4 py-3"
+            hidden={page !== "games"}
+          >
             <button
               type="button"
               onClick={() => update({ date: addDays(view.date, -7) })}
@@ -689,7 +748,11 @@ export default function App() {
         </div>
       </header>
 
-      <main className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-4">
+      {/* The board stays mounted under the Prompts tab, hidden, so switching
+          back keeps its lists and filters. */}
+      {promptsOpened && <PromptsPage hidden={page !== "prompts"} />}
+
+      <main className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-4" hidden={page !== "games"}>
         {view.tab === "ca" && ready && total > 0 && (
           <div className="flex flex-col gap-2">
             <div className="relative -mx-4">
@@ -702,6 +765,7 @@ export default function App() {
                   label={`All ${total}`}
                   ariaLabel={`All sections, ${total} ${total === 1 ? "game" : "games"}`}
                   on={view.section === ALL}
+                  shown={page === "games"}
                   onClick={() => update({ section: ALL, division: ALL, league: ALL })}
                 />
                 {chips.map((c) => (
@@ -710,6 +774,7 @@ export default function App() {
                     label={`${c.label} ${c.n}`}
                     ariaLabel={`${c.label}, ${c.n} ${c.n === 1 ? "game" : "games"}`}
                     on={view.section === c.slug}
+                    shown={page === "games"}
                     onClick={() =>
                       update({ section: view.section === c.slug ? ALL : c.slug, division: ALL, league: ALL })
                     }
@@ -840,12 +905,17 @@ export default function App() {
         )}
       </main>
 
-      <footer className="px-4 pb-8 pt-2 text-center text-xs text-zinc-600">
+      <footer className="px-4 pb-8 pt-2 text-center text-xs text-zinc-600" hidden={page !== "games"}>
         {view.tab === "ca"
           ? "Sorted by the average of both teams' ratings (the California team's own when the opponent has no fresh rating). "
           : "Sorted by the weaker team's rating: a matchup is only as good as its weaker side. "}
         Kickoffs in Pacific time. Data from MaxPreps, private use only.
       </footer>
+      {page === "prompts" && (
+        <footer className="px-4 pb-8 pt-2 text-center text-xs text-zinc-600">
+          Drafts and saved lists stay in this browser, on this device only.
+        </footer>
+      )}
     </div>
   );
 }
