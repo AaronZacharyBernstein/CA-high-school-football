@@ -1770,6 +1770,13 @@ or change production, with every value pinned in the script: `status`,
 ADMIN_KEY.txt and never prints it. Wrangler runs through its JS entry point
 without a shell, so the SQL reaches D1 exactly as written.
 
+(Changed 2026-10-01: `rollback` no longer pins bf31ead3. It reads
+`wrangler deployments list` at run time and targets the version deployed
+just before the live one; `rollback` alone prints that version and
+changes nothing, and `rollback <version id>` rolls back only when the id
+is exactly it. `runs-check`, `close-orphan` and `sync-master` still fit
+only this Monday deploy.)
+
 1. Preflight from 15:40 UTC; any failure stops the deploy:
    - `npx wrangler whoami` shows the personal account
      (53707670fa34619d593a16e116692aff) and nothing else;

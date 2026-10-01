@@ -11,21 +11,26 @@
 //   drive                  /admin/run about once a minute until done or failed,
 //                          exiting non-zero on any abort criterion
 //   board YYYY-MM-DD       California and national game counts for one date
-//   rollback               abort step 2: wrangler rollback to the recorded version
+//   rollback [VERSION_ID]  roll production back to the version deployed just
+//                          before the live one, read from the deployments list
+//                          at run time; without VERSION_ID it only prints that
+//                          version, and it rolls back only when VERSION_ID is
+//                          exactly it
 //   close-orphan           abort step 3: log live runs, fail the orphan by id
 //   sync-master            abort step 4: branch, revert, push, restore crons
 //
 // Wrangler runs through its JS entry point (no shell), so SQL quoting is exact.
 import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const BASE = "https://hs-slate.aaronbernstein2005.workers.dev";
 const DB_NAME = "hs-slate";
-// The version production ran before the deploy (preflight must see it active).
-const ROLLBACK_VERSION = "bf31ead3-8b6a-4333-8933-564c61de9dd2";
+// What sync-master returns master to: the pre-pivot code, which ran as
+// worker version bf31ead3 (the CA-first deploy's abort path, 2026-09-28).
+const PRE_PIVOT_VERSION = "bf31ead3-8b6a-4333-8933-564c61de9dd2";
 const PRE_PIVOT_COMMIT = "5600935";
 const WRANGLER = join(ROOT, "node_modules", "wrangler", "bin", "wrangler.js");
 
@@ -199,14 +204,85 @@ async function board(date) {
   }
 }
 
-function rollback() {
-  const r = wrangler(["rollback", ROLLBACK_VERSION, "--message", "abort CA-first deploy"]);
-  if (r.status !== 0) fail(`wrangler rollback exited ${r.status}`);
-  const s = wrangler(["deployments", "status"], { capture: true });
-  const out = `${s.stdout ?? ""}${s.stderr ?? ""}`;
-  console.log(out.trim());
-  if (!out.includes(ROLLBACK_VERSION)) fail(`active deployment does not show ${ROLLBACK_VERSION}`);
-  console.log(`PASS: production is back on ${ROLLBACK_VERSION}`);
+// The version to roll back to, from `wrangler deployments list --json` (any
+// order). The live version is the newest deployment's; the target is the
+// version of the newest earlier deployment that runs a different one (a
+// redeploy of the live version is not a step back). Throws instead of
+// guessing: no deployments, a deployment split across versions (gradual
+// rollout) before the target is found, or no earlier version listed.
+export function rollbackTarget(deployments) {
+  if (!Array.isArray(deployments) || deployments.length === 0) throw new Error("no deployments listed");
+  const newestFirst = [...deployments].sort((a, b) => Date.parse(b.created_on) - Date.parse(a.created_on));
+  const versionOf = (d) => {
+    const v = d?.versions ?? [];
+    if (v.length !== 1 || v[0].percentage !== 100 || typeof v[0].version_id !== "string") {
+      throw new Error(`deployment ${d?.id} (${d?.created_on}) is not one version at 100%: ${JSON.stringify(v)}`);
+    }
+    return v[0].version_id;
+  };
+  const live = versionOf(newestFirst[0]);
+  for (const d of newestFirst.slice(1)) {
+    const version = versionOf(d);
+    if (version !== live) return { live, liveAt: newestFirst[0].created_on, target: version, targetAt: d.created_on };
+  }
+  throw new Error(`no version before the live ${live} among the ${deployments.length} listed deployments`);
+}
+
+const wranglerIo = {
+  deployments() {
+    const r = wrangler(["deployments", "list", "--json"], { capture: true });
+    const out = r.stdout ?? "";
+    const start = out.indexOf("[");
+    if (r.status !== 0 || start < 0) {
+      throw new Error(`wrangler deployments list exited ${r.status}: ${(r.stderr || out).trim().slice(0, 400)}`);
+    }
+    return JSON.parse(out.slice(start));
+  },
+  rollbackTo: (version, message) => wrangler(["rollback", version, "--message", message, "--yes"]).status,
+  deploymentsStatus() {
+    const s = wrangler(["deployments", "status"], { capture: true });
+    return `${s.stdout ?? ""}${s.stderr ?? ""}`;
+  },
+  log: (line) => console.log(line),
+};
+
+// Abort step: production back to the version deployed just before the live
+// one. It prints both versions and rolls back only when the operator names
+// the target exactly (expected), so a surprise in the history (a deploy or
+// rollback made since) stops it. Returns the exit code: 0 rolled back and
+// confirmed active, 1 failed, 2 nothing rolled back (no or wrong expected
+// version).
+export async function rollback(expected, io = wranglerIo) {
+  let plan;
+  try {
+    plan = rollbackTarget(io.deployments());
+  } catch (err) {
+    io.log(`FAIL: ${err?.message ?? err}`);
+    return 1;
+  }
+  io.log(`live version:    ${plan.live} (deployed ${plan.liveAt})`);
+  io.log(`rollback target: ${plan.target} (deployed ${plan.targetAt}, the version before the live one)`);
+  if (!expected) {
+    io.log(`NOT ROLLED BACK: to roll back to it, run: node scripts/hs-admin.mjs rollback ${plan.target}`);
+    return 2;
+  }
+  if (expected !== plan.target) {
+    io.log(`FAIL: you expected ${expected}, but the version before the live one is ${plan.target}; nothing rolled back`);
+    return 2;
+  }
+  const code = io.rollbackTo(plan.target, `hs-admin rollback from ${plan.live}`);
+  if (code !== 0) {
+    io.log(`FAIL: wrangler rollback exited ${code}`);
+    return 1;
+  }
+  const out = io.deploymentsStatus();
+  io.log(out.trim());
+  if (!out.includes(plan.target)) {
+    io.log(`FAIL: the active deployment does not show ${plan.target}`);
+    return 1;
+  }
+  io.log(`PASS: production is back on ${plan.target}`);
+  return 0;
 }
 
 const LIVE_SQL = "SELECT run_id, status, engine, started_at, notes FROM runs WHERE status IN ('seeding','active')";
@@ -238,7 +314,7 @@ const REVERT_MESSAGE = `Revert the CA-first pivot to 5600935 after an aborted de
 The first California-first production run hit an abort criterion (not
 finalized within 30 minutes of the first /admin/run call, or a circuit
 breaker trip). Production was rolled back to worker version
-${ROLLBACK_VERSION}; this commit returns master to the code that version
+${PRE_PIVOT_VERSION}; this commit returns master to the code that version
 runs. The pivot is preserved on branch ca-first-pivot.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -261,21 +337,30 @@ function syncMaster() {
   console.log("PASS: master matches production and the crons are back to FRI 3-4 UTC");
 }
 
-const [cmd, arg] = process.argv.slice(2);
-const commands = {
-  status: () => status(),
-  "runs-check": () => runsCheck(arg),
-  "wait-until": () => waitUntil(arg),
-  deploy: () => deploy(),
-  drive: () => drive(),
-  board: () => board(arg),
-  rollback: () => rollback(),
-  "close-orphan": () => closeOrphan(),
-  "sync-master": () => syncMaster(),
-};
-if (!commands[cmd]) fail(`unknown command ${cmd ?? "(none)"}; one of ${Object.keys(commands).join(", ")}`);
-try {
-  await commands[cmd]();
-} catch (err) {
-  fail(redact(err?.stack ?? err));
+// Run as a command, not when a test imports the module.
+const self = fileURLToPath(import.meta.url);
+const invoked = process.argv[1] ? resolve(process.argv[1]) : "";
+const isMain = process.platform === "win32" ? invoked.toLowerCase() === self.toLowerCase() : invoked === self;
+if (isMain) {
+  const [cmd, arg] = process.argv.slice(2);
+  const commands = {
+    status: () => status(),
+    "runs-check": () => runsCheck(arg),
+    "wait-until": () => waitUntil(arg),
+    deploy: () => deploy(),
+    drive: () => drive(),
+    board: () => board(arg),
+    rollback: async () => {
+      const code = await rollback(arg);
+      if (code !== 0) process.exit(code);
+    },
+    "close-orphan": () => closeOrphan(),
+    "sync-master": () => syncMaster(),
+  };
+  if (!commands[cmd]) fail(`unknown command ${cmd ?? "(none)"}; one of ${Object.keys(commands).join(", ")}`);
+  try {
+    await commands[cmd]();
+  } catch (err) {
+    fail(redact(err?.stack ?? err));
+  }
 }
