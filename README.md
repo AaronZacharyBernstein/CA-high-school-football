@@ -127,16 +127,33 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
     when that run started within the last 6 hours (a `schedule_at` inside
     its started_at to finished_at; a failed or active sweep published
     nothing, so its fetches never count).
+  - National Top 100: the 4 national pages, every patch run. MaxPreps
+    publishes the editorial list on Mondays, after the MON 3-4 UTC sweep
+    (2026-09-28 at 19:33 UTC), so without this the board kept last week's
+    national ranks until the Thursday sweep. The finalize batch applies the
+    list all or nothing: only when all 4 pages were fetched, together list
+    100 entries for 100 distinct schools, and carry publish stamps within an
+    hour of each other (not two weekly publishes stitched together), and
+    only while no full run is live and no newer run is done or has written
+    national ranks (a full sweep writes its own national ranks as it fetches
+    them, keeps them if it then fails, and its finalize nulls every rank it
+    did not stamp). Then, as a full sweep does, the listed teams get
+    `natl_rank` with `natl_run` = the patch's run id and every other rank is
+    cleared. Only existing teams rows are written (a school with none is in
+    no displayed game). Otherwise the old ranks stay and the notes say why;
+    a patch that trips, times out or is superseded applies nothing and says
+    so too. Every patch's notes record the list's `lastUpdated` stamp, e.g.
+    "national ranks applied (73 moved, 4 newly ranked, 4 dropped out);
+    national list updated 2026-09-28T19:33:01".
 
   Admin `dates=` patches take every displayed team on those days, with the
   margin, and skip nothing. The run's notes record the seed counts, e.g.
   "12 of 1065 teams; skipped 1040 fetched by run 71 within 6h and 13
   refreshed after their games"; a trip, timeout or supersede appends to
-  them. If no game is displayed in the window, no run row is created; if
-  every displayed team is fresh, a zero-page `patch_done` row records the
-  counts (no fetch, not even a buildId lookup) so cron idles the rest of
-  the window. A patch that ran while the serving run was active turns the
-  6-hour skip off, since its stamps are not that run's fetches. While the
+  them. A window with no displayed game, or with every displayed team
+  fresh, still seeds a run of just the national pages (its notes keep the
+  counts), and cron idles the rest of the window after it. A patch that
+  ran while the serving run was active turns the 6-hour skip off, since its stamps are not that run's fetches. While the
   serving run predates the California-first engine (no is_ca yet), every
   patch idles, cron and admin alike. Records: the
   patch writes only `teams.record`, `teams.schedule_at` and `updated_at`,
@@ -148,7 +165,8 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   lifecycle: `patch_seeding -> patch_active -> patch_done | patch_failed |
   patch_tripped`. Besides the ghost sweep, a patch writes only
   `teams.record`, `teams.schedule_at` and `updated_at` (the same
-  recordWrite full runs use).
+  recordWrite full runs use), and `natl_rank` and `natl_run` from the
+  national pages.
   Invariants, regression-tested in test/engine.test.ts: a patch run never
   reaches status `done` (board visibility keys on the latest done run); the
   patch path's only games write is stamping hidden_at; it hides only

@@ -18,6 +18,8 @@
 // publishing a gutted board.
 
 import {
+  NATL_LIST_SIZE,
+  NATL_PAGES,
   NO_CACHE_HEADERS,
   PAGE_SIZE,
   STATE_SLUGS,
@@ -26,7 +28,9 @@ import {
   isEightManProgram,
   isFullListSlug,
   natlPoolSize,
+  natlRankingsUrl,
   pagesForTotal,
+  parseNatlPage,
   parseNatlRankings,
   parseRankingsList,
   parseSchedule,
@@ -88,9 +92,12 @@ const BREAKER_COOLDOWN_MS = 2 * 60 * 60 * 1000;
 // California game and the national list's top N, plus a margin on
 // look-ahead days): the last two ET days to
 // refresh records, and the next three for the look-ahead ghost sweep (see
-// patchTick for the skip rules). It writes only teams.record,
+// patchTick for the skip rules). It also fetches the 4 national pages,
+// because MaxPreps publishes the editorial Top 100 on Mondays, after the
+// Monday sweep (see applyNatlStatements). It writes only teams.record,
 // teams.schedule_at and updated_at (recordWrite, shared with full runs),
-// plus the ghost sweep's hidden_at. Two invariants protect board
+// natl_rank and natl_run of existing teams rows (all four pages or
+// nothing), plus the ghost sweep's hidden_at. Two invariants protect board
 // visibility, which keys on the latest run with status 'done' (api.ts
 // serving) and on last_seen_run >= joins:
 //   1. A patch run row must NEVER reach status 'done'. It would become the
@@ -493,9 +500,12 @@ async function tripRun(
 ): Promise<TickReport> {
   const note = `circuit breaker: ${pool.blocked403} x 403, ${pool.blocked429} x 429 in one batch; ` +
     `cron ticks idle for ${BREAKER_COOLDOWN_MS / 3600000}h`;
+  // A tripped patch applied no national ranks; its notes say so.
+  const natl = live === "patch_active" ? ` || '; ' || ${natlUnfinishedNote("?4")}` : "";
   await db
     .prepare(
-      "UPDATE runs SET status=?1, finished_at=?2, notes=COALESCE(notes || '; ', '') || ?3 WHERE run_id=?4 AND status=?5",
+      `UPDATE runs SET status=?1, finished_at=?2, notes=COALESCE(notes || '; ', '') || ?3${natl}
+       WHERE run_id=?4 AND status=?5`,
     )
     .bind(live === "active" ? "tripped" : "patch_tripped", new Date().toISOString(), note, run.run_id, live)
     .run();
@@ -1524,8 +1534,9 @@ function pickPatchTeams(rows: PatchCandidate[]): {
   return { teams: [...need.values()], total: all.size, swept, refreshed: all.size - need.size - swept };
 }
 
-// Seed a patch run over the given teams' schedule pages; its id comes from
-// claimRunId over the patch statuses (a second patch seeder gets none).
+// Seed a patch run over the 4 national pages plus the given teams' schedule
+// pages; its id comes from claimRunId over the patch statuses (a second
+// patch seeder gets none).
 async function seedPatchRun(env: Env, teams: PatchTeam[], note: string): Promise<RunRow | null> {
   const db = env.DB;
   const buildId = await resolveBuildId(env);
@@ -1537,6 +1548,13 @@ async function seedPatchRun(env: Env, teams: PatchTeam[], note: string): Promise
   if (runId === null) return null;
   await db.prepare(QUEUE_HYGIENE_SQL).bind(runId).run();
   const inserts: D1PreparedStatement[] = [];
+  for (let page = 1; page <= NATL_PAGES; page++) {
+    inserts.push(
+      db
+        .prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (?1, 'natl', ?2, ?3)")
+        .bind(runId, natlRankingsUrl(buildId, page), JSON.stringify({ page })),
+    );
+  }
   for (const t of teams) {
     try {
       inserts.push(
@@ -1562,6 +1580,145 @@ async function seedPatchRun(env: Env, teams: PatchTeam[], note: string): Promise
   };
 }
 
+// The patch's national refresh. MaxPreps publishes the editorial Top 100 on
+// Mondays, after the Monday sweep, so without it the board showed last
+// week's national ranks until the Thursday sweep. Each 'natl' page settles
+// with its parsed rows and publish stamp stashed in its queue payload, and
+// the patch's finalize batch applies them all or nothing: only when every
+// page was fetched and the four together list NATL_LIST_SIZE distinct
+// schools. Then, as a full sweep does, the listed teams get natl_rank with
+// natl_run = this patch's id, and finalize's own reset clears every other
+// rank. Only existing teams rows are written: a team without one is in no
+// displayed game (the API joins both sides' rows), and an insert would be
+// the patch's first teams row. Old ranks stay, with the reason in the run
+// notes, when a page failed or came back short, when the pages' publish
+// stamps are over NATL_STAMP_SPREAD_MS apart (pages of two publishes, from a
+// retry across a publish or a stale cache), and while natlFree is false. A
+// patch that ends without its finalize (trip, timeout, supersede) applies
+// nothing and notes that too (natlUnfinishedNote).
+function settleNatl(
+  db: D1Database,
+  item: QueueRow,
+  nowIso: string,
+  page: ReturnType<typeof parseNatlPage>,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE scrape_queue SET status='done', payload=json_set(payload, '$.rows', json(?3), '$.updated', ?4)
+       WHERE id=?1 AND status='working' AND json_extract(payload, '$.ts') = ?2`,
+    )
+    .bind(
+      item.id,
+      nowIso,
+      JSON.stringify(page.rows.map((r) => ({ id: r.schoolId, rank: r.natlRank }))),
+      page.lastUpdated,
+    );
+}
+
+// True while the patch's list may replace the national ranks; ${p} is the
+// patch's run id placeholder. Not while a full run is live (its national
+// writes land as it fetches its pages, and its finalize nulls every rank
+// not stamped with its own id, the patch's included), nor once a newer run
+// is done or has written national ranks (a full run that wrote them and
+// then failed or tripped keeps them): those were fetched after the patch's.
+const natlFree = (p: string) =>
+  `NOT EXISTS (SELECT 1 FROM runs WHERE status IN ('seeding','active') OR (status='done' AND run_id > ${p}))
+   AND NOT EXISTS (SELECT 1 FROM teams WHERE natl_run > ${p})`;
+
+// Live pages' stamps differ by about a second; pages of two weekly
+// publishes differ by days.
+const NATL_STAMP_SPREAD_MS = 60 * 60 * 1000;
+
+// The stamp carries no zone (UTC); parse it as UTC either way.
+const stampMs = (s: string) => Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(s) ? s : `${s}Z`);
+
+// The notes of a patch that ends without its finalize batch: nothing was
+// applied, and the stamp is the latest of the pages that settled. ${id} is
+// the run id expression.
+const natlUnfinishedNote = (id: string) =>
+  `'national ranks kept (patch did not finish); national list updated ' ||
+   COALESCE((SELECT MAX(json_extract(payload, '$.updated')) FROM scrape_queue
+             WHERE run_id=${id} AND kind='natl' AND status='done'), 'unknown')`;
+
+// Rank changes the list would make, for the notes. ?1 is the list's JSON.
+const NATL_DIFF_SQL = `
+WITH l AS (SELECT json_extract(value, '$.id') AS id, json_extract(value, '$.rank') AS rank FROM json_each(?1))
+SELECT
+  (SELECT COUNT(*) FROM l JOIN teams t ON t.school_id = l.id
+    WHERE t.natl_rank IS NOT NULL AND t.natl_rank <> l.rank) AS moved,
+  (SELECT COUNT(*) FROM l JOIN teams t ON t.school_id = l.id WHERE t.natl_rank IS NULL) AS added,
+  (SELECT COUNT(*) FROM teams t WHERE t.natl_rank IS NOT NULL AND t.school_id NOT IN (SELECT id FROM l)) AS dropped,
+  (SELECT COUNT(*) FROM l WHERE l.id NOT IN (SELECT school_id FROM teams)) AS missing`;
+
+// The finalize batch's national statements (none when the pages are not
+// usable) and the two possible notes: the batch's runs update picks one
+// with natlFree, in the same transaction as the writes it describes.
+async function applyNatlStatements(
+  db: D1Database,
+  runId: number,
+): Promise<{ statements: D1PreparedStatement[]; applied: string; kept: string }> {
+  const pages = await db
+    .prepare(
+      `SELECT json_extract(payload, '$.page') AS page, status, json_extract(payload, '$.rows') AS rows,
+              json_extract(payload, '$.updated') AS updated
+       FROM scrape_queue WHERE run_id=?1 AND kind='natl' ORDER BY page`,
+    )
+    .bind(runId)
+    .all<{ page: number; status: string; rows: string | null; updated: string | null }>();
+  // The pages' stamps differ by a second or so; the latest is the publish.
+  const stamps = pages.results.map((p) => p.updated).filter((u): u is string => !!u).sort();
+  const stamp = `national list updated ${stamps.at(-1) ?? "unknown"}`;
+  const keep = (why: string) => {
+    const note = `national ranks kept (${why}); ${stamp}`;
+    return { statements: [], applied: note, kept: note };
+  };
+  const expected = Array.from({ length: NATL_PAGES }, (_, i) => i + 1).join(",");
+  if (pages.results.map((p) => p.page).join(",") !== expected) {
+    return keep(`national pages queued: ${pages.results.map((p) => p.page).join(",") || "none"}`);
+  }
+  const lost = pages.results.filter((p) => p.status !== "done").map((p) => `natl p${p.page}`);
+  if (lost.length > 0) return keep(`${lost.join(", ")} failed`);
+  const times = stamps.map(stampMs).filter((t) => !Number.isNaN(t));
+  if (times.length > 1 && Math.max(...times) - Math.min(...times) > NATL_STAMP_SPREAD_MS) {
+    return keep(`page stamps from ${stamps[0]} to ${stamps.at(-1)}, over an hour apart`);
+  }
+  const list = pages.results.flatMap((p) => JSON.parse(p.rows ?? "[]") as { id: string; rank: number }[]);
+  const schools = new Set(list.map((r) => r.id)).size;
+  if (list.length !== NATL_LIST_SIZE || schools !== NATL_LIST_SIZE) {
+    return keep(`${list.length} entries for ${schools} schools, expected ${NATL_LIST_SIZE}`);
+  }
+  const listJson = JSON.stringify(list);
+  const diff = await db
+    .prepare(NATL_DIFF_SQL)
+    .bind(listJson)
+    .first<{ moved: number; added: number; dropped: number; missing: number }>();
+  const guard = (p: string) =>
+    `EXISTS (SELECT 1 FROM runs WHERE run_id=${p} AND status='patch_active') AND ${natlFree(p)}`;
+  return {
+    statements: [
+      db
+        .prepare(
+          `UPDATE teams SET natl_run=?2,
+             natl_rank=(SELECT json_extract(value, '$.rank') FROM json_each(?1)
+                        WHERE json_extract(value, '$.id') = teams.school_id)
+           WHERE school_id IN (SELECT json_extract(value, '$.id') FROM json_each(?1)) AND ${guard("?2")}`,
+        )
+        .bind(listJson, runId),
+      // Finalize's reset, with this patch's id.
+      db
+        .prepare(
+          `UPDATE teams SET natl_rank=NULL
+           WHERE natl_rank IS NOT NULL AND (natl_run IS NULL OR natl_run <> ?1) AND ${guard("?1")}`,
+        )
+        .bind(runId),
+    ],
+    applied:
+      `national ranks applied (${diff?.moved ?? 0} moved, ${diff?.added ?? 0} newly ranked, ` +
+      `${diff?.dropped ?? 0} dropped out${diff?.missing ? `, ${diff.missing} not in teams` : ""}); ${stamp}`,
+    kept: `national ranks kept (a full run is live, or a newer run finished or wrote national ranks); ${stamp}`,
+  };
+}
+
 // One patch tick: seed if eligible, drain one batch, finalize when drained.
 // See the PATCH_CRON block comment for the two invariants this path must
 // hold (no games writes beyond the hidden_at ghost sweep, never status
@@ -1579,7 +1736,9 @@ async function seedPatchRun(env: Env, teams: PatchTeam[], note: string): Promise
 // margin, no skips), e.g. forcing a same-day ghost check or patching
 // tonight's games before the ET day rolls over. The ghost sweep runs on
 // whatever payloads get fetched either way. The windows stay ET: at 14 UTC
-// the ET and Pacific dates are the same day.
+// the ET and Pacific dates are the same day. Every patch run also fetches
+// the 4 national pages (applyNatlStatements), so a window with no team to
+// fetch still seeds one.
 export async function patchTick(
   env: Env,
   trigger: "cron" | "admin",
@@ -1591,15 +1750,18 @@ export async function patchTick(
 
   // Health sweeps, patch statuses only: the full-run sweeps in tick() do
   // not see these rows and vice versa.
+  // Each ending notes that the national ranks were kept (natlUnfinishedNote).
   await db
     .prepare(
-      "UPDATE runs SET status='patch_failed', notes='abandoned seed' WHERE status='patch_seeding' AND started_at < ?1",
+      `UPDATE runs SET status='patch_failed', notes='abandoned seed; ' || ${natlUnfinishedNote("runs.run_id")}
+       WHERE status='patch_seeding' AND started_at < ?1`,
     )
     .bind(new Date(nowMs - SEED_TIMEOUT_MS).toISOString())
     .run();
   await db
     .prepare(
-      `UPDATE runs SET status='patch_failed', notes=COALESCE(notes || '; ', '') || 'patch timed out'
+      `UPDATE runs SET status='patch_failed',
+         notes=COALESCE(notes || '; ', '') || 'patch timed out; ' || ${natlUnfinishedNote("runs.run_id")}
        WHERE status='patch_active' AND started_at < ?1`,
     )
     .bind(new Date(nowMs - PATCH_TIMEOUT_MS).toISOString())
@@ -1609,7 +1771,8 @@ export async function patchTick(
   // write) and, like a raced full run, must never be adopted afterwards.
   await db
     .prepare(
-      `UPDATE runs SET status='patch_failed', notes=COALESCE(notes || '; ', '') || 'superseded by a newer completed run'
+      `UPDATE runs SET status='patch_failed',
+         notes=COALESCE(notes || '; ', '') || 'superseded by a newer completed run; ' || ${natlUnfinishedNote("runs.run_id")}
        WHERE status IN ('patch_seeding','patch_active')
          AND run_id < (SELECT COALESCE(MAX(run_id), 0) FROM runs WHERE status='done')`,
     )
@@ -1702,31 +1865,15 @@ export async function patchTick(
       )
       .all<PatchCandidate>();
     const pick = pickPatchTeams(candidates.results);
-    if (pick.total === 0) {
-      return { state: "idle", runId: null, note: `no displayed games on ${windowNote}` };
-    }
-    const seedNote = seedDates
-      ? `${pick.teams.length} teams on ${windowNote}, explicit dates (no skips)`
-      : `${pick.teams.length} of ${pick.total} teams; skipped ${pick.swept} fetched by run ${base.run_id} ` +
-        `within 6h and ${pick.refreshed} refreshed after their games`;
-    if (pick.teams.length === 0) {
-      // Every displayed team is fresh. Record that as a finished patch with
-      // no pages (never 'done': invariant 1), so the cron guard below
-      // idles the rest of the window instead of re-running this query each
-      // minute, and the skip counts land in the run's notes.
-      const note = `record patch; nothing to fetch on ${windowNote}: ${seedNote}`;
-      const skipped = await db
-        .prepare(
-          `INSERT INTO runs (run_id, started_at, finished_at, status, pages, notes, engine)
-           SELECT (SELECT COALESCE(MAX(run_id), 0) + 1 FROM runs), ?1, ?1, 'patch_done', 0, ?2, ?3
-           WHERE NOT EXISTS (SELECT 1 FROM runs WHERE status IN ('patch_seeding', 'patch_active'))
-           RETURNING run_id`,
-        )
-        .bind(nowIso, note, ENGINE)
-        .first<{ run_id: number }>();
-      if (!skipped) return { state: "idle", runId: null, note: "lost seed race" };
-      return { state: "done", runId: skipped.run_id, processed: 0, note };
-    }
+    // With no displayed game, or every displayed team fresh, the run holds
+    // only the national pages; its notes still carry the skip counts.
+    const seedNote =
+      pick.total === 0
+        ? `no displayed games on ${windowNote}`
+        : seedDates
+          ? `${pick.teams.length} teams on ${windowNote}, explicit dates (no skips)`
+          : `${pick.teams.length} of ${pick.total} teams; skipped ${pick.swept} fetched by run ${base.run_id} ` +
+            `within 6h and ${pick.refreshed} refreshed after their games`;
     run = await seedPatchRun(env, pick.teams, seedNote);
     if (!run) return { state: "idle", runId: null, note: "lost seed race" };
     seeded = true;
@@ -1764,13 +1911,20 @@ export async function patchTick(
       continue;
     }
     try {
+      if (o.item.kind === "natl") {
+        // Nothing is written to teams until the finalize batch, which
+        // applies all four pages or none (applyNatlStatements).
+        statements.push(settleNatl(db, o.item, nowIso, parseNatlPage(o.payload)));
+        processed++;
+        continue;
+      }
       const parsed = parseSchedule(o.payload, season);
-      // Beyond the ghost sweep below, the patch path writes exactly one
-      // thing: the owning team's record, with its schedule_at and a
-      // monotonic updated_at (recordWrite, shared with the full path).
-      // games upserts, teamsSeen identity fills, and every other full-path
-      // side effect are intentionally absent; see the PATCH_CRON block
-      // comment.
+      // Beyond the ghost sweep below and the national ranks at finalize,
+      // the patch path writes exactly one thing: the owning team's record,
+      // with its schedule_at and a monotonic updated_at (recordWrite,
+      // shared with the full path). games upserts, teamsSeen identity
+      // fills, and every other full-path side effect are intentionally
+      // absent; see the PATCH_CRON block comment.
       const owner = JSON.parse(o.item.payload ?? "{}").schoolId as string | undefined;
       // As on the full path, a payload whose teamContext names another
       // school writes nothing for the queued team: recordWrite stamps
@@ -1849,16 +2003,21 @@ export async function patchTick(
     // latest full run (invariant 1 in the PATCH_CRON block comment). The
     // status guard keeps a stale overlapping tick, whose run another tick
     // already finalized (and whose queue rows a later seed may have swept),
-    // from re-finalizing and rewriting pages/notes.
-    await db
-      .prepare(
-        `UPDATE runs SET status='patch_done', finished_at=?1,
-           pages=(SELECT COUNT(*) FROM scrape_queue WHERE run_id=?2 AND status='done'),
-           notes='record patch; ' || COALESCE(notes || '; ', '') || ?3
-         WHERE run_id=?2 AND status='patch_active'`,
-      )
-      .bind(new Date().toISOString(), run.run_id, `failed items: ${failedCount?.n ?? 0}`)
-      .run();
+    // from re-finalizing and rewriting pages/notes; the national statements
+    // carry the same fence, so they run first.
+    const natl = await applyNatlStatements(db, run.run_id);
+    await db.batch([
+      ...natl.statements,
+      db
+        .prepare(
+          `UPDATE runs SET status='patch_done', finished_at=?1,
+             pages=(SELECT COUNT(*) FROM scrape_queue WHERE run_id=?2 AND status='done'),
+             notes='record patch; ' || COALESCE(notes || '; ', '') || ?3 || '; ' ||
+                   CASE WHEN ${natlFree("?2")} THEN ?4 ELSE ?5 END
+           WHERE run_id=?2 AND status='patch_active'`,
+        )
+        .bind(new Date().toISOString(), run.run_id, `failed items: ${failedCount?.n ?? 0}`, natl.applied, natl.kept),
+    ]);
     finalized = true;
   }
 

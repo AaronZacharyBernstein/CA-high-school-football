@@ -114,7 +114,7 @@ async function runsCheck(date) {
   const live = runs.filter((x) => LIVE.has(x.status));
   if (live.length > 0) problems.push(`live run(s): ${live.map((x) => `${x.run_id} ${x.status}`).join(", ")}`);
   const patch = runs.filter((x) => within(x, "14", "16") && String(x.status).startsWith("patch_"));
-  console.log(`INFO: ${date} 14 UTC patch: ${patch.map((x) => `${x.run_id} ${x.status}`).join(", ") || "no row (an empty patch writes none)"}`);
+  console.log(`INFO: ${date} 14 UTC patch: ${patch.map((x) => `${x.run_id} ${x.status}`).join(", ") || "no row (every patch seeds at least the national pages; check the patch tick logs)"}`);
   if (problems.length > 0) fail(problems.join("; "));
   console.log(`PASS: ${date} 03 UTC sweep run ${sweep.find((x) => x.status === "done").run_id} is done; nothing seeding or active`);
 }

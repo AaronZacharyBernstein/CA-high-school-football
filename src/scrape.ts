@@ -251,6 +251,16 @@ export function parseNatlRankings(payload: unknown): NatlRankRow[] {
     .map((r) => ({ schoolId: r.schoolId, natlRank: r.rank }));
 }
 
+// The whole editorial list: NATL_PAGES pages of PAGE_SIZE rows.
+export const NATL_LIST_SIZE = NATL_PAGES * PAGE_SIZE;
+
+// One national page with its publish stamp, which the daily patch records
+// in its notes. MaxPreps publishes the list on Mondays, after the Monday
+// sweep, so the patch is what brings a new week's ranks to the board.
+export function parseNatlPage(payload: unknown): { rows: NatlRankRow[]; lastUpdated: string | null } {
+  return { rows: parseNatlRankings(payload), lastUpdated: rankingsRows(payload).lastUpdated };
+}
+
 // ---------------------------------------------------------------------------
 // Schedule parsing
 

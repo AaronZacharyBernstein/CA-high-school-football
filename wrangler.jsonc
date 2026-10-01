@@ -21,7 +21,9 @@
     //   displayed games of the previous two ET days (after West Coast and
     //   Hawaii scores post overnight) and runs the look-ahead ghost sweep
     //   over displayed games for the next three ET days, skipping what a
-    //   sweep just fetched (report G Phase 6). Patch runs never reach status 'done';
+    //   sweep just fetched (report G Phase 6). It also re-reads the
+    //   editorial national Top 100, which MaxPreps publishes on Mondays
+    //   after the MON sweep. Patch runs never reach status 'done';
     //   their only games write is stamping hidden_at on contests whose
     //   payload marks them Deleted or Canceled.
     // Cloudflare cron weekdays run 1=Sunday..7=Saturday, NOT standard

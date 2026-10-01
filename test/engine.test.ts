@@ -4,7 +4,8 @@
 // invariants: a patch run must never reach status 'done', the read API's
 // latest-done-run selection must ignore patch runs, and the patch path must
 // never write games rows beyond the ghost sweep's hidden_at stamp (or
-// anything else beyond teams.record/schedule_at/updated_at). The ghost sweep gets its
+// anything else beyond teams.record/schedule_at/updated_at and the national
+// refresh's natl_rank/natl_run). The ghost sweep gets its
 // own invariants below: a patch hides only board-visible contests whose
 // payload marks them dead, never un-hides, and only a full-run finalize
 // clears hidden_at for contests that sweep re-saw alive.
@@ -304,7 +305,8 @@ describe("patch run lifecycle", () => {
     const report = await patchTick(env, "admin");
     expect(report.state).toBe("done");
     expect(report.runId).toBe(2);
-    expect(report.processed).toBe(6);
+    // Six schedule pages plus the 4 national pages every patch fetches.
+    expect(report.processed).toBe(10);
 
     // Regression: the patch finalize status is patch_done, never done.
     const patchRun = run(f.db, 2);
@@ -352,11 +354,15 @@ describe("patch run lifecycle", () => {
     expect(ng1.rating).toBe(50);
     expect(ng1.tracked_run).toBe(1);
 
-    // The queue held exactly the six patched teams, all settled done.
+    // The queue held exactly the six patched teams and the national pages,
+    // all settled done.
     const q = f.db
       .prepare("SELECT kind, status, COUNT(*) AS n FROM scrape_queue WHERE run_id=2 GROUP BY kind, status")
       .all() as { kind: string; status: string; n: number }[];
-    expect(q).toEqual([{ kind: "patch", status: "done", n: 6 }]);
+    expect(q).toEqual([
+      { kind: "natl", status: "done", n: 4 },
+      { kind: "patch", status: "done", n: 6 },
+    ]);
   });
 
   it("keeps the read API on the last done full run (latestDoneRunId ignores patch runs)", async () => {
@@ -390,16 +396,15 @@ describe("patch run lifecycle", () => {
     expect(team(f.db, "la1").record).toBe("0-0");
   });
 
-  it("creates nothing when no displayed game falls in the window", async () => {
+  it("fetches only the national pages when no displayed game falls in the window", async () => {
     const f = seedBase({ d1: "2026-09-04", d2: "2026-09-03" });
     const env = makeEnv(f.db, makeRoutes(baseSchedules(f)));
     const report = await patchTick(env, "admin", ["2001-01-01"]);
-    expect(report.state).toBe("idle");
-    expect(report.note).toBe("no displayed games on 2001-01-01");
-    const runs = f.db.prepare("SELECT COUNT(*) AS n FROM runs").get() as { n: number };
-    expect(runs.n).toBe(1);
-    const queue = f.db.prepare("SELECT COUNT(*) AS n FROM scrape_queue").get() as { n: number };
-    expect(queue.n).toBe(0);
+    expect(report).toMatchObject({ state: "done", runId: 2, processed: 4 });
+    expect(run(f.db, 2)).toMatchObject({ status: "patch_done", pages: 4 });
+    expect(String(run(f.db, 2)!.notes)).toMatch(/^record patch; no displayed games on 2001-01-01; failed items: 0; /);
+    const queue = f.db.prepare("SELECT kind, COUNT(*) AS n FROM scrape_queue GROUP BY kind").all();
+    expect(queue).toEqual([{ kind: "natl", n: 4 }]);
   });
 
   it("idles cron ticks after a recent patch instead of reseeding", async () => {
@@ -432,6 +437,255 @@ describe("patch run lifecycle", () => {
     expect(patchRun?.notes).toContain("failed items: 1");
     expect(team(f.db, "ng1").record).toBe("0-0");
     expect(team(f.db, "gr1").record).toBe("0-1");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The patch's national refresh. MaxPreps publishes the editorial Top 100 on
+// Mondays, after the Monday sweep, so every patch also fetches the 4
+// national pages and, when all four came back whole, applies them as a full
+// sweep does: listed teams get natl_rank and natl_run, every other rank is
+// cleared. Run 1's ranks: sg1 #5, ng1 #17, gr1 #25, the 96 fillers at their
+// new ranks, la1 unranked. The new list moves ng1 to #18, drops gr1, ranks
+// la1 #83, and lists brandNew (#100), a school with no teams row.
+
+const natlUrl = (page: number) => `${ORIGIN}/_next/data/${BID}/football/rankings/${page}/.json`;
+// The live list's stamps differ by a second across pages (2026-09-28).
+const NATL_STAMPS = ["2026-09-28T19:33:00", "2026-09-28T19:33:00", "2026-09-28T19:33:01", "2026-09-28T19:33:01"];
+
+function natlPagePayload(rows: [string, number][], lastUpdated: string): RouteResult {
+  return {
+    status: 200,
+    body: JSON.stringify({
+      pageProps: {
+        rankingsListData: {
+          totalCount: 100,
+          lastUpdated,
+          rankings: rows.map(([schoolId, rank]) => ({
+            rank, schoolId, schoolName: `Natl ${schoolId}`, stateCode: "ZZ", teamLink: teamUrl(schoolId), rating: null,
+          })),
+        },
+      },
+    }),
+  };
+}
+
+function natlWorld() {
+  const f = seedBase();
+  const named: Record<number, string> = { 5: "sg1", 18: "ng1", 83: "la1", 100: "brandNew" };
+  const list = Array.from({ length: 100 }, (_, i): [string, number] => [named[i + 1] ?? `top${i + 1}`, i + 1]);
+  const insFiller = f.db.prepare("INSERT INTO teams (school_id, name, natl_rank, natl_run) VALUES (?, ?, ?, 1)");
+  for (const [id, rank] of list) if (id.startsWith("top")) insFiller.run(id, `Team ${id}`, rank);
+  const setRank = f.db.prepare("UPDATE teams SET natl_rank=?, natl_run=1 WHERE school_id=?");
+  setRank.run(5, "sg1");
+  setRank.run(17, "ng1");
+  setRank.run(25, "gr1");
+  const pages = [1, 2, 3, 4].map((p) => natlPagePayload(list.slice((p - 1) * 25, p * 25), NATL_STAMPS[p - 1]));
+  const schedules: Record<string, RouteResult> = { ...baseSchedules(f) };
+  pages.forEach((body, i) => (schedules[natlUrl(i + 1)] = body));
+  return { f, list, pages, schedules };
+}
+
+const natlOf = (db: DatabaseSync, id: string) =>
+  db.prepare("SELECT natl_rank, natl_run FROM teams WHERE school_id=?").get(id) as {
+    natl_rank: number | null;
+    natl_run: number | null;
+  };
+// Every team's national columns, to show a kept list changed nothing.
+const natlSnapshot = (db: DatabaseSync) =>
+  db.prepare("SELECT school_id, natl_rank, natl_run FROM teams ORDER BY school_id").all();
+
+describe("patch national refresh", () => {
+  it("applies rank changes, stamping natl_run with the patch's id", async () => {
+    const { f, schedules } = natlWorld();
+    const report = await patchTick(makeEnv(f.db, makeRoutes(schedules)), "admin");
+    expect(report).toMatchObject({ state: "done", runId: 2 });
+    expect(natlOf(f.db, "ng1")).toEqual({ natl_rank: 18, natl_run: 2 });
+    // Unchanged ranks are restamped too, as a full sweep's upsert does.
+    expect(natlOf(f.db, "sg1")).toEqual({ natl_rank: 5, natl_run: 2 });
+    expect(natlOf(f.db, "top1")).toEqual({ natl_rank: 1, natl_run: 2 });
+    const listed = f.db.prepare("SELECT COUNT(*) AS n FROM teams WHERE natl_run=2 AND natl_rank IS NOT NULL").get();
+    expect(listed).toEqual({ n: 99 });
+    // The board shows the new rank at once (g1 is ng1 at home vs gr1).
+    const games = (await bodyOf(await apiGames(makeEnv(f.db, makeRoutes({})), f.d1, "natl"))) as {
+      games: { home: { natlRank: number | null }; away: { natlRank: number | null } }[];
+    };
+    expect(games.games.map((g) => [g.home.natlRank, g.away.natlRank])).toEqual([[18, null]]);
+  });
+
+  it("clears the ranks of teams that dropped out, as a full sweep's finalize does", async () => {
+    const { f, schedules } = natlWorld();
+    // A rank with no natl_run (written before natl_run existed) goes too.
+    f.db.prepare("UPDATE teams SET natl_rank=40, natl_run=NULL WHERE school_id='kx1'").run();
+    await patchTick(makeEnv(f.db, makeRoutes(schedules)), "admin");
+    expect(natlOf(f.db, "gr1")).toEqual({ natl_rank: null, natl_run: 1 });
+    expect(natlOf(f.db, "kx1")).toEqual({ natl_rank: null, natl_run: null });
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM teams WHERE natl_rank IS NOT NULL").get()).toEqual({ n: 99 });
+  });
+
+  it("sets newly ranked teams, records the counts and the list's stamp, and inserts no teams row", async () => {
+    const { f, schedules } = natlWorld();
+    const teamsBefore = f.db.prepare("SELECT COUNT(*) AS n FROM teams").get();
+    const gamesBefore = dumpGames(f.db);
+    await patchTick(makeEnv(f.db, makeRoutes(schedules)), "admin");
+    expect(natlOf(f.db, "la1")).toEqual({ natl_rank: 83, natl_run: 2 });
+    // brandNew has no teams row, so it is in no displayed game: not inserted.
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM teams").get()).toEqual(teamsBefore);
+    expect(f.db.prepare("SELECT 1 FROM teams WHERE school_id='brandNew'").get()).toBeUndefined();
+    expect(dumpGames(f.db)).toEqual(gamesBefore);
+    expect(run(f.db, 2)).toMatchObject({ status: "patch_done", pages: 10 });
+    expect(run(f.db, 2)!.notes).toBe(
+      "record patch; 6 of 6 teams; skipped 0 fetched by run 1 within 6h and 0 refreshed after their games; " +
+        "failed items: 0; national ranks applied (1 moved, 1 newly ranked, 1 dropped out, 1 not in teams); " +
+        "national list updated 2026-09-28T19:33:01",
+    );
+  });
+
+  it("leaves every rank untouched when a national page fails for good", async () => {
+    const { f, schedules } = natlWorld();
+    schedules[natlUrl(3)] = { status: 500, body: "boom" };
+    const env = makeEnv(f.db, makeRoutes(schedules));
+    const before = natlSnapshot(f.db);
+    expect((await patchTick(env, "admin")).state).toBe("seeded");
+    expect((await patchTick(env, "admin")).state).toBe("working");
+    expect((await patchTick(env, "admin")).state).toBe("done");
+    expect(natlSnapshot(f.db)).toEqual(before);
+    // The other pages' stamps still land in the notes, and the records do.
+    expect(run(f.db, 2)!.notes).toMatch(
+      /; failed items: 1; national ranks kept \(natl p3 failed\); national list updated 2026-09-28T19:33:01$/,
+    );
+    expect(team(f.db, "ng1").record).toBe("1-0");
+  });
+
+  it("leaves every rank untouched when the pages are not one whole list", async () => {
+    const cases: [string, (w: ReturnType<typeof natlWorld>) => void][] = [
+      ["99 entries for 99 schools, expected 100", (w) => (w.schedules[natlUrl(4)] = natlPagePayload(w.list.slice(75, 99), NATL_STAMPS[3]))],
+      // Page 4 repeats a page 3 row on top of its own 25.
+      [
+        "101 entries for 100 schools, expected 100",
+        (w) => (w.schedules[natlUrl(4)] = natlPagePayload([...w.list.slice(75, 100), w.list[50]], NATL_STAMPS[3])),
+      ],
+      // A page served for another (a CDN mixup) lists 100 rows but 75 schools.
+      ["100 entries for 75 schools, expected 100", (w) => (w.schedules[natlUrl(2)] = w.pages[0])],
+      // An empty page, as preseason lists come back.
+      ["75 entries for 75 schools, expected 100", (w) => (w.schedules[natlUrl(1)] = { status: 200, body: EMPTY_RANKINGS })],
+      // Pages of two weekly publishes (a retry across Monday's publish, or a
+      // stale cache): 100 distinct schools, but not one list.
+      [
+        "page stamps from 2026-09-21T19:30:00 to 2026-09-28T19:33:01, over an hour apart",
+        (w) => (w.schedules[natlUrl(1)] = natlPagePayload(w.list.slice(0, 25), "2026-09-21T19:30:00")),
+      ],
+    ];
+    for (const [why, breakIt] of cases) {
+      const w = natlWorld();
+      breakIt(w);
+      const before = natlSnapshot(w.f.db);
+      expect((await patchTick(makeEnv(w.f.db, makeRoutes(w.schedules)), "admin")).state).toBe("done");
+      expect(natlSnapshot(w.f.db)).toEqual(before);
+      expect(run(w.f.db, 2)!.notes).toContain(`; failed items: 0; national ranks kept (${why}); national list updated`);
+    }
+  });
+
+  it("keeps the ranks while a full run is live, or when a newer one finished during the patch", async () => {
+    // A live full sweep writes its own national ranks as it fetches them.
+    const live = natlWorld();
+    live.f.db
+      .prepare("INSERT INTO runs (run_id, started_at, status, build_id, engine) VALUES (2, ?, 'active', ?, 'ca-first')")
+      .run(hoursAgo(0.5), BID);
+    const before = natlSnapshot(live.f.db);
+    expect(await patchTick(makeEnv(live.f.db, makeRoutes(live.schedules)), "admin")).toMatchObject({
+      state: "done",
+      runId: 3,
+    });
+    expect(natlSnapshot(live.f.db)).toEqual(before);
+    expect(run(live.f.db, 3)!.notes).toMatch(
+      /; national ranks kept \(a full run is live, or a newer run finished or wrote national ranks\); national list updated 2026-09-28T19:33:01$/,
+    );
+    expect(run(live.f.db, 2)!.status).toBe("active");
+
+    // Full run 3 finishes while the patch's pages are in flight (after the
+    // tick's superseded sweep ran): its national ranks are at least as new.
+    const raced = natlWorld();
+    const routes = makeRoutes(raced.schedules);
+    const before2 = natlSnapshot(raced.f.db);
+    const env = makeEnv(raced.f.db, (url) => {
+      if (url === natlUrl(4) && !run(raced.f.db, 3)) {
+        raced.f.db
+          .prepare("INSERT INTO runs (run_id, started_at, finished_at, status, engine) VALUES (3, ?, ?, 'done', 'ca-first')")
+          .run(hoursAgo(0.2), new Date().toISOString());
+      }
+      return routes(url);
+    });
+    expect((await patchTick(env, "admin")).state).toBe("done");
+    expect(run(raced.f.db, 2)!.status).toBe("patch_done");
+    expect(natlSnapshot(raced.f.db)).toEqual(before2);
+    expect(run(raced.f.db, 2)!.notes).toContain(
+      "national ranks kept (a full run is live, or a newer run finished or wrote national ranks)",
+    );
+  });
+
+  it("keeps the ranks a newer full run wrote before it failed or tripped", async () => {
+    const stampedByPatch = (db: DatabaseSync) => db.prepare("SELECT COUNT(*) AS n FROM teams WHERE natl_run=2").get();
+    for (const status of ["failed", "tripped"]) {
+      // Full run 3 seeds after patch 2, writes a newer list as it fetches
+      // (ng1 #20, kx1 #40), then fails or trips: its ranks stay.
+      const w = natlWorld();
+      const routes = makeRoutes(w.schedules);
+      const env = makeEnv(w.f.db, (url) => {
+        if (url === natlUrl(4) && !run(w.f.db, 3)) {
+          w.f.db
+            .prepare("INSERT INTO runs (run_id, started_at, finished_at, status, engine) VALUES (3, ?, ?, ?, 'ca-first')")
+            .run(hoursAgo(0.2), new Date().toISOString(), status);
+          w.f.db.prepare("UPDATE teams SET natl_rank=20, natl_run=3 WHERE school_id='ng1'").run();
+          w.f.db.prepare("UPDATE teams SET natl_rank=40, natl_run=3 WHERE school_id='kx1'").run();
+        }
+        return routes(url);
+      });
+      expect((await patchTick(env, "admin")).state).toBe("done");
+      expect(natlOf(w.f.db, "ng1")).toEqual({ natl_rank: 20, natl_run: 3 });
+      expect(natlOf(w.f.db, "kx1")).toEqual({ natl_rank: 40, natl_run: 3 });
+      expect(natlOf(w.f.db, "la1")).toEqual({ natl_rank: null, natl_run: null });
+      expect(stampedByPatch(w.f.db)).toEqual({ n: 0 });
+      expect(run(w.f.db, 2)!.notes).toContain(
+        "national ranks kept (a full run is live, or a newer run finished or wrote national ranks)",
+      );
+    }
+  });
+
+  it("writes no rank once the patch left patch_active before its finalize batch", async () => {
+    // Another tick timed the patch out while this one was fetching; this
+    // tick's finalize must change nothing (the fence on every statement).
+    const { f, schedules } = natlWorld();
+    const routes = makeRoutes(schedules);
+    const before = natlSnapshot(f.db);
+    const env = makeEnv(f.db, (url) => {
+      if (url === natlUrl(4)) f.db.prepare("UPDATE runs SET status='patch_failed', notes='patch timed out' WHERE run_id=2").run();
+      return routes(url);
+    });
+    await patchTick(env, "admin");
+    expect(natlSnapshot(f.db)).toEqual(before);
+    expect(run(f.db, 2)).toMatchObject({ status: "patch_failed", notes: "patch timed out" });
+  });
+
+  it("a later full sweep's finalize clears a rank the patch stamped and the sweep did not list", async () => {
+    const { f, schedules } = natlWorld();
+    await patchTick(makeEnv(f.db, makeRoutes(schedules)), "admin");
+    expect(natlOf(f.db, "la1")).toEqual({ natl_rank: 83, natl_run: 2 });
+    // Full run 3 lists only ng1 (empty pages elsewhere); its finalize nulls
+    // every rank not stamped 3, the patch's included.
+    f.db
+      .prepare(
+        "INSERT INTO runs (run_id, started_at, status, build_id, schedules_enqueued, engine) VALUES (3, ?, 'active', ?, 1, 'ca-first')",
+      )
+      .run(new Date().toISOString(), BID);
+    f.db
+      .prepare("INSERT INTO scrape_queue (run_id, kind, url, payload) VALUES (3, 'natl', ?, ?)")
+      .run(natlUrl(1), JSON.stringify({ slug: null, page: 1 }));
+    const full = { ...schedules, [natlUrl(1)]: natlPagePayload([["ng1", 1]], NATL_STAMPS[0]) };
+    expect((await tick(makeEnv(f.db, makeRoutes(full)), "admin")).state).toBe("done");
+    expect(natlOf(f.db, "ng1")).toEqual({ natl_rank: 1, natl_run: 3 });
+    expect(natlOf(f.db, "la1").natl_rank).toBeNull();
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM teams WHERE natl_rank IS NOT NULL").get()).toEqual({ n: 1 });
   });
 });
 
@@ -554,7 +808,9 @@ describe("health sweeps and race backstops", () => {
       .run(hoursAgo(4));
     const report = await patchTick(env, "cron");
     expect(run(f.db, 3)?.status).toBe("patch_failed");
-    expect(run(f.db, 3)?.notes).toBe("patch timed out");
+    expect(run(f.db, 3)?.notes).toBe(
+      "patch timed out; national ranks kept (patch did not finish); national list updated unknown",
+    );
     expect(run(f.db, 2)?.status).toBe("active");
     // With the wedge swept, the tick seeded a fresh patch as usual.
     expect(report.runId).toBe(4);
@@ -630,7 +886,9 @@ describe("health sweeps and race backstops", () => {
 
     const report = await patchTick(env, "cron");
     expect(run(f.db, 2)?.status).toBe("patch_failed");
-    expect(run(f.db, 2)?.notes).toBe("superseded by a newer completed run");
+    expect(run(f.db, 2)?.notes).toBe(
+      "superseded by a newer completed run; national ranks kept (patch did not finish); national list updated unknown",
+    );
     // The fixture's teams are tracked by run 1 only, so relative to run 3
     // nothing qualifies and the tick idles instead of reseeding.
     expect(report.state).toBe("idle");
@@ -2966,13 +3224,14 @@ describe("patch seeding from displayed games (Phase 6)", () => {
     await patchTick(makeEnv(w.db, routes), "admin");
     expect(run(w.db, 2)!.notes).toContain("3 of 3 teams;");
 
-    // The only other team is swept: a zero-page run that counts one team.
+    // The only other team is swept: a run of the national pages alone that
+    // counts one team.
     const w2 = patchWorld({ started: hoursAgo(5), finished: hoursAgo(3) });
     w2.ca("a1", THU, { home: { scheduleAt: hoursAgo(4) }, away: { noUrl: true } });
     const report = await patchTick(makeEnv(w2.db, routes), "admin");
-    expect(report).toMatchObject({ state: "done", runId: 2, processed: 0 });
-    expect(run(w2.db, 2)!.notes).toContain(": 0 of 1 teams;");
-    expect(w2.db.prepare("SELECT COUNT(*) AS n FROM scrape_queue").get()).toEqual({ n: 0 });
+    expect(report).toMatchObject({ state: "done", runId: 2, processed: 4 });
+    expect(run(w2.db, 2)!.notes).toContain("record patch; 0 of 1 teams;");
+    expect(seededIds(w2.db)).toEqual(new Set());
   });
 
   it("takes every California game, both sides, with no tracked_run test and no cut", async () => {
@@ -3040,7 +3299,7 @@ describe("patch seeding from displayed games (Phase 6)", () => {
     const inside = patchWorld({ started: hoursAgo(5.75), finished: hoursAgo(5) });
     inside.ca("a1", THU, { home: { scheduleAt: hoursAgo(5.5) }, away: { scheduleAt: hoursAgo(5.5) } });
     const r = await patchTick(makeEnv(inside.db, routes), "admin");
-    expect(r).toMatchObject({ state: "done", processed: 0 });
+    expect(r).toMatchObject({ state: "done", processed: 4 });
     expect(seededIds(inside.db)).toEqual(new Set());
 
     // Run 2 fetched a1a an hour ago and failed: it published nothing, so
@@ -3133,22 +3392,28 @@ describe("patch seeding from displayed games (Phase 6)", () => {
     old.db
       .prepare("INSERT INTO runs (run_id, started_at, status, engine) VALUES (2, ?, 'patch_failed', 'ca-first')")
       .run(hoursAgo(240));
-    const report = await patchTick(makeEnv(old.db, routes), "admin");
-    expect(report.note).toContain("0 of 2 teams; skipped 2 fetched by run 1 within 6h");
+    await patchTick(makeEnv(old.db, routes), "admin");
+    expect(run(old.db, 3)!.notes).toContain("0 of 2 teams; skipped 2 fetched by run 1 within 6h");
   });
 
-  it("keeps the seed counts when a patch trips, is superseded or times out", async () => {
+  it("keeps the seed counts and notes the kept national ranks when a patch trips, is superseded or times out", async () => {
+    // Stamped national pages, so the notes can name the list the patch read.
+    const natlPages: Record<string, RouteResult> = {};
+    for (let p = 1; p <= 4; p++) natlPages[natlUrl(p)] = natlPagePayload([[`x${p}`, p]], NATL_STAMPS[p - 1]);
     const answer = (status: number): Routes => (url) =>
       url.includes(`/_next/data/${BID}/`) && url.endsWith("/schedule/.json")
         ? { status, body: "no" }
-        : makeRoutes({})(url);
+        : makeRoutes(natlPages)(url);
     const counts = "of \\d+ teams; skipped 0 fetched by run 1 within 6h and 0 refreshed after their games";
+    const natl = "national ranks kept \\(patch did not finish\\); national list updated 2026-09-28T19:33:01";
 
     const tripped = patchWorld();
     for (let i = 1; i <= 5; i++) tripped.ca(`c${i}`, THU);
     await patchTick(makeEnv(tripped.db, answer(403)), "admin");
     expect(run(tripped.db, 2)!.status).toBe("patch_tripped");
-    expect(run(tripped.db, 2)!.notes).toMatch(new RegExp(`^10 ${counts}; circuit breaker: 10 x 403`));
+    expect(run(tripped.db, 2)!.notes).toMatch(
+      new RegExp(`^10 ${counts}; circuit breaker: 10 x 403, 0 x 429 in one batch; cron ticks idle for 2h; ${natl}$`),
+    );
 
     const superseded = patchWorld();
     superseded.ca("c1", THU);
@@ -3159,7 +3424,7 @@ describe("patch seeding from displayed games (Phase 6)", () => {
       .prepare("INSERT INTO runs (run_id, started_at, finished_at, status, engine) VALUES (3, ?, ?, 'done', 'ca-first')")
       .run(hoursAgo(1), hoursAgo(0.5));
     await patchTick(env, "admin");
-    expect(run(superseded.db, 2)!.notes).toMatch(new RegExp(`^2 ${counts}; superseded by a newer completed run$`));
+    expect(run(superseded.db, 2)!.notes).toMatch(new RegExp(`^2 ${counts}; superseded by a newer completed run; ${natl}$`));
 
     const timedOut = patchWorld();
     timedOut.ca("c1", THU);
@@ -3168,7 +3433,7 @@ describe("patch seeding from displayed games (Phase 6)", () => {
     vi.setSystemTime(new Date(FIXED_NOW.getTime() + 4 * 3600 * 1000));
     await patchTick(env2, "cron");
     expect(run(timedOut.db, 2)!.status).toBe("patch_failed");
-    expect(run(timedOut.db, 2)!.notes).toMatch(new RegExp(`^2 ${counts}; patch timed out$`));
+    expect(run(timedOut.db, 2)!.notes).toMatch(new RegExp(`^2 ${counts}; patch timed out; ${natl}$`));
   });
 
   it("fetches every displayed team on explicit admin dates, with the margin and neither skip", async () => {
@@ -3191,23 +3456,28 @@ describe("patch seeding from displayed games (Phase 6)", () => {
     expect(seededIds(w2.db)).toEqual(new Set(["a1h", "a1a"]));
   });
 
-  it("records an all-fresh window as a zero-page patch run, fetching nothing, and idles cron after it", async () => {
+  it("fetches only the national pages for an all-fresh window, and idles cron after it", async () => {
     const w = patchWorld({ started: hoursAgo(5), finished: hoursAgo(3) });
     w.ca("a1", THU, { home: { scheduleAt: hoursAgo(4) }, away: { scheduleAt: hoursAgo(4) } });
     w.ca("t1", TUE, { home: { scheduleAt: hoursAgo(2.5) }, away: { scheduleAt: hoursAgo(2.5) } });
     const log: FetchLog = [];
     const env = makeEnv(w.db, routes, undefined, log);
     const report = await patchTick(env, "admin");
-    const note =
-      `record patch; nothing to fetch on ${TUE} or ${MON} or ${WED} or ${THU} or ${FRI}: ` +
-      "0 of 4 teams; skipped 2 fetched by run 1 within 6h and 2 refreshed after their games";
-    expect(report).toMatchObject({ state: "done", runId: 2, processed: 0, note });
-    const r2 = run(w.db, 2)!;
-    expect(r2).toMatchObject({ status: "patch_done", pages: 0, notes: note, build_id: null, engine: "ca-first" });
-    expect(r2.finished_at).toBe(r2.started_at);
-    expect(w.db.prepare("SELECT COUNT(*) AS n FROM scrape_queue").get()).toEqual({ n: 0 });
-    // No network at all, not even a buildId lookup.
-    expect(log).toEqual([]);
+    expect(report).toMatchObject({ state: "done", runId: 2, processed: 4 });
+    // The routes serve empty national pages, so the ranks are kept.
+    expect(run(w.db, 2)).toMatchObject({
+      status: "patch_done",
+      pages: 4,
+      engine: "ca-first",
+      notes:
+        "record patch; 0 of 4 teams; skipped 2 fetched by run 1 within 6h and 2 refreshed after their games; " +
+        "failed items: 0; national ranks kept (0 entries for 0 schools, expected 100); national list updated unknown",
+    });
+    // The buildId lookup and the 4 national pages, no schedule page.
+    expect(log.map((l) => l.url.replace(/\?cb=\d+$/, ""))).toEqual([
+      BUILD_ID_SOURCE_URL,
+      ...[1, 2, 3, 4].map((p) => `${ORIGIN}/_next/data/${BID}/football/rankings/${p}/.json`),
+    ]);
     // Cron idles the rest of the window on the recent-patch guard, and the
     // board keeps serving run 1.
     expect((await patchTick(env, "cron")).note).toContain("recent patch exists");
@@ -3231,7 +3501,9 @@ describe("patch seeding from displayed games (Phase 6)", () => {
     expect(report.state).toBe("done");
     expect(run(w.db, 2)).toMatchObject({
       status: "patch_done",
-      notes: "record patch; 2 of 2 teams; skipped 0 fetched by run 1 within 6h and 0 refreshed after their games; failed items: 0",
+      notes:
+        "record patch; 2 of 2 teams; skipped 0 fetched by run 1 within 6h and 0 refreshed after their games; " +
+        "failed items: 0; national ranks kept (0 entries for 0 schools, expected 100); national list updated unknown",
     });
   });
 
@@ -3465,22 +3737,23 @@ describe("failure alerts", () => {
     const db = alertDb();
     addRun(db, 2, "failed", hoursAgo(3), hoursAgo(2.5), "ca-first", "abandoned seed");
     const env = envOf(db);
-    // An admin patch tick that idles still ends with the sweep.
+    // An admin patch tick ends with the sweep (this one, with no displayed
+    // game, fetches only the national pages as patch run 3).
     const res = await worker.fetch(
       new Request("https://hs-slate.test/admin/run?key=test-key&mode=patch&dates=2001-01-01"),
       env,
     );
-    const body = (await res.json()) as { state: string; alerts?: { sent: string[] } };
-    expect(body.state).toBe("idle");
+    const body = (await res.json()) as { state: string; runId: number; alerts?: { sent: string[] } };
+    expect(body).toMatchObject({ state: "done", runId: 3 });
     expect(body.alerts?.sent).toEqual(["run:2:failed"]);
 
     // A cron tick too.
-    addRun(db, 3, "tripped", hoursAgo(1), hoursAgo(0.9), "ca-first", "circuit breaker: 5 x 403");
+    addRun(db, 4, "tripped", hoursAgo(1), hoursAgo(0.9), "ca-first", "circuit breaker: 5 x 403");
     const pending: Promise<unknown>[] = [];
     const ctx = { waitUntil: (p: Promise<unknown>) => pending.push(p) } as unknown as ExecutionContext;
     await worker.scheduled({ cron: PATCH_CRON, scheduledTime: Date.now() } as unknown as ScheduledController, env, ctx);
     await Promise.all(pending);
-    expect(posts).toContainEqual(expect.stringContaining("circuit breaker tripped full run 3"));
+    expect(posts).toContainEqual(expect.stringContaining("circuit breaker tripped full run 4"));
     // The first cron sweep with a webhook proves the cron egress path once.
     expect(posts.at(-1)).toBe(
       "hs-slate: failure alerts are armed. This message was posted from a cron tick, the path real alerts use.",
@@ -3489,7 +3762,7 @@ describe("failure alerts", () => {
     const status = (await (await worker.fetch(new Request("https://hs-slate.test/admin/status?key=test-key"), env)).json()) as {
       alerts: { key: string }[];
     };
-    expect(status.alerts.map((a) => a.key)).toEqual(expect.arrayContaining(["run:2:failed", "run:3:tripped"]));
+    expect(status.alerts.map((a) => a.key)).toEqual(expect.arrayContaining(["run:2:failed", "run:4:tripped"]));
 
     expect((await worker.fetch(new Request("https://hs-slate.test/admin/alert-test"), env)).status).toBe(401);
     const test = await worker.fetch(new Request("https://hs-slate.test/admin/alert-test?key=test-key"), env);
