@@ -1,0 +1,2 @@
+# Logos must stay byte for byte (they feed ChatGPT prompts): binary stops core.autocrlf from rewriting SVG line endings.
+cahsfb-logos/** binary

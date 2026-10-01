@@ -1,4 +1,5 @@
 import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import LOGOS, { type Logo } from "virtual:logos";
 import {
   ALL,
   FEATURED,
@@ -35,6 +36,8 @@ import {
 import { copyText } from "./copy";
 import type { Selection } from "./GamePicker";
 import { matchupName } from "./gamePrefill";
+import { findLogo } from "./logoSearch";
+import LogosPage from "./LogosPage";
 import { MarkBox, MarkErrorToast, MarkKey, marks, useWatchMarks } from "./MarkBox";
 import PromptsPage from "./PromptsPage";
 
@@ -447,15 +450,30 @@ function Select({
 
 // Games (the board) is the default and never shows in the URL, so every
 // link from before the Prompts tab still opens the board.
-type Page = "games" | "prompts";
+type Page = "games" | "prompts" | "logos";
 
 const PAGES: [Page, string][] = [
   ["games", "Games"],
   ["prompts", "Prompts"],
+  ["logos", "Logos"],
 ];
 
-const readPage = (): Page =>
-  new URLSearchParams(window.location.search).get("page") === "prompts" ? "prompts" : "games";
+const readPage = (): Page => {
+  const p = new URLSearchParams(window.location.search).get("page");
+  return p === "prompts" || p === "logos" ? p : "games";
+};
+
+// The logo open on the Logos page (?page=logos&logo=<link>); other pages
+// never read it.
+const readLogo = (): string | null => {
+  const p = new URLSearchParams(window.location.search);
+  return p.get("page") === "logos" ? p.get("logo") : null;
+};
+
+// Stamped on the logo entries this page load pushes. After a refresh the
+// entry's state survives but the entries before it belong to the old
+// document, so closing a logo there rewrites the URL instead of going Back.
+const LOAD_ID = Math.random().toString(36).slice(2);
 
 interface View {
   tab: Scope;
@@ -499,19 +517,27 @@ function readPreview(): { date: string; game: string } | null {
   return isRealDate(date) && CONTEST_ID.test(game) ? { date, game } : null;
 }
 
-// The board part of a query: everything but the page and the Game Preview
-// selection.
+// The board part of a query: everything but the page, the Game Preview
+// selection and the open logo.
 function boardQuery(search: string): string {
   const p = new URLSearchParams(search);
-  for (const k of ["page", "prompt", "game"]) p.delete(k);
+  for (const k of ["page", "prompt", "game", "logo"]) p.delete(k);
   return p.toString();
 }
 
 // board: whether the board's view was changed here; until then the URL
 // keeps base, the board state the app opened with (so a bare "/" stays
 // undated, even after a Preview put a date on the Prompts URL). On Prompts,
-// the Game Preview selection rides along; the Games page drops it.
-function viewUrl(v: View, page: Page, board: boolean, preview: Selection | null, base: string): string {
+// the Game Preview selection rides along, on Logos the open logo's link;
+// the Games page drops both.
+function viewUrl(
+  v: View,
+  page: Page,
+  board: boolean,
+  preview: Selection | null,
+  base: string,
+  logo: string | null = null,
+): string {
   const p = new URLSearchParams();
   if (page !== "games") p.set("page", page);
   if (board) {
@@ -534,16 +560,28 @@ function viewUrl(v: View, page: Page, board: boolean, preview: Selection | null,
     p.set("date", preview.date);
     p.set("game", preview.game);
   }
+  if (page === "logos" && logo) p.set("logo", logo);
   const qs = p.toString();
   return qs ? `?${qs}` : window.location.pathname;
 }
 
 // Rewrites the current history entry, keeping its state (the board's
 // scroll spot saved for Back).
-function writeView(v: View, page: Page, board: boolean, preview: Selection | null, base: string): void {
-  window.history.replaceState(window.history.state, "", viewUrl(v, page, board, preview, base));
+function writeView(
+  v: View,
+  page: Page,
+  board: boolean,
+  preview: Selection | null,
+  base: string,
+  logo: string | null,
+): void {
+  window.history.replaceState(window.history.state, "", viewUrl(v, page, board, preview, base, logo));
 }
 
+// Three tabs beside the title and "updated ..." or Today overflowed phones
+// with the two-tab spacing (measured 2026-10-01: 27 to 42 px over at 320 and
+// 360 px). So the tabs' padding tightens below sm and again below 360 px,
+// where the title also steps down a size, and "updated" waits for 390 px.
 function PageTabs({ page, onChange }: { page: Page; onChange: (p: Page) => void }) {
   return (
     <div role="group" aria-label="Page" className="flex rounded-lg border border-zinc-800 bg-zinc-900 p-0.5">
@@ -554,7 +592,7 @@ function PageTabs({ page, onChange }: { page: Page; onChange: (p: Page) => void 
           aria-pressed={page === p}
           onClick={() => onChange(p)}
           className={
-            "rounded-md px-2.5 py-1 text-xs font-bold " +
+            "rounded-md px-1 py-1 text-xs font-bold min-[360px]:px-1.5 sm:px-2.5 " +
             (page === p ? "bg-zinc-100 text-zinc-950" : "text-zinc-400 hover:text-zinc-200")
           }
         >
@@ -572,8 +610,17 @@ type Counts = { ca: Record<string, number>; natl: Record<string, number> };
 export default function App() {
   const [page, setPage] = useState<Page>(readPage);
   // Once opened, Prompts stays mounted (hidden under Games) so its forms,
-  // Undo and checklist ticks survive a look at the board.
+  // Undo and checklist ticks survive a look at the board. Logos likewise
+  // keeps its search.
   const [promptsOpened, setPromptsOpened] = useState(page === "prompts");
+  const [logosOpened, setLogosOpened] = useState(page === "logos");
+  // The URL's logo= value. The open logo is the one it names; a value that
+  // names none shows a notice over the grid and leaves the URL at the next
+  // write.
+  const [logoParam, setLogoParam] = useState<string | null>(readLogo);
+  const selectedLogo = useMemo(() => (page === "logos" ? findLogo(LOGOS, logoParam) : null), [page, logoParam]);
+  const missingLogo = page === "logos" && logoParam?.trim() && !selectedLogo ? logoParam : null;
+  const logoLink = selectedLogo?.link ?? null;
   const [view, setView] = useState<View>(readView);
   // The game the Game Preview form was last filled from (see Selection).
   const [preview, setPreview] = useState<Selection | null>(() => {
@@ -616,30 +663,41 @@ export default function App() {
     // A new tab, date or filter is a new list: open it at its top.
     if (Object.keys(patch).some((k) => k !== "q")) window.scrollTo({ top: 0 });
   }, []);
+  // The logo entry this load pushed last, while the entry behind it is still
+  // the grid it was pushed from (see closeLogo).
+  const logoSeq = useRef(0);
+  const gridBehind = useRef<number | null>(null);
+  // A tab switch also drops a logo= value (only an unmatched one can be
+  // left: an open logo's dialog keeps the tabs out of reach). It rewrites
+  // this entry as another page, so a logo pushed from it no longer has the
+  // grid behind it.
   const goTo = useCallback((p: Page) => {
     pageTouched.current = true;
+    gridBehind.current = null;
     setPage(p);
     if (p === "prompts") setPromptsOpened(true);
+    if (p === "logos") setLogosOpened(true);
+    setLogoParam(null);
     window.scrollTo({ top: 0 });
   }, []);
   useEffect(() => {
     if (!touched.current && !pageTouched.current) return;
     const t = window.setTimeout(() => {
       try {
-        writeView(view, page, touched.current, preview, openedWith.current);
+        writeView(view, page, touched.current, preview, openedWith.current, logoLink);
       } catch {
         // Rate limited: the next change writes the URL again.
       }
     }, 250);
     return () => window.clearTimeout(t);
-  }, [view, page, preview]);
+  }, [view, page, preview, logoLink]);
 
   // The Games tab's Preview action: Game Preview filled from the game, as a
   // new history entry (Back returns to the board at the same spot).
-  const latest = useRef({ view, page, preview });
-  latest.current = { view, page, preview };
+  const latest = useRef({ view, page, preview, logoLink });
+  latest.current = { view, page, preview, logoLink };
   const openPreview = useCallback((g: Game) => {
-    const { view: v, page: from, preview: prev } = latest.current;
+    const { view: v, page: from, preview: prev, logoLink: logo } = latest.current;
     const next: Selection = { date: g.dateLocal, game: g.contestId, nonce: (prev?.nonce ?? 0) + 1 };
     try {
       // This entry first gets the board's current URL (a debounced write may
@@ -647,7 +705,7 @@ export default function App() {
       window.history.replaceState(
         { ...window.history.state, scrollY: window.scrollY },
         "",
-        viewUrl(v, from, touched.current, prev, openedWith.current),
+        viewUrl(v, from, touched.current, prev, openedWith.current, logo),
       );
       window.history.pushState(null, "", viewUrl(v, "prompts", touched.current, next, openedWith.current));
     } catch {
@@ -671,7 +729,7 @@ export default function App() {
     const moved = v.date === g.dateLocal ? v : { ...v, date: g.dateLocal };
     touched.current = true;
     try {
-      writeView(moved, "prompts", true, next, openedWith.current);
+      writeView(moved, "prompts", true, next, openedWith.current, null);
     } catch {
       // Rate limited: the debounced write catches up.
     }
@@ -679,15 +737,72 @@ export default function App() {
     setPreview(next);
   }, []);
 
-  // Back and Forward: the page, the board and the selection follow the
-  // entry's URL. A selection that is already applied is kept (the form keeps
-  // what was typed); a different one refills the form.
+  // A Logos tile: the logo opens as a new history entry, so Back (or the
+  // dialog's Close) returns to the grid at the same spot.
+  const backPending = useRef(false);
+  const openLogo = useCallback((logo: Logo) => {
+    const { view: v, page: from, preview: prev, logoLink: cur } = latest.current;
+    try {
+      // This entry first gets its current URL (a debounced write may still
+      // be pending) and its scroll spot.
+      window.history.replaceState(
+        { ...window.history.state, scrollY: window.scrollY },
+        "",
+        viewUrl(v, from, touched.current, prev, openedWith.current, cur),
+      );
+      const seq = ++logoSeq.current;
+      window.history.pushState(
+        { hsLogo: logo.link, hsLoad: LOAD_ID, hsSeq: seq },
+        "",
+        viewUrl(v, "logos", touched.current, prev, openedWith.current, logo.link),
+      );
+      gridBehind.current = seq;
+    } catch {
+      // Rate limited: the dialog still opens; the URL catches up on the next write.
+    }
+    setLogoParam(logo.link);
+  }, []);
+
+  // Close, Escape or the backdrop. A logo opened here goes Back (popstate
+  // closes it), so Back and Close agree; one opened from a link or a
+  // refresh has no entry of ours behind it, so its URL drops the logo in
+  // place and Back still leaves as it would have. So does one whose grid
+  // entry became another page (Back, a tab switch, then Forward): going
+  // Back there would close the logo onto that page.
+  const closeLogo = useCallback(() => {
+    if (backPending.current) return;
+    const { view: v, preview: prev, logoLink: cur } = latest.current;
+    const st = window.history.state as { hsLogo?: unknown; hsLoad?: unknown; hsSeq?: unknown } | null;
+    if (cur && st?.hsLogo === cur && st.hsLoad === LOAD_ID && st.hsSeq === gridBehind.current) {
+      // Until popstate lands, a second Escape must not go Back again.
+      backPending.current = true;
+      window.history.back();
+      return;
+    }
+    try {
+      window.history.replaceState(
+        window.history.state,
+        "",
+        viewUrl(v, "logos", touched.current, prev, openedWith.current, null),
+      );
+    } catch {
+      // Rate limited: the debounced write catches up.
+    }
+    setLogoParam(null);
+  }, []);
+
+  // Back and Forward: the page, the board, the selection and the open logo
+  // follow the entry's URL. A selection that is already applied is kept
+  // (the form keeps what was typed); a different one refills the form.
   const restoreY = useRef<number | null>(null);
   useEffect(() => {
     const onPop = (e: PopStateEvent) => {
+      backPending.current = false;
       const p = readPage();
       setPage(p);
       if (p === "prompts") setPromptsOpened(true);
+      if (p === "logos") setLogosOpened(true);
+      setLogoParam(readLogo());
       setView(readView());
       const r = readPreview();
       if (r) {
@@ -710,8 +825,13 @@ export default function App() {
   });
 
   useEffect(() => {
-    document.title = page === "prompts" ? "Prompts · hs-slate" : "hs-slate";
-  }, [page]);
+    document.title =
+      page === "prompts"
+        ? "Prompts · hs-slate"
+        : page === "logos"
+          ? `${selectedLogo ? `${selectedLogo.name} · ` : ""}Logos · hs-slate`
+          : "hs-slate";
+  }, [page, selectedLogo]);
 
   const stripDates = useMemo(() => Array.from({ length: 14 }, (_, i) => addDays(view.date, i - 3)), [view.date]);
 
@@ -867,20 +987,22 @@ export default function App() {
           filters scroll with the list. */}
       <header ref={headerRef} className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-950/90 backdrop-blur">
         <div className={"mx-auto px-4 pt-4 " + (page === "games" ? "max-w-3xl" : "max-w-5xl pb-3")}>
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-3">
-              <h1 className="text-xl font-black tracking-tight">
+          {/* flex-wrap only as a safety net for a wider system font: at 320
+              px and up the row fits on one line (see PageTabs). */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 sm:gap-3">
+              <h1 className="text-lg font-black tracking-tight min-[360px]:text-xl">
                 hs<span className="text-amber-400">/</span>slate
               </h1>
               <PageTabs page={page} onChange={goTo} />
             </div>
             {page === "games" && (
-              <div className="flex items-center gap-3 text-xs text-zinc-500">
+              <div className="ml-auto flex items-center gap-3 text-xs text-zinc-500">
                 {/* A phone has room for one of the two: Today wins while it
-                    shows. Under 360px the date stands alone. */}
+                    shows. Under 390px the date stands alone. */}
                 {updatedAt && (
                   <span className={"whitespace-nowrap " + (view.date !== today ? "hidden sm:inline" : "")}>
-                    <span className="hidden min-[360px]:inline">updated </span>
+                    <span className="hidden min-[390px]:inline">updated </span>
                     {updatedAt}
                   </span>
                 )}
@@ -964,6 +1086,16 @@ export default function App() {
           today={today}
           selection={preview}
           onPick={pickGame}
+        />
+      )}
+      {logosOpened && (
+        <LogosPage
+          hidden={page !== "logos"}
+          selected={selectedLogo}
+          missing={missingLogo}
+          stickyTop={headerH}
+          onOpen={openLogo}
+          onClose={closeLogo}
         />
       )}
 

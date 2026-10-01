@@ -291,7 +291,8 @@ async function run(mode) {
     await page.click(`[aria-label="Page"] button:first-child`);
     await sleep(300);
     const onGames = await pageTab();
-    await page.click(`[aria-label="Page"] button:last-child`);
+    // Prompts is the second of the three tabs (Games | Prompts | Logos).
+    await page.click(`[aria-label="Page"] button:nth-child(2)`);
     await sleep(300);
     check(T("Games and back keeps what was typed"), onGames === "Games" && (await pageTab()) === "Prompts" && (await val("team1Record")) === "9-9" && (await val("week")) === "5", { onGames });
 

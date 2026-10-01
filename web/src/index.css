@@ -71,3 +71,16 @@ html {
 .scroll-box::-webkit-scrollbar-track {
   background: transparent;
 }
+
+/* Logos: a checkerboard behind each logo, light or dark, so a transparent
+   logo and a white one both show where their edges are. */
+.checker-light {
+  background-color: #ffffff;
+  background-image: repeating-conic-gradient(#e4e4e7 0% 25%, transparent 0% 50%);
+  background-size: 16px 16px;
+}
+.checker-dark {
+  background-color: #18181b;
+  background-image: repeating-conic-gradient(#27272a 0% 25%, transparent 0% 50%);
+  background-size: 16px 16px;
+}

@@ -1,9 +1,12 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
+import { logosPlugin } from "../scripts/logos.mjs";
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  // logosPlugin: the virtual:logos manifest, and cahsfb-logos/ copied byte
+  // for byte into dist/logos.
+  plugins: [react(), tailwindcss(), logosPlugin()],
   build: { outDir: "dist" },
   server: {
     proxy: {

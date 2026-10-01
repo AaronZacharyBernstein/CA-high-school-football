@@ -1,5 +1,13 @@
+import { spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
-import { rollback, rollbackTarget } from "../scripts/hs-admin.mjs";
+import { deploy, deployMessage, rollback, rollbackTarget } from "../scripts/hs-admin.mjs";
+import { liveCommit } from "../scripts/deploy-logos.mjs";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 // The deploy helper's rollback (scripts/hs-admin.mjs): the target is read
 // from the deployments list at run time, never pinned, and production is
@@ -125,5 +133,509 @@ describe("rollback", () => {
     expect(await rollback(BEFORE, broken)).toBe(1);
     expect(broken.calls).toEqual([]);
     expect(broken.lines).toEqual(["FAIL: wrangler deployments list exited 1: not logged in"]);
+  });
+});
+
+describe("deployMessage", () => {
+  // npm run deploy records the commit it shipped, which deploy:logos reads
+  // back from `wrangler versions view` to tell what code is live.
+  const SHA = "f899974e2ef419df4661ec42b8716e322669fb29";
+
+  it("names the commit, and marks a deploy with uncommitted tracked changes dirty", () => {
+    expect(deployMessage(SHA, "")).toBe(`commit ${SHA}`);
+    expect(deployMessage(SHA, "\n")).toBe(`commit ${SHA}`);
+    expect(deployMessage(SHA, " M src/api.ts\n")).toBe(`commit ${SHA} dirty`);
+    expect(deployMessage(SHA, "M  web/src/App.tsx\nD  README.md\n")).toBe(`commit ${SHA} dirty`);
+  });
+
+  it("is read back by deploy:logos: a clean deploy names its commit, a dirty one is unknown", () => {
+    const view = (message) => ({ annotations: { "workers/message": message, "workers/triggered_by": "version_upload" } });
+    expect(liveCommit(view(deployMessage(SHA, "")))).toBe(SHA);
+    expect(liveCommit(view(deployMessage(SHA, " M src/api.ts\n")))).toBeNull();
+  });
+
+  it("refuses anything but a full lower-case sha", () => {
+    for (const bad of ["f899974", SHA.toUpperCase(), `${SHA}\n`, "", undefined, `${SHA}0`]) {
+      expect(() => deployMessage(bad, ""), String(bad)).toThrow(/not a full commit sha/);
+    }
+  });
+});
+
+describe("deploy", () => {
+  // npm run deploy against a fake clock, /api/meta, git, build, logo check
+  // and wrangler: calls records each in order, wrangler deploy with the
+  // options it was given. The cron windows are the real wrangler.jsonc's,
+  // in the checkout and at the live commit.
+  const SHA = "f899974e2ef419df4661ec42b8716e322669fb29";
+  const LIVE_SHA = "c".repeat(40);
+  const LIVE_VERSION = "d5bd4f42-a7f9-41bd-a561-37f2252ad336";
+  const SCAN = { logos: [{ file: "Mater Dei.png", url: "/logos/mater-dei.0123456789ab.png" }], warnings: ['"Palos Verdes.png" is 8.0 MB, over the 5 MB guideline'], errors: [] };
+  const META = "https://hs-slate.aaronbernstein2005.workers.dev/api/meta";
+  // Thursday 17:16 UTC: past the daily window, safe until Friday's.
+  const SAFE = "2026-10-01T17:16:00Z";
+  const WRANGLER_TEXT = readFileSync(join(ROOT, "wrangler.jsonc"), "utf8");
+  const UNKNOWN = "NOTE: the live version's wrangler.jsonc is unknown, so only this checkout's cron windows are checked";
+  // What reading the live version and its wrangler.jsonc calls, in order.
+  const liveReads = (sha) => ["wrangler deployments list --json", `wrangler versions view ${LIVE_VERSION} --json`, `git cat-file -e ${sha}^{commit}`, `git show ${sha}:wrangler.jsonc`];
+  const fake = ({
+    env = {},
+    now = SAFE,
+    wranglerText = WRANGLER_TEXT,
+    // The live version's message (null: none), the commits this clone has,
+    // and wrangler.jsonc at the live commit (null: git show fails).
+    liveMessage = `commit ${SHA}`,
+    known = [SHA, LIVE_SHA],
+    liveWrangler = WRANGLER_TEXT,
+    listExit = 0,
+    runs = [{ run_id: 80, status: "patch_done", started_at: "2026-10-01T14:00:03Z" }, { run_id: 79, status: "done" }],
+    meta = "ok",
+    heads = [SHA],
+    status = "",
+    statusExit = 0,
+    headExit = 0,
+    scan = SCAN,
+    buildExit = 0,
+    verify = { ok: true, problems: [] },
+    deployExit = 0,
+    onBuild,
+  } = {}) => {
+    const calls = [];
+    const lines = [];
+    const inits = [];
+    let headCalls = 0;
+    const io = {
+      calls,
+      lines,
+      inits,
+      status,
+      root: "C:/repo",
+      env,
+      now: () => new Date(now),
+      async fetch(url, init) {
+        calls.push(`fetch ${url}`);
+        inits.push(init);
+        if (url !== META) throw new Error(`unexpected fetch ${url}`);
+        if (meta === "down") throw new TypeError("fetch failed");
+        if (meta === "500") return new Response('{"error":"boom"}', { status: 500 });
+        return new Response(JSON.stringify({ runs }), { headers: { "content-type": "application/json" } });
+      },
+      readFile(path) {
+        if (!path.endsWith("wrangler.jsonc")) throw new Error(`unexpected read ${path}`);
+        if (wranglerText === null) throw Object.assign(new Error(`ENOENT: no such file or directory, open '${path}'`), { code: "ENOENT" });
+        return wranglerText;
+      },
+      git(args) {
+        calls.push(`git ${args.join(" ")}`);
+        if (args.join(" ") === "rev-parse HEAD") {
+          const head = heads[Math.min(headCalls++, heads.length - 1)];
+          return headExit ? { status: 128, stdout: "", stderr: "fatal: not a git repository" } : { status: 0, stdout: `${head}\n`, stderr: "" };
+        }
+        if (args.join(" ") === "status --porcelain --untracked-files=all") return { status: statusExit, stdout: io.status, stderr: "" };
+        if (args[0] === "cat-file") return { status: known.includes(args[2].replace("^{commit}", "")) ? 0 : 128, stdout: "", stderr: "" };
+        if (args[0] === "show" && args[1].endsWith(":wrangler.jsonc")) {
+          return liveWrangler === null ? { status: 128, stdout: "", stderr: "fatal: path 'wrangler.jsonc' does not exist" } : { status: 0, stdout: liveWrangler, stderr: "" };
+        }
+        throw new Error(`unexpected git ${args.join(" ")}`);
+      },
+      scanLogos: () => {
+        calls.push("scan");
+        return scan;
+      },
+      build: () => {
+        calls.push("build");
+        onBuild?.(io);
+        return buildExit;
+      },
+      verifyLogos: (logos) => {
+        calls.push({ verify: logos });
+        return verify;
+      },
+      wrangler: (args, opts) => {
+        if (args[0] !== "deploy") {
+          // Reading what is live: captured, never on the terminal.
+          calls.push(`wrangler ${args.join(" ")}`);
+          if (opts?.capture !== true) throw new Error(`wrangler ${args.join(" ")} not captured`);
+          if (args.join(" ") === "deployments list --json") {
+            if (listExit) return { status: listExit, stdout: "", stderr: "X [ERROR] A request to the Cloudflare API failed." };
+            return { status: 0, stdout: JSON.stringify([dep("d", "2026-10-01T15:02:41.82172Z", LIVE_VERSION)]), stderr: "" };
+          }
+          if (args.join(" ") === `versions view ${LIVE_VERSION} --json`) {
+            const annotations = { "workers/triggered_by": "version_upload", ...(liveMessage === null ? {} : { "workers/message": liveMessage }) };
+            return { status: 0, stdout: JSON.stringify({ id: LIVE_VERSION, annotations }), stderr: "" };
+          }
+          throw new Error(`unexpected wrangler ${args.join(" ")}`);
+        }
+        calls.push({ wrangler: args, opts });
+        return { status: deployExit };
+      },
+      log: (line) => lines.push(line),
+    };
+    return io;
+  };
+  const wranglerCalls = (io) => io.calls.filter((c) => c.wrangler);
+  // Everything but reading what is live and asking /api/meta.
+  const READS = /^(wrangler (deployments list|versions view) |git (cat-file|show) |fetch )/;
+  const beyondReads = (io) => io.calls.filter((c) => typeof c !== "string" || !READS.test(c));
+
+  it("checks the clock and runs, builds, checks the logo copies, then deploys on the terminal with the commit in the message", async () => {
+    const io = fake();
+    expect(await deploy([], io)).toBe(0);
+    expect(io.calls).toEqual([
+      // The live commit's crons count too, even when it is HEAD.
+      ...liveReads(SHA),
+      `fetch ${META}`,
+      "git rev-parse HEAD",
+      "git status --porcelain --untracked-files=all",
+      "scan",
+      "build",
+      { verify: SCAN.logos },
+      "git rev-parse HEAD",
+      "git status --porcelain --untracked-files=all",
+      { wrangler: ["deploy", "--message", `commit ${SHA}`], opts: { stdin: "inherit" } },
+    ]);
+    expect(io.lines[0]).toBe("PASS: outside every cron window (safe until Fri 2026-10-02 11:55 UTC); no run active");
+    expect(io.inits.map((init) => init?.headers?.["cache-control"])).toEqual(["no-cache"]);
+    expect(io.lines).toContain('WARNING: "Palos Verdes.png" is 8.0 MB, over the 5 MB guideline');
+    expect(io.lines).toContain(`deploy message: commit ${SHA}`);
+  });
+
+  // The same gates as deploy:logos, before anything but reading what is
+  // live and its crons.
+  const refusals = [
+    [
+      "inside a window",
+      { now: "2026-10-01T11:30:00Z" },
+      [
+        "REFUSED: Inside the * 11-12 * * THU window (11:00-13:00 UTC); it is Thu 2026-10-01 11:30 UTC.",
+        /^Next safe time: Thu 2026-10-01 13:00 UTC \([^)]+\), safe until Thu 2026-10-01 13:55 UTC\.$/,
+      ],
+    ],
+    [
+      "the 5 minutes before a window",
+      { now: "2026-10-01T13:57:00Z" },
+      [
+        "REFUSED: Inside the 5 minutes before the * 14-15 * * * window (14:00-16:00 UTC); it is Thu 2026-10-01 13:57 UTC.",
+        /^Next safe time: Thu 2026-10-01 16:00 UTC \([^)]+\), safe until Fri 2026-10-02 11:55 UTC\.$/,
+      ],
+    ],
+    [
+      "a live run",
+      { runs: [{ run_id: 81, status: "patch_active", started_at: "2026-10-01T14:00:03Z" }, { run_id: 80, status: "done" }] },
+      ["REFUSED: a run is active: run 81 patch_active started 2026-10-01T14:00:03Z.", "Run again once /api/meta shows it finished."],
+    ],
+    ["/api/meta unreachable", { meta: "down" }, [`REFUSED: could not read ${META} (fetch failed), so whether a run is active is unknown.`]],
+    ["/api/meta failing", { meta: "500" }, [`REFUSED: could not read ${META} (HTTP 500), so whether a run is active is unknown.`]],
+    ["no wrangler.jsonc", { wranglerText: null }, [/^REFUSED: could not read the cron windows: ENOENT/]],
+    ["a cron it does not understand", { wranglerText: '{ "triggers": { "crons": ["*/5 * * * *"] } }' }, [/^REFUSED: could not read the cron windows: unsupported cron/]],
+  ];
+  for (const [name, options, expected] of refusals) {
+    it(`refuses (exit 2) on ${name}, before the build or wrangler deploy`, async () => {
+      const io = fake(options);
+      expect(await deploy([], io)).toBe(2);
+      expect(io.lines).toHaveLength(expected.length + 1);
+      expected.forEach((want, i) => (typeof want === "string" ? expect(io.lines[i]).toBe(want) : expect(io.lines[i]).toMatch(want)));
+      expect(io.lines.at(-1)).toBe("Not deployed.");
+      expect(beyondReads(io)).toEqual([]);
+    });
+  }
+
+  it("does not ask /api/meta inside a window, and asks it past any cache otherwise", async () => {
+    const inside = fake({ now: "2026-10-01T11:30:00Z" });
+    expect(await deploy([], inside)).toBe(2);
+    expect(inside.calls).toEqual(liveReads(SHA));
+    const run = fake({ runs: [{ run_id: 82, status: "seeding", started_at: "2026-10-01T17:10:00Z" }] });
+    expect(await deploy([], run)).toBe(2);
+    expect(run.calls).toEqual([...liveReads(SHA), `fetch ${META}`]);
+    expect(run.inits[0]?.headers?.["cache-control"]).toBe("no-cache");
+    // One second before the margin, the daily window does not block yet.
+    const edge = fake({ now: "2026-10-01T13:54:59Z" });
+    expect(await deploy([], edge)).toBe(0);
+    expect(wranglerCalls(edge)).toHaveLength(1);
+  });
+
+  // HEAD moves FRI 12-13 to 15-16; production still fires every minute
+  // 12:00-13:59 on Friday until this deploy lands.
+  const MOVED = WRANGLER_TEXT.replace('"* 12-13 * * FRI"', '"* 15-16 * * FRI"');
+
+  it("refuses inside the live commit's cron windows too, as deploy:logos does, though this checkout moved them", async () => {
+    expect(MOVED).not.toBe(WRANGLER_TEXT);
+    const moved = { wranglerText: MOVED, liveMessage: `commit ${LIVE_SHA}` };
+    for (const [now, refused] of [
+      ["2026-10-02T11:58:00Z", "REFUSED: Inside the 5 minutes before the live version's * 12-13 * * FRI window (12:00-14:00 UTC); it is Fri 2026-10-02 11:58 UTC."],
+      ["2026-10-02T13:30:00Z", "REFUSED: Inside the live version's * 12-13 * * FRI window (12:00-14:00 UTC); it is Fri 2026-10-02 13:30 UTC."],
+    ]) {
+      const io = fake({ ...moved, now });
+      expect(await deploy([], io), now).toBe(2);
+      expect(io.lines[0], now).toBe(refused);
+      // The live FRI 12-14, the daily 14-16 and this checkout's FRI 15-17 run together.
+      expect(io.lines[1], now).toMatch(/^Next safe time: Fri 2026-10-02 17:00 UTC \([^)]+\), safe until Sat 2026-10-03 13:55 UTC\.$/);
+      expect(io.calls, now).toEqual(liveReads(LIVE_SHA));
+    }
+    // The same edit uncommitted, with HEAD live: HEAD's crons are the ones firing.
+    const uncommitted = fake({ wranglerText: MOVED, now: "2026-10-02T13:30:00Z" });
+    expect(await deploy([], uncommitted)).toBe(2);
+    expect(uncommitted.lines[0]).toBe("REFUSED: Inside the live version's * 12-13 * * FRI window (12:00-14:00 UTC); it is Fri 2026-10-02 13:30 UTC.");
+    expect(wranglerCalls(uncommitted)).toEqual([]);
+    // Past every window of both, it deploys.
+    const after = fake({ ...moved, now: "2026-10-02T17:00:00Z" });
+    expect(await deploy([], after)).toBe(0);
+    expect(wranglerCalls(after)).toHaveLength(1);
+  });
+
+  it("checks only this checkout's crons, and says so, when the live commit is unknown", async () => {
+    // No message (the first ship), a dirty deploy, a commit not in this clone, or wrangler failing.
+    for (const options of [{ liveMessage: null }, { liveMessage: `commit ${LIVE_SHA} dirty` }, { liveMessage: `commit ${LIVE_SHA}`, known: [SHA] }, { listExit: 1 }]) {
+      const io = fake({ ...options, wranglerText: MOVED, now: "2026-10-02T13:30:00Z" });
+      expect(await deploy([], io), JSON.stringify(options)).toBe(0);
+      expect(io.lines, JSON.stringify(options)).toContain(UNKNOWN);
+      expect(io.calls.some((c) => typeof c === "string" && c.startsWith("git show"))).toBe(false);
+      expect(wranglerCalls(io)).toHaveLength(1);
+    }
+    const down = fake({ listExit: 1 });
+    expect(await deploy([], down)).toBe(0);
+    expect(down.lines.slice(0, 2)).toEqual(["NOTE: could not tell what is live: wrangler deployments list exited 1: X [ERROR] A request to the Cloudflare API failed.", UNKNOWN]);
+  });
+
+  it("refuses when the live commit's wrangler.jsonc cannot be read or understood", async () => {
+    const missing = fake({ liveMessage: `commit ${LIVE_SHA}`, liveWrangler: null });
+    expect(await deploy([], missing)).toBe(2);
+    expect(missing.lines).toEqual(["REFUSED: could not read wrangler.jsonc at the live commit ccccccc for its cron windows: fatal: path 'wrangler.jsonc' does not exist", "Not deployed."]);
+    const strange = fake({ liveMessage: `commit ${LIVE_SHA}`, liveWrangler: '{ "triggers": { "crons": ["*/5 * * * *"] } }' });
+    expect(await deploy([], strange)).toBe(2);
+    expect(strange.lines[0]).toMatch(/^REFUSED: could not read the cron windows: unsupported cron "\*\/5 \* \* \* \*"/);
+    for (const io of [missing, strange]) expect(beyondReads(io)).toEqual([]);
+  });
+
+  it("marks the deploy dirty when git status lists anything, untracked files included, before or after the build", async () => {
+    for (const status of [" M src/api.ts\n", "?? cahsfb-logos/New.png\n", "?? web/src/Draft.tsx\n", "D  README.md\n"]) {
+      const io = fake({ status });
+      expect(await deploy([], io), status).toBe(0);
+      expect(wranglerCalls(io), status).toEqual([{ wrangler: ["deploy", "--message", `commit ${SHA} dirty`], opts: { stdin: "inherit" } }]);
+    }
+    // Clean before the build, a file saved during it.
+    const during = fake({ onBuild: (io) => (io.status = "?? cahsfb-logos/Late.png\n") });
+    expect(await deploy([], during)).toBe(0);
+    expect(wranglerCalls(during)[0].wrangler).toEqual(["deploy", "--message", `commit ${SHA} dirty`]);
+    // Dirty before, committed during: still dirty, as the build saw the edit.
+    const committed = fake({ status: " M src/api.ts\n", onBuild: (io) => (io.status = "") });
+    expect(await deploy([], committed)).toBe(0);
+    expect(wranglerCalls(committed)[0].wrangler).toEqual(["deploy", "--message", `commit ${SHA} dirty`]);
+  });
+
+  it("refuses any option, and npm's swallowed --dry-run, before touching git, the build or wrangler", async () => {
+    for (const argv of [["--dry-run"], ["--outdir", "x"], ["--"], [""]]) {
+      const io = fake();
+      expect(await deploy(argv, io), JSON.stringify(argv)).toBe(1);
+      expect(io.calls).toEqual([]);
+      expect(io.lines).toEqual(["FAIL: npm run deploy takes no options; for a dry run, run npx wrangler deploy --dry-run"]);
+    }
+    const npm = fake({ env: { npm_config_dry_run: "true" } });
+    expect(await deploy([], npm)).toBe(1);
+    expect(npm.calls).toEqual([]);
+    // npm_config_dry_run=false is a plain deploy.
+    expect(await deploy([], fake({ env: { npm_config_dry_run: "false" } }))).toBe(0);
+  });
+
+  it("never reaches wrangler when the scan, the build or the copy check fails", async () => {
+    const scanError = fake({ scan: { logos: [], warnings: [], errors: ['"Huge.png" is 30.0 MB, over Cloudflare\'s 25 MB per-file limit'] } });
+    expect(await deploy([], scanError)).toBe(1);
+    expect(scanError.calls).not.toContain("build");
+    expect(scanError.lines).toContain('FAIL: "Huge.png" is 30.0 MB, over Cloudflare\'s 25 MB per-file limit');
+
+    const buildFails = fake({ buildExit: 1 });
+    expect(await deploy([], buildFails)).toBe(1);
+    expect(buildFails.lines).toContain("FAIL: vite build exited 1; not deployed");
+
+    const badCopy = fake({ verify: { ok: false, problems: ['"Mater Dei.png": /logos/x.png in the build does not match the source byte for byte'] } });
+    expect(await deploy([], badCopy)).toBe(1);
+    expect(badCopy.lines).toContain('FAIL: "Mater Dei.png": /logos/x.png in the build does not match the source byte for byte');
+
+    for (const io of [scanError, buildFails, badCopy]) expect(wranglerCalls(io)).toEqual([]);
+  });
+
+  it("never reaches wrangler when git fails or HEAD moves during the build", async () => {
+    const noHead = fake({ headExit: 1 });
+    expect(await deploy([], noHead)).toBe(1);
+    expect(noHead.lines.at(-1)).toBe("FAIL: git rev-parse HEAD exited 128; not deployed");
+
+    const noStatus = fake({ statusExit: 128 });
+    expect(await deploy([], noStatus)).toBe(1);
+    expect(noStatus.lines.at(-1)).toBe("FAIL: git status exited 128; not deployed");
+
+    const moved = fake({ heads: [SHA, "b".repeat(40)] });
+    expect(await deploy([], moved)).toBe(1);
+    expect(moved.lines.at(-1)).toBe("FAIL: HEAD moved during the build (f899974 to bbbbbbb); not deployed, run again");
+
+    const notSha = fake({ heads: ["HEAD"] });
+    expect(await deploy([], notSha)).toBe(1);
+    expect(notSha.lines.at(-1)).toMatch(/^FAIL: not a full commit sha/);
+
+    for (const io of [noHead, noStatus, moved, notSha]) expect(wranglerCalls(io)).toEqual([]);
+  });
+
+  it("fails when wrangler deploy fails", async () => {
+    const io = fake({ deployExit: 1 });
+    expect(await deploy([], io)).toBe(1);
+    expect(io.lines.at(-1)).toBe("FAIL: wrangler deploy exited 1");
+  });
+
+  it("refuses options on the command line too, before anything runs", { timeout: 30_000 }, () => {
+    // A copy of the script whose wrangler is a stub that only records it
+    // was called, so a broken guard can never reach the real one.
+    const dir = mkdtempSync(join(tmpdir(), "hs-admin-cli-"));
+    try {
+      mkdirSync(join(dir, "scripts"));
+      copyFileSync(join(ROOT, "scripts", "hs-admin.mjs"), join(dir, "scripts", "hs-admin.mjs"));
+      const called = join(dir, "wrangler-called.txt");
+      mkdirSync(join(dir, "node_modules", "wrangler", "bin"), { recursive: true });
+      writeFileSync(join(dir, "node_modules", "wrangler", "package.json"), '{ "name": "wrangler", "type": "commonjs" }\n');
+      writeFileSync(join(dir, "node_modules", "wrangler", "bin", "wrangler.js"), `require("node:fs").appendFileSync(${JSON.stringify(called)}, "called\\n");\n`);
+      const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^npm_config_dry_run$/i.test(k)));
+      for (const [args, extra] of [[["deploy", "--dry-run"], {}], [["deploy", "--", "--dry-run"], {}], [["deploy"], { npm_config_dry_run: "true" }]]) {
+        const r = spawnSync(process.execPath, [join(dir, "scripts", "hs-admin.mjs"), ...args], { cwd: dir, encoding: "utf8", env: { ...env, ...extra } });
+        expect(r.stdout.trim(), JSON.stringify(args)).toBe("FAIL: npm run deploy takes no options; for a dry run, run npx wrangler deploy --dry-run");
+        expect(r.status).toBe(1);
+      }
+      expect(existsSync(called)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  it("runs the real gates, build, logo check and wrangler steps (stub fetch, vite and wrangler), wrangler on the caller's stdin", { timeout: 60_000 }, () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-admin-e2e-"));
+    try {
+      const put = (rel, text) => {
+        mkdirSync(dirname(join(dir, rel)), { recursive: true });
+        writeFileSync(join(dir, rel), text);
+      };
+      for (const rel of ["scripts/hs-admin.mjs", "scripts/deploy-logos.mjs", "scripts/logos.mjs", "web/src/logoSearch.js"]) {
+        mkdirSync(dirname(join(dir, rel)), { recursive: true });
+        copyFileSync(join(ROOT, rel), join(dir, rel));
+      }
+      const record = join(dir, "record.txt");
+      const append = (what) => `require("node:fs").appendFileSync(${JSON.stringify(record)}, ${what} + "\\n");`;
+      // The real clock, against crons this test picks: one three days from
+      // now (never blocking), then the current and next hour (always).
+      const crons = (list) => put("wrangler.jsonc", `{\n  // test crons\n  "triggers": { "crons": ${JSON.stringify(list)} }\n}\n`);
+      const hour = new Date().getUTCHours();
+      const harmless = [`* 0 * * ${["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"][(new Date().getUTCDay() + 3) % 7]}`];
+      crons(harmless);
+      // fetch: notes each request and answers /api/meta with no live run.
+      put(
+        "preload.mjs",
+        `import { appendFileSync } from "node:fs";\nglobalThis.fetch = async (url, init) => {\n  appendFileSync(${JSON.stringify(record)}, "fetch " + url + " cache-control=" + init?.headers?.["cache-control"] + "\\n");\n  return new Response(JSON.stringify({ runs: [{ run_id: 80, status: "done" }] }), { headers: { "content-type": "application/json" } });\n};\n`,
+      );
+      // vite: notes the logos override it saw and writes a page; wrangler:
+      // notes its arguments and whatever reaches its stdin.
+      put("web/node_modules/vite/package.json", '{ "name": "vite", "type": "commonjs" }\n');
+      put(
+        "web/node_modules/vite/bin/vite.js",
+        `${append('"vite " + process.argv.slice(2).join(" ") + " logos=" + Object.keys(process.env).filter((k) => k.toUpperCase() === "HS_SLATE_LOGOS_DIR").length')}\n` +
+          'require("node:fs").mkdirSync("dist", { recursive: true });\nrequire("node:fs").writeFileSync("dist/index.html", "<script src=\\"/assets/index-X.js\\"></script>");\n',
+      );
+      put(".gitignore", "node_modules/\nweb/node_modules/\nweb/dist/\nrecord.txt\n");
+      mkdirSync(join(dir, "cahsfb-logos"));
+      mkdirSync(join(dir, "hooks"));
+      const git = (...args) => spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", `core.hooksPath=${join(dir, "hooks")}`, ...args], { cwd: dir, encoding: "utf8" });
+      git("init", "-q", "-b", "master");
+      git("add", "-A");
+      git("commit", "-q", "-m", "init");
+      const sha = git("rev-parse", "HEAD").stdout.trim();
+      expect(sha).toMatch(/^[0-9a-f]{40}$/);
+      // wrangler: notes its arguments and whatever reaches its stdin, and
+      // lists a live version that runs this commit.
+      const listed = [dep("d", "2026-10-01T15:02:41.82172Z", "v1")];
+      const viewed = { id: "v1", annotations: { "workers/message": `commit ${sha}` } };
+      put("node_modules/wrangler/package.json", '{ "name": "wrangler", "type": "commonjs" }\n');
+      put(
+        "node_modules/wrangler/bin/wrangler.js",
+        `${append('"wrangler " + JSON.stringify(process.argv.slice(2)) + " stdin=" + require("node:fs").readFileSync(0, "utf8").trim()')}\n` +
+          `if (process.argv[2] === "deployments") console.log(${JSON.stringify(JSON.stringify(listed))});\n` +
+          `if (process.argv[2] === "versions") console.log(${JSON.stringify(JSON.stringify(viewed))});\n`,
+      );
+
+      const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^npm_config_dry_run$/i.test(k)));
+      const run = () =>
+        spawnSync(process.execPath, ["--import", pathToFileURL(join(dir, "preload.mjs")).href, join(dir, "scripts", "hs-admin.mjs"), "deploy"], {
+          cwd: dir,
+          encoding: "utf8",
+          input: "typed answer\n",
+          env: { ...env, hs_slate_logos_dir: join(dir, "elsewhere") },
+        });
+      const r = run();
+      expect(r.status, r.stdout + r.stderr).toBe(0);
+      expect(r.stdout).toMatch(/^PASS: outside every cron window \(safe until .* UTC\); no run active$/m);
+      expect(r.stdout).toContain(`deploy message: commit ${sha}`);
+      // Reading what is live never takes the typed answer meant for the deploy.
+      const reads = [`wrangler ${JSON.stringify(["deployments", "list", "--json"])} stdin=`, `wrangler ${JSON.stringify(["versions", "view", "v1", "--json"])} stdin=`];
+      const recorded = [
+        ...reads,
+        "fetch https://hs-slate.aaronbernstein2005.workers.dev/api/meta cache-control=no-cache",
+        "vite build logos=0",
+        `wrangler ${JSON.stringify(["deploy", "--message", `commit ${sha}`])} stdin=typed answer`,
+      ];
+      expect(readFileSync(record, "utf8").trim().split(/\r?\n/)).toEqual(recorded);
+      expect(r.stdout).not.toContain("NOTE:");
+
+      // Inside a window (the checkout's, not yet committed): refused before
+      // /api/meta, the build or wrangler deploy.
+      crons([`* ${hour} * * *`, `* ${(hour + 1) % 24} * * *`]);
+      const refused = run();
+      expect(refused.status, refused.stdout + refused.stderr).toBe(2);
+      expect(refused.stdout).toMatch(/^REFUSED: Inside the \* \d+ \* \* \* window \(\d\d:00-\d\d:00 UTC\); it is .* UTC\.$/m);
+      expect(refused.stdout).toMatch(/^Next safe time: .* UTC \(.+\), safe until .* UTC\.$/m);
+      expect(refused.stdout.trim().split(/\r?\n/).at(-1)).toBe("Not deployed.");
+      expect(readFileSync(record, "utf8").trim().split(/\r?\n/)).toEqual([...recorded, ...reads]);
+
+      // Live runs a commit with those crons, and HEAD moved them away: the
+      // live version's window, read from git, still refuses.
+      git("commit", "-q", "-a", "-m", "crons now");
+      const liveSha = git("rev-parse", "HEAD").stdout.trim();
+      crons(harmless);
+      git("commit", "-q", "-a", "-m", "crons moved");
+      const stub = join(dir, "node_modules", "wrangler", "bin", "wrangler.js");
+      writeFileSync(stub, readFileSync(stub, "utf8").replace(sha, liveSha));
+      const moved = run();
+      expect(moved.status, moved.stdout + moved.stderr).toBe(2);
+      expect(moved.stdout).toMatch(/^REFUSED: Inside the live version's \* \d+ \* \* \* window \(\d\d:00-\d\d:00 UTC\); it is .* UTC\.$/m);
+      expect(readFileSync(record, "utf8").trim().split(/\r?\n/)).toEqual([...recorded, ...reads, ...reads]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+});
+
+describe("as a command", () => {
+  it("runs through a junction or symlinked path, and never when imported", { timeout: 30_000 }, () => {
+    // Node real-paths the main module but not process.argv[1], so a check
+    // that compares the two runs nothing from such a path, and exits 0.
+    const base = mkdtempSync(join(tmpdir(), "hs-admin-link-"));
+    const real = join(base, "real");
+    const link = join(base, "link");
+    try {
+      mkdirSync(join(real, "scripts"), { recursive: true });
+      copyFileSync(join(ROOT, "scripts", "hs-admin.mjs"), join(real, "scripts", "hs-admin.mjs"));
+      writeFileSync(join(real, "importer.mjs"), 'await import("./scripts/hs-admin.mjs");\nconsole.log("imported");\n');
+      symlinkSync(real, link, process.platform === "win32" ? "junction" : "dir");
+      const run = (script, args) => spawnSync(process.execPath, [join(link, script), ...args], { cwd: link, encoding: "utf8" });
+
+      const unknown = run("scripts/hs-admin.mjs", ["nosuch"]);
+      expect(unknown.stdout.trim()).toBe("FAIL: unknown command nosuch; one of status, runs-check, wait-until, deploy, drive, board, rollback, close-orphan, sync-master");
+      expect(unknown.status).toBe(1);
+
+      // A run would fail on the unknown command before "imported".
+      const imported = run("importer.mjs", ["nosuch"]);
+      expect(imported.stdout.trim()).toBe("imported");
+      expect(imported.status).toBe(0);
+    } finally {
+      // The link goes first, so nothing is ever deleted through it.
+      try {
+        unlinkSync(link);
+      } catch (err) {
+        if (err?.code !== "ENOENT") throw err;
+      }
+      rmSync(base, { recursive: true, force: true, maxRetries: 3 });
+    }
   });
 });

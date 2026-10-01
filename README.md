@@ -40,7 +40,7 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 
 | Route | Description |
 |---|---|
-| `GET /` | The site (React SPA served as worker static assets), two top-level tabs: Games (the default) and Prompts (`?page=prompts`, see Prompts below; links without `page` open Games). Games is the board: California and National tabs, a date strip with the active tab's counts, and on the California tab section chips, division and league selects scoped to the chosen section, and a team search. The top 10 California games show as cards, the rest as compact rows (all rendered, off-screen rows lazily painted); national cards add the venue's local kickoff. Each game has a Copy button for an Instagram-ready line, a Preview link that opens the Game Preview prompt filled from it, and a shared "Preview made" checkbox (see Preview made marks below). Tab, date and filters live in the URL (`?tab=natl&date=2026-10-30`, `?date=2026-10-30&section=southern`), always dated once the view changes, so a shared slate keeps its day |
+| `GET /` | The site (React SPA served as worker static assets), three top-level tabs: Games (the default), Prompts (`?page=prompts`, see Prompts below) and Logos (`?page=logos`, see Logos below); links without `page` open Games. Games is the board: California and National tabs, a date strip with the active tab's counts, and on the California tab section chips, division and league selects scoped to the chosen section, and a team search. The top 10 California games show as cards, the rest as compact rows (all rendered, off-screen rows lazily painted); national cards add the venue's local kickoff. Each game has a Copy button for an Instagram-ready line, a Preview link that opens the Game Preview prompt filled from it, and a shared "Preview made" checkbox (see Preview made marks below). Tab, date and filters live in the URL (`?tab=natl&date=2026-10-30`, `?date=2026-10-30&section=southern`), always dated once the view changes, so a shared slate keeps its day |
 | `GET /api/games?date=YYYY-MM-DD&scope=ca\|natl` | One list for a date (default today PT, scope `ca`), joined with both teams (list and physical state, section, division, league, guarded rank, rating and record). `ca` sorts by avg_score, `natl` by matchup_score with the day's cut (`cut` in the response). `pivotReady: false` while the serving run predates the California-first engine (read from runs.engine). Each game carries its `made` flag (Preview made marks) |
 | `GET /api/dates?from=&to=` | Per-date counts for the date strip, one map per list: `{ ca: {...}, natl: {...} }`, the national count capped at the day's cut |
 | `GET /api/meta` | Recent runs |
@@ -317,8 +317,17 @@ npm run typecheck
 npx wrangler d1 migrations apply hs-slate --local
 npx wrangler dev     # serves API + built frontend on :8787
 cd web && npm install && npm run build   # rebuild the SPA into web/dist
-npx wrangler deploy
+npm run deploy       # builds web/ again, checks the logos, wrangler deploy
 ```
+
+`npm run deploy` is `node scripts/hs-admin.mjs deploy`: it refuses inside
+a cron window or the 5 minutes before one and while a run is seeding or
+active (the same gates as deploy:logos, below, with the next safe time),
+then builds `web/`, checks every logo in `web/dist` byte for byte, and
+deploys with the version message `commit` plus the full HEAD sha (and
+`dirty` when the tree has any change), which is how `npm run deploy:logos`
+knows what code is live (see Logos). It takes no options and keeps
+wrangler's prompts; a dry run is `npx wrangler deploy --dry-run`.
 
 A full local refresh: hit `http://127.0.0.1:8787/admin/run?key=<dev key>`
 until `state` is `done` (the dev key lives in `.dev.vars`).
@@ -440,6 +449,99 @@ attribution: a game is checked or not.
   polling stops while hidden, the tap areas are hit-tested, and more (its
   header lists every check). It writes marks, so it refuses a workers.dev
   base without `--allow-prod`, and it puts back every mark it touched.
+
+## Logos
+
+The Logos tab (`?page=logos`) holds the ca_HSFB school logos that go into
+the ChatGPT prompts. The source is `cahsfb-logos/` at the repo root: drop
+image files in and run `npm run deploy:logos`.
+
+- Build (`scripts/logos.mjs`, a Vite plugin in `web/vite.config.ts`): every
+  png, jpg, jpeg, webp and svg file is copied into `web/dist/logos/` with
+  `copyFileSync` and hashed again after the copy; a copy that differs fails
+  the build. Nothing is compressed, resized or converted. The deployed name
+  is the slug, the first 12 hex digits of the file's SHA-256 and the type
+  (`/logos/st-john-bosco.<hash>.png`), so a replaced file gets a new URL,
+  and the extension follows the bytes: a WebP saved as `.png` is served as
+  `image/webp`. The manifest (the `virtual:logos` module) comes from the
+  file names: the display name is the file name without its extension,
+  sorted alphabetically (case-insensitive, numbers in order).
+- Build warnings (`[logos] WARNING: ...`, printed by every build and by
+  deploy:logos): a file over 5 MB; an unsupported type (skipped); bytes that
+  are not an image (skipped); bytes that do not match the extension
+  (deployed unchanged, as their real type); an SVG without
+  `xmlns="http://www.w3.org/2000/svg"` (browsers will not draw it; Download
+  still gives the file); names that differ only by case, punctuation or
+  extension; subfolders (ignored). A file over 25 MB
+  (Cloudflare's per-file limit) fails the build. `desktop.ini`,
+  `Thumbs.db` and dot files are ignored. On 2026-10-01 five of the 32
+  `.png` files were WebP inside (Central East, Folsom, JSerra Catholic, San
+  Clemente, Servite) and Palos Verdes.png was 8.0 MB.
+- `.gitattributes` marks `cahsfb-logos/**` binary: git on this machine has
+  `core.autocrlf=true`, which would otherwise rewrite an SVG's line endings.
+- The page (`web/src/LogosPage.tsx`): a grid with names and a search that
+  ignores case, accents and punctuation (`st john bosco` finds St. John
+  Bosco; `web/src/logoSearch.js`, shared with the build), and Light and
+  Dark checkerboards behind the logos (Light by default, not saved).
+  Tapping a logo opens it as a new history entry,
+  `?page=logos&logo=St.+John+Bosco`, so Back closes it; a link also accepts
+  the name in any case or without punctuation, and an unknown name shows a
+  notice. The dialog fetches the file once and checks it against the
+  manifest (type and size) before offering anything: Download saves the
+  original file under its original name, Save/Share (phones) hands the
+  original file to the Web Share API, and Copy image (desktops) puts a PNG
+  on the clipboard (a PNG's own bytes, otherwise a canvas conversion, SVG
+  at 2048 px on the long side). A tab opened before a deploy that replaced
+  or removed the logo (the server answers 404, or the site's fallback page
+  instead of the file) says "This logo changed since the page loaded."
+  with Reload, instead of handing out that page; a network failure or
+  timeout says "Could not load the original file." with Try again. A file
+  that checks out but that the browser cannot draw keeps Download and
+  Save/Share.
+- Tests: `test/logos.test.ts` (sniffing, manifest, warnings, the copy, the
+  real production build of `cahsfb-logos/` byte for byte,
+  `.gitattributes`) and `test/logo-search.test.ts`. `npm run logos-check`
+  builds the real logos and a generated sample set into temp folders and
+  drives headless Chrome at 390 px (touch) and 1280 px: every logo's
+  Download bytes against its source SHA-256, Copy image (what the page hands
+  the clipboard), Save/Share (stubbed, and called inside the tap), search,
+  deep links, Back and Forward, double clicks, the backgrounds, a stale
+  logo, a failed check with Try again, an SVG the browser cannot draw, and
+  the header at 320, 360 and 390 px. Screenshots go to the folder given as
+  its first argument (a temp folder otherwise).
+
+### npm run deploy:logos
+
+One command puts the folder live (`scripts/deploy-logos.mjs`). It stops at
+the first failed gate, and a refusal changes nothing:
+
+1. `wrangler whoami` lists only the personal account.
+2. On master and up to date with origin; unpushed commits touch only
+   `cahsfb-logos/`; nothing outside `cahsfb-logos/` is uncommitted; every
+   new or changed file in the folder becomes a logo (move or delete
+   anything the build would skip).
+3. Not inside a cron window or the 5 minutes before one (MON 03:00-05:00,
+   THU 11:00-13:00, FRI 12:00-14:00 and daily 14:00-16:00 UTC, read from
+   `wrangler.jsonc`, and from the live commit's copy when it differs), and
+   no run seeding or active (`/api/meta`). A refusal prints the next safe
+   time in UTC and local time.
+4. No code differs from what is live: the live version's message (written
+   by deploy:logos and `npm run deploy`) names its commit, and nothing
+   outside `cahsfb-logos/`, `docs/`, `test/`, `fixtures/` and `*.md` changed
+   since. `npm run deploy:logos -- --with-code` ships code too, on purpose.
+5. Build `web/` and check `web/dist/logos` byte for byte.
+6. Commit only the logo paths (a subject like "Add logos: Mater Dei,
+   Servite"), push, check step 3 again, check that every shipped logo is in
+   HEAD byte for byte, deploy with the message `deploy:logos commit` plus
+   the sha, wait until every logo URL is served with its exact bytes and
+   type, and compare the board's game counts before and after.
+
+Exit codes: 0 deployed or nothing new; 1 error; 2 refused before
+deploying; 3 deployed but a post-deploy check failed (it says how to roll
+back with `node scripts/hs-admin.mjs rollback`). `npm run deploy:logos --
+--dry-run` runs every check and the build without committing, pushing or
+deploying; npm swallows a `--dry-run` typed without the `--`, and the
+script still treats that as a dry run.
 
 ## Auth
 

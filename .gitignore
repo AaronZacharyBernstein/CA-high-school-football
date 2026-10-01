@@ -6,3 +6,8 @@ web/node_modules/
 .dev.vars
 ADMIN_KEY.txt
 *.log
+
+# Folder clutter Explorer and Finder drop next to the logos; never a logo.
+cahsfb-logos/**/desktop.ini
+cahsfb-logos/**/Thumbs.db
+cahsfb-logos/**/.DS_Store

@@ -13,6 +13,7 @@ import {
 import { copyText } from "./copy";
 import GamePicker, { type Board, type Selection } from "./GamePicker";
 import { SCOPES, findGame, listKey, matchupName, previewValues } from "./gamePrefill";
+import { canCopyImage, onPhone, pngOf, useFlash } from "./imageActions";
 import { MarkBox, useWatchMarks } from "./MarkBox";
 import {
   blankValues,
@@ -35,50 +36,6 @@ import type { Game } from "./lib";
 // preview of the completed prompt and the actions that take it to ChatGPT.
 // Nothing is saved (decided 2026-09-30): every visit starts blank, and the
 // forms live in memory only, so a look at the Games tab keeps them.
-
-type Flash = "idle" | "done" | "failed";
-
-// A button's brief "Copied" (or failed) state.
-function useFlash(): [Flash, (s: Exclude<Flash, "idle">) => void] {
-  const [state, setState] = useState<Flash>("idle");
-  const timer = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(timer.current), []);
-  const flash = useCallback((s: Exclude<Flash, "idle">) => {
-    setState(s);
-    window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => setState("idle"), 1500);
-  }, []);
-  return [state, flash];
-}
-
-// Phones get Save/Share image (the Web Share API with the file), desktops
-// Copy image (a PNG on the clipboard). Each hides where unsupported.
-const onPhone = () => window.matchMedia("(pointer: coarse)").matches;
-
-function canCopyImage(): boolean {
-  if (typeof ClipboardItem === "undefined" || typeof navigator.clipboard?.write !== "function") return false;
-  const supports = (ClipboardItem as unknown as { supports?: (type: string) => boolean }).supports;
-  return typeof supports !== "function" || supports("image/png");
-}
-
-// Clipboard images must be PNG: redraw the reference image on a canvas
-// (same origin, so the canvas stays readable).
-function pngOf(src: string): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => {
-      const canvas = document.createElement("canvas");
-      canvas.width = img.naturalWidth;
-      canvas.height = img.naturalHeight;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return reject(new Error("no 2d canvas"));
-      ctx.drawImage(img, 0, 0);
-      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("no PNG"))), "image/png");
-    };
-    img.onerror = () => reject(new Error("image did not load"));
-    img.src = src;
-  });
-}
 
 const HEADING = "text-[11px] font-extrabold uppercase tracking-wider text-zinc-500";
 // 16 px on touch screens: iOS zooms the page into any smaller focused field.

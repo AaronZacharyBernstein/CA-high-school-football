@@ -7,7 +7,14 @@
 //   runs-check YYYY-MM-DD  preflight: that day's 03 UTC sweep is done, nothing live
 //   wait-until ISO         sleep until an instant (at most 3 hours ahead,
 //                          failing if it passed over 10 minutes ago)
-//   deploy                 wrangler deploy
+//   deploy                 refuse inside a cron window (this checkout's or the
+//                          live commit's), the 5 minutes before one or while
+//                          a run is active (deploy:logos's gates, with the
+//                          next safe time); else build web/ as deploy:logos
+//                          does, check the logo copies, then wrangler deploy
+//                          --message "commit <HEAD sha>" (plus " dirty" when
+//                          git status lists anything), so deploy:logos can
+//                          tell which code is live; it takes no options
 //   drive                  /admin/run about once a minute until done or failed,
 //                          exiting non-zero on any abort criterion
 //   board YYYY-MM-DD       California and national game counts for one date
@@ -22,7 +29,7 @@
 // Wrangler runs through its JS entry point (no shell), so SQL quoting is exact.
 import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -64,12 +71,14 @@ async function get(path, { admin = false, timeoutMs = 120_000 } = {}) {
   return { status: res.status, body, text };
 }
 
-function run(cmd, args, { input, capture = false } = {}) {
+// stdin "inherit" keeps a command interactive: wrangler answers its own
+// prompts with yes when stdin is not a terminal.
+function run(cmd, args, { input, capture = false, stdin = "ignore" } = {}) {
   const r = spawnSync(cmd, args, {
     cwd: ROOT,
     input,
     encoding: "utf8",
-    stdio: [input === undefined ? "ignore" : "pipe", capture ? "pipe" : "inherit", capture ? "pipe" : "inherit"],
+    stdio: [input === undefined ? stdin : "pipe", capture ? "pipe" : "inherit", capture ? "pipe" : "inherit"],
   });
   if (r.error) throw r.error;
   return r;
@@ -137,9 +146,121 @@ async function waitUntil(iso) {
   console.log(`${utc()} reached ${iso}`);
 }
 
-function deploy() {
-  const r = wrangler(["deploy"]);
-  if (r.status !== 0) fail(`wrangler deploy exited ${r.status}`);
+// The version's message names the commit it was built from. deploy:logos
+// reads it to refuse shipping code nobody deployed on purpose, and treats a
+// "dirty" deploy (anything uncommitted, untracked files included) as
+// unknown code.
+export function deployMessage(sha, porcelain) {
+  if (!/^[0-9a-f]{40}$/.test(sha ?? "")) throw new Error(`not a full commit sha: ${JSON.stringify(sha)}`);
+  return `commit ${sha}${String(porcelain ?? "").trim() ? " dirty" : ""}`;
+}
+
+const deployIo = {
+  root: ROOT,
+  env: process.env,
+  now: () => new Date(),
+  fetch: (url, init) => fetch(url, init),
+  readFile: (path) => readFileSync(path, "utf8"),
+  git: (args) => git(args, { capture: true }),
+  // The logo code loads only for a deploy, so the abort-path commands
+  // (rollback, close-orphan, sync-master) never depend on it.
+  build: async () => (await import("./deploy-logos.mjs")).buildWeb(),
+  async scanLogos() {
+    const { LOGOS_DIR, scanLogos } = await import("./logos.mjs");
+    return scanLogos(LOGOS_DIR);
+  },
+  verifyLogos: async (logos) => (await import("./logos.mjs")).verifyLogos(logos, join(ROOT, "web", "dist")),
+  wrangler: (args, opts) => wrangler(args, opts),
+  log: (line) => console.log(line),
+};
+
+// npm run deploy. Right after the option check it runs deploy:logos's clock
+// and run gates over the same cron windows: the wrangler.jsonc it ships,
+// plus the live commit's, which fire until this deploy lands (when the live
+// commit is unknown, only the first, and a NOTE says so). Inside a
+// window or the 5 minutes before one, or with a run live (or /api/meta
+// unreadable), it refuses with exit 2 and the next safe time, building
+// nothing. Then it builds web/ the way deploy:logos does and checks the
+// logo copies, so the commit the message names is what ships (wrangler
+// uploads whatever web/dist holds, stale or not). Any option is refused:
+// `npm run deploy -- --dry-run` once meant `wrangler deploy --dry-run`, and
+// npm turns `npm run deploy --dry-run` into npm_config_dry_run, so either
+// would otherwise be a real deploy. Returns the exit code.
+export async function deploy(argv = [], io = deployIo) {
+  if (argv.length > 0 || io.env.npm_config_dry_run === "true") {
+    io.log("FAIL: npm run deploy takes no options; for a dry run, run npx wrangler deploy --dry-run");
+    return 1;
+  }
+  const refuse = (lines) => {
+    io.log(`REFUSED: ${lines[0]}`);
+    for (const l of lines.slice(1)) io.log(l);
+    io.log("Not deployed.");
+    return 2;
+  };
+  const snapshot = () => {
+    const head = io.git(["rev-parse", "HEAD"]);
+    if (head.status !== 0) throw new Error(`git rev-parse HEAD exited ${head.status}`);
+    const status = io.git(["status", "--porcelain", "--untracked-files=all"]);
+    if (status.status !== 0) throw new Error(`git status exited ${status.status}`);
+    return { head: String(head.stdout ?? "").trim(), porcelain: String(status.stdout ?? "") };
+  };
+  try {
+    const { gateWindows, readLive, timeAndRunGates } = await import("./deploy-logos.mjs");
+    let live = null;
+    try {
+      live = readLive(io);
+    } catch (err) {
+      io.log(`NOTE: could not tell what is live: ${err.message}`);
+    }
+    let gate;
+    try {
+      gate = gateWindows(io, live);
+    } catch (err) {
+      return refuse([err.message]);
+    }
+    if (gate.note) io.log(gate.note);
+    const blocked = await timeAndRunGates(gate.windows, io);
+    if (blocked) return refuse(blocked);
+
+    const before = snapshot();
+    const scan = await io.scanLogos();
+    for (const w of scan.warnings) io.log(`WARNING: ${w}`);
+    if (scan.errors.length > 0) {
+      for (const e of scan.errors) io.log(`FAIL: ${e}`);
+      io.log("Not deployed.");
+      return 1;
+    }
+    io.log("Building web/ ...");
+    const built = await io.build();
+    if (built !== 0) {
+      io.log(`FAIL: vite build exited ${built}; not deployed`);
+      return 1;
+    }
+    const verified = await io.verifyLogos(scan.logos);
+    if (!verified.ok) {
+      for (const p of verified.problems) io.log(`FAIL: ${p}`);
+      io.log("Not deployed.");
+      return 1;
+    }
+    // The tree as it was both before and after the build: dirty if either
+    // was, and the commit must not have moved underneath it.
+    const after = snapshot();
+    if (after.head !== before.head) {
+      io.log(`FAIL: HEAD moved during the build (${before.head.slice(0, 7)} to ${after.head.slice(0, 7)}); not deployed, run again`);
+      return 1;
+    }
+    const message = deployMessage(after.head, before.porcelain + after.porcelain);
+    io.log(`deploy message: ${message}`);
+    const r = io.wrangler(["deploy", "--message", message], { stdin: "inherit" });
+    if (r.status !== 0) {
+      io.log(`FAIL: wrangler deploy exited ${r.status}`);
+      return 1;
+    }
+    return 0;
+  } catch (err) {
+    io.log(`FAIL: ${err?.message ?? err}; not deployed`);
+    return 1;
+  }
 }
 
 // Exit codes: 0 done; 2 failed (circuit breaker or other); 3 unexpected state;
@@ -337,17 +458,20 @@ function syncMaster() {
   console.log("PASS: master matches production and the crons are back to FRI 3-4 UTC");
 }
 
-// Run as a command, not when a test imports the module.
-const self = fileURLToPath(import.meta.url);
-const invoked = process.argv[1] ? resolve(process.argv[1]) : "";
-const isMain = process.platform === "win32" ? invoked.toLowerCase() === self.toLowerCase() : invoked === self;
-if (isMain) {
-  const [cmd, arg] = process.argv.slice(2);
+// Run as a command, not when a test imports the module. import.meta.main,
+// not a comparison with process.argv[1]: Node real-paths the main module's
+// URL but not argv, so through a junction or symlink the two differ.
+if (import.meta.main) {
+  const [cmd, ...rest] = process.argv.slice(2);
+  const arg = rest[0];
   const commands = {
     status: () => status(),
     "runs-check": () => runsCheck(arg),
     "wait-until": () => waitUntil(arg),
-    deploy: () => deploy(),
+    deploy: async () => {
+      const code = await deploy(rest);
+      if (code !== 0) process.exit(code);
+    },
     drive: () => drive(),
     board: () => board(arg),
     rollback: async () => {
