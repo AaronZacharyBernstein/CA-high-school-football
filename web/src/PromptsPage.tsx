@@ -13,6 +13,7 @@ import {
 import { copyText } from "./copy";
 import GamePicker, { type Board, type Selection } from "./GamePicker";
 import { SCOPES, findGame, listKey, matchupName, previewValues } from "./gamePrefill";
+import { MarkBox, useWatchMarks } from "./MarkBox";
 import {
   blankValues,
   copyPayload,
@@ -162,17 +163,32 @@ export interface Prefill {
   note: string;
 }
 
+// The selected game's shared "Preview made" box (Game Preview), named so
+// it is clear which game it marks.
+function SelectedMark({ g }: { g: Game }) {
+  const name = matchupName(g);
+  return (
+    <div className="flex min-w-0 items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950/50 pl-1.5 pr-2.5">
+      <MarkBox id={g.contestId} name={name} className="shrink-0 py-1.5 pr-1 text-sm" />
+      <span className="min-w-0 truncate text-xs text-zinc-500">{name}</span>
+    </div>
+  );
+}
+
 function PromptCard({
   def,
   hidden,
   prefill,
   top,
+  badge,
 }: {
   def: PromptDef;
   // The Prompts page is hidden (under Games): nothing has a size then.
   hidden: boolean;
   prefill?: Prefill | null;
   top?: ReactNode;
+  // Under the Clear button (Game Preview: the selected game's mark).
+  badge?: ReactNode;
 }) {
   const [values, setValues] = useState<Values>(() => blankValues(def));
   // The last fill or clear, and the form before it while no edit has
@@ -356,6 +372,7 @@ function PromptCard({
             >
               Clear
             </button>
+            {badge}
           </div>
           <p role="status" className="text-xs text-zinc-400">
             {status && (
@@ -541,6 +558,10 @@ export default memo(function PromptsPage({
 }) {
   const { data, errors, load } = board;
 
+  // The selected game's "Preview made" mark stays polled while Prompts is up
+  // (the picker watches the date it lists, which can differ).
+  useWatchMarks(selection?.date ?? null, !hidden);
+
   // The selection's lists (it may come from a link, before the board has
   // loaded that date).
   useEffect(() => {
@@ -571,6 +592,7 @@ export default memo(function PromptsPage({
           def={def}
           hidden={hidden}
           prefill={def.prefill === "game" ? prefill : null}
+          badge={def.prefill === "game" && found ? <SelectedMark g={found} /> : undefined}
           top={
             def.prefill === "game" ? (
               <GamePicker

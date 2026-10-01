@@ -2,7 +2,7 @@
 // engine lives in engine.ts, read queries in api.ts, parsers in scrape.ts.
 
 import { alertSweep, testAlert, type AlertSweepReport } from "./alerts";
-import { apiDates, apiGames, apiMeta, json } from "./api";
+import { apiDates, apiGames, apiMarks, apiMeta, apiSetMark, json } from "./api";
 import { PATCH_CRON, patchTick, queueCounts, tick, type Env } from "./engine";
 
 export { Fetcher } from "./fetcher";
@@ -38,6 +38,13 @@ export default {
       return apiDates(env, url.searchParams.get("from"), url.searchParams.get("to"));
     }
     if (path === "/api/meta") return apiMeta(env);
+    // Shared "Preview made" marks: GET a date's marked games, PUT one
+    // game's state. Open to anyone, like the board itself.
+    if (path === "/api/marks") {
+      if (req.method === "GET") return apiMarks(env, url.searchParams.get("date"));
+      if (req.method === "PUT") return apiSetMark(env, req);
+      return json({ error: "method not allowed, expected GET or PUT" }, 405, { allow: "GET, PUT" });
+    }
 
     if (path === "/admin/run" || path === "/admin/status" || path === "/admin/alert-test") {
       if (!env.ADMIN_KEY || url.searchParams.get("key") !== env.ADMIN_KEY) {
@@ -71,7 +78,7 @@ export default {
     }
 
     // Static assets take over here in Phase 6.
-    return new Response("hs-slate API. See /api/games?scope=ca|natl, /api/dates, /api/meta.", {
+    return new Response("hs-slate API. See /api/games?scope=ca|natl, /api/dates, /api/meta, /api/marks?date=YYYY-MM-DD.", {
       headers: { "content-type": "text/plain" },
     });
   },

@@ -27,8 +27,8 @@ import { addDays, knownZone, todayPt, tzOffsetMs } from "./util";
 
 const JSON_HEADERS = { "content-type": "application/json" };
 
-export function json(data: unknown, status = 200): Response {
-  return new Response(JSON.stringify(data), { status, headers: JSON_HEADERS });
+export function json(data: unknown, status = 200, headers?: Record<string, string>): Response {
+  return new Response(JSON.stringify(data), { status, headers: { ...JSON_HEADERS, ...headers } });
 }
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -121,7 +121,7 @@ interface TeamSide {
 type GameJoinRow = {
   contest_id: string; date_local: string; kickoff_local: string; kickoff_est: string; neutral: number;
   venue_city: string | null; venue_state: string | null; box_url: string | null; status: string;
-  matchup_score: number | null; avg_score: number | null;
+  matchup_score: number | null; avg_score: number | null; made: number | null;
 } & { [K in `h_${keyof TeamSide}` | `a_${keyof TeamSide}`]: unknown };
 
 function side(r: GameJoinRow, p: "h" | "a") {
@@ -172,9 +172,45 @@ export function venueTzOf(state: string | null, local: string, et: string): stri
   return [guess, ...VENUE_ZONES].find((z) => z != null && tzOffsetMs(z, at) === off) ?? null;
 }
 
-const GAME_COLS = `g.contest_id, g.date_local, g.kickoff_local, g.kickoff_est, g.neutral,
-  g.venue_city, g.venue_state, g.box_url, g.status, g.matchup_score, g.avg_score,
-  ${teamCols("h", "th")}, ${teamCols("a", "ta")}`;
+// One list's query. With marks, each game's "Preview made" mark comes
+// LEFT JOINed from preview_marks (most games have none); without, made is
+// NULL (see listRows).
+function listSql(scope: Scope, marks: boolean): string {
+  const cols = `g.contest_id, g.date_local, g.kickoff_local, g.kickoff_est, g.neutral,
+    g.venue_city, g.venue_state, g.box_url, g.status, g.matchup_score, g.avg_score,
+    ${marks ? "pm.made" : "NULL AS made"}, ${teamCols("h", "th")}, ${teamCols("a", "ta")}`;
+  const markJoin = marks ? "LEFT JOIN preview_marks pm ON pm.contest_id = g.contest_id" : "";
+  return scope === "ca"
+    ? `SELECT ${cols}
+       FROM games g
+       JOIN teams th ON th.school_id = g.home_id
+       JOIN teams ta ON ta.school_id = g.away_id
+       ${markJoin}
+       WHERE g.is_ca = 1 AND g.date_local = ?1 AND g.last_seen_run >= ?2 AND g.hidden_at IS NULL
+       ORDER BY (g.avg_score IS NULL) ASC, g.avg_score DESC, g.kickoff_est ASC, g.contest_id ASC`
+    : `SELECT ${cols}
+       FROM games g
+       JOIN teams th ON th.school_id = g.home_id AND th.natl_pool_run >= ?2
+       JOIN teams ta ON ta.school_id = g.away_id AND ta.natl_pool_run >= ?2
+       ${markJoin}
+       WHERE g.is_ca = 0 AND g.date_local = ?1 AND g.last_seen_run >= ?2 AND g.hidden_at IS NULL
+       ORDER BY ${NATL_ORDER_SQL}
+       LIMIT ?5`;
+}
+
+// The board must answer even without migration 0005 (a deploy that ran ahead
+// of it, as the admin status page tolerates a missing 0004): the list then
+// comes without marks, every game unmarked, and only the marks endpoints fail.
+async function listRows(db: D1Database, scope: Scope, params: unknown[]): Promise<GameJoinRow[]> {
+  const run = (marks: boolean) =>
+    db.prepare(listSql(scope, marks)).bind(...params).all<GameJoinRow>().then((r) => r.results);
+  try {
+    return await run(true);
+  } catch (err) {
+    if (!/no such table: preview_marks/.test(String(err))) throw err;
+    return run(false);
+  }
+}
 
 export async function apiGames(
   env: Env,
@@ -192,38 +228,18 @@ export async function apiGames(
     return json({ date, scope, runId: s.runId, pivotReady: false, games: [], note: "waiting for the first California-first sweep" });
   }
   const cut = natlCut(date);
-  const rows =
-    scope === "ca"
-      ? await env.DB
-          .prepare(
-            `SELECT ${GAME_COLS}
-             FROM games g
-             JOIN teams th ON th.school_id = g.home_id
-             JOIN teams ta ON ta.school_id = g.away_id
-             WHERE g.is_ca = 1 AND g.date_local = ?1 AND g.last_seen_run >= ?2 AND g.hidden_at IS NULL
-             ORDER BY (g.avg_score IS NULL) ASC, g.avg_score DESC, g.kickoff_est ASC, g.contest_id ASC`,
-          )
-          .bind(date, s.runId, s.freshRun, s.freshIso)
-          .all<GameJoinRow>()
-      : await env.DB
-          .prepare(
-            `SELECT ${GAME_COLS}
-             FROM games g
-             JOIN teams th ON th.school_id = g.home_id AND th.natl_pool_run >= ?2
-             JOIN teams ta ON ta.school_id = g.away_id AND ta.natl_pool_run >= ?2
-             WHERE g.is_ca = 0 AND g.date_local = ?1 AND g.last_seen_run >= ?2 AND g.hidden_at IS NULL
-             ORDER BY ${NATL_ORDER_SQL}
-             LIMIT ?5`,
-          )
-          .bind(date, s.runId, s.freshRun, s.freshIso, cut)
-          .all<GameJoinRow>();
+  const rows = await listRows(
+    env.DB,
+    scope,
+    scope === "ca" ? [date, s.runId, s.freshRun, s.freshIso] : [date, s.runId, s.freshRun, s.freshIso, cut],
+  );
   return json({
     date,
     scope,
     runId: s.runId,
     pivotReady: true,
     ...(scope === "natl" ? { cut } : {}),
-    games: rows.results.map((r) => ({
+    games: rows.map((r) => ({
       contestId: r.contest_id,
       dateLocal: r.date_local,
       kickoffLocal: r.kickoff_local,
@@ -238,6 +254,8 @@ export async function apiGames(
       status: r.status,
       matchupScore: r.matchup_score,
       avgScore: r.avg_score,
+      // The shared "Preview made" mark (GET and PUT /api/marks).
+      made: r.made === 1,
       home: side(r, "h"),
       away: side(r, "a"),
     })),
@@ -287,6 +305,116 @@ export async function apiDates(
     ca: Object.fromEntries(ca.results.map((r) => [r.date_local, r.n])),
     natl: Object.fromEntries(natl.results.map((r) => [r.date_local, Math.min(r.n, natlCut(r.date_local))])),
   });
+}
+
+// ---------------------------------------------------------------------------
+// "Preview made" marks (spec 2026-10-01): one shared flag per game, which
+// anyone can set or clear (the board has no auth by design; only /admin is
+// keyed). GET lists a date's marked games for the frontend's poll; PUT sets
+// one game's mark to an explicit state, never a toggle, so simultaneous
+// clicks converge on the last write. Nothing else writes preview_marks, and
+// the engine never names it, so marks survive every sweep, patch and
+// finalize.
+
+const NO_STORE = { "cache-control": "no-store" };
+
+// Only a cheap shape check (contest ids are MaxPreps UUIDs; the tests use
+// short ids): the real guard is that the game exists.
+const MARK_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
+
+// A real body is about 70 bytes.
+export const MARK_BODY_MAX = 1024;
+
+// Every mark on a date (games.date_local, the board's list date), checked
+// or cleared. CROSS JOIN pins preview_marks as the outer loop, so a poll
+// reads about one row per mark ever set, never the date's games (thousands
+// nationally on a Friday), whatever plan SQLite would otherwise pick.
+export const MARKS_ON_DATE_SQL = `SELECT m.contest_id, m.made FROM preview_marks m
+  CROSS JOIN games g ON g.contest_id = m.contest_id
+  WHERE g.date_local = ?1
+  ORDER BY m.contest_id`;
+
+// {date, made: [ids], unmade: [ids]}. A game in neither list has never been
+// marked; the poll leaves it as it was (it may have moved to another date
+// since the client listed it).
+export async function apiMarks(env: Env, dateParam: string | null): Promise<Response> {
+  if (dateParam === null || !DATE_RE.test(dateParam)) {
+    return json({ error: "bad date, expected YYYY-MM-DD" }, 400, NO_STORE);
+  }
+  const rows = await env.DB
+    .prepare(MARKS_ON_DATE_SQL)
+    .bind(dateParam)
+    .all<{ contest_id: string; made: number }>();
+  const ids = (made: number) => rows.results.filter((r) => r.made === made).map((r) => r.contest_id);
+  return json({ date: dateParam, made: ids(1), unmade: ids(0) }, 200, NO_STORE);
+}
+
+// One statement: the row is written only when the game exists, and
+// RETURNING reports what was stored (no row back: unknown contest). A
+// repeat of the same state rewrites the same value, so it is idempotent.
+const SET_MARK_SQL = `INSERT INTO preview_marks (contest_id, made, updated_at)
+  SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM games WHERE contest_id = ?1)
+  ON CONFLICT (contest_id) DO UPDATE SET made = excluded.made, updated_at = excluded.updated_at
+  RETURNING contest_id, made, updated_at`;
+
+// The request body as text, or null past max bytes (reading stops there).
+// A declared length over the cap is refused before reading anything.
+async function readCapped(req: Request, max: number): Promise<string | null> {
+  const declared = Number(req.headers.get("content-length") ?? 0);
+  if (!Number.isFinite(declared) || declared > max) return null;
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    bytes.set(c, at);
+    at += c.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+// PUT /api/marks with {"contestId": "...", "made": true | false}. The body
+// must be application/json, which also keeps other sites' pages from
+// writing through a visitor's browser: a cross-origin JSON request needs a
+// CORS preflight this worker never grants.
+export async function apiSetMark(env: Env, req: Request, nowMs: number = Date.now()): Promise<Response> {
+  if (!/^application\/json\s*(;|$)/i.test(req.headers.get("content-type") ?? "")) {
+    return json({ error: "expected content-type application/json" }, 415, NO_STORE);
+  }
+  const text = await readCapped(req, MARK_BODY_MAX);
+  if (text === null) return json({ error: `body over ${MARK_BODY_MAX} bytes` }, 413, NO_STORE);
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return json({ error: "bad JSON" }, 400, NO_STORE);
+  }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return json({ error: 'expected {"contestId": "...", "made": true | false}' }, 400, NO_STORE);
+  }
+  const { contestId, made } = body as { contestId?: unknown; made?: unknown };
+  if (typeof contestId !== "string" || !MARK_ID_RE.test(contestId)) {
+    return json({ error: "bad contestId" }, 400, NO_STORE);
+  }
+  if (typeof made !== "boolean") return json({ error: "made must be true or false" }, 400, NO_STORE);
+  const row = await env.DB
+    .prepare(SET_MARK_SQL)
+    .bind(contestId, made ? 1 : 0, new Date(nowMs).toISOString())
+    .first<{ contest_id: string; made: number; updated_at: string }>();
+  if (!row) return json({ error: "unknown contestId" }, 404, NO_STORE);
+  return json({ contestId: row.contest_id, made: row.made === 1, updatedAt: row.updated_at }, 200, NO_STORE);
 }
 
 export async function apiMeta(env: Env): Promise<Response> {

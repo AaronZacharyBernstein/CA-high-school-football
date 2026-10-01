@@ -35,6 +35,7 @@ import {
 import { copyText } from "./copy";
 import type { Selection } from "./GamePicker";
 import { matchupName } from "./gamePrefill";
+import { MarkBox, MarkErrorToast, MarkKey, marks, useWatchMarks } from "./MarkBox";
 import PromptsPage from "./PromptsPage";
 
 // California-first board (docs/ca-focus-report.md, section F and G Phase 5).
@@ -246,7 +247,11 @@ const GameCard = memo(function GameCard({
           {g.venueCity ?? "?"}, {g.venueState ?? "?"}
           {sections.length > 0 && ` · ${sections.map((s) => shortSection(s as string)).join(" / ")}`}
         </span>
-        <span className="ml-auto flex shrink-0 items-center gap-2">
+        {/* The actions wrap among themselves on the narrowest phones (under
+            about 350 px), never past the card's edge. */}
+        <span className="ml-auto flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
+          {/* A 32 px tall tap area in the line's 24 px. */}
+          <MarkBox id={g.contestId} name={matchupName(g)} className="-my-1 px-1.5 py-2 text-xs" />
           <CopyButton g={g} />
           <PreviewLink g={g} onPreview={onPreview} />
           {g.boxUrl && (
@@ -264,7 +269,9 @@ function RowTeam({ team, prefix, hit }: { team: TeamInfo; prefix?: string; hit: 
   const rank = rankTag(team, "ca");
   return (
     <div className="flex min-w-0 items-center gap-1.5 text-[13px]">
-      <span className="w-12 shrink-0 whitespace-nowrap text-right text-[11px] text-zinc-500 tabular-nums">
+      {/* 42 px: the widest rank tag on the Oct 2-16, 2026 slates measured
+          41 px; the column was 48 px before the Preview made box. */}
+      <span className="w-[42px] shrink-0 whitespace-nowrap text-right text-[11px] text-zinc-500 tabular-nums">
         {rank === "-" ? "" : rank}
       </span>
       <Mascot team={team} />
@@ -286,8 +293,21 @@ const GameRow = memo(function GameRow({
   hitHome: boolean;
   onPreview: (g: Game) => void;
 }) {
+  // The row reaches into the page's left padding (its separator does not),
+  // so the box's tap area can too: content-visibility on .lazy-row clips
+  // painting and taps to the row's own box.
   return (
-    <div className="lazy-row grid grid-cols-[1fr_auto] items-center gap-x-2 gap-y-0.5 border-b border-zinc-800/70 py-1.5">
+    <div className="lazy-row relative -ml-4 grid grid-cols-[auto_1fr_auto] items-center gap-x-2 gap-y-0.5 py-1.5 after:pointer-events-none after:absolute after:bottom-0 after:left-4 after:right-0 after:border-b after:border-zinc-800/70">
+      {/* The "Preview made" box: 14 px, with a tap area that runs the row's
+          full height, from the page's left padding across the empty gap
+          beside it (pr-1 -mr-2 keeps the column 26 px), away from Copy and
+          Preview. The sticky heading above the rows explains it. */}
+      <MarkBox
+        id={g.contestId}
+        name={matchupName(g)}
+        compact
+        className="row-span-2 -my-1.5 -mr-2 self-stretch pl-4 pr-1"
+      />
       <RowTeam team={g.away} hit={hitAway} />
       {/* The kickoff sits beside the score and Copy and Preview share the
           line under it; a third line would make every row taller. The
@@ -568,6 +588,16 @@ export default function App() {
   // Bumped when the page returns to the foreground: counts and "updated"
   // refetch, and the current list if it is stale.
   const [refresh, setRefresh] = useState(0);
+  // The sticky header's height: the compact rows' heading sticks under it.
+  const headerRef = useRef<HTMLElement | null>(null);
+  const [headerH, setHeaderH] = useState(0);
+  useLayoutEffect(() => {
+    const el = headerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setHeaderH(el.offsetHeight));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   const key = `${view.tab}|${view.date}`;
   const resp = data[key];
   const error = errors[key];
@@ -693,10 +723,14 @@ export default function App() {
     inflight.current.add(k);
     setErrors((e) => ({ ...e, [k]: "" }));
     try {
+      // The list's "Preview made" marks rank against the marks store's other
+      // reads and writes by when this request started.
+      const stamp = marks.readStamp();
       const res = await fetch(`/api/games?date=${date}&scope=${tab}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const body = (await res.json()) as GamesResponse;
       fetchedAt.current[k] = Date.now();
+      marks.ingest(body.games ?? [], stamp);
       setData((d) => ({ ...d, [k]: body }));
     } catch (err) {
       setErrors((e) => ({ ...e, [k]: String(err) }));
@@ -778,6 +812,9 @@ export default function App() {
     return () => document.removeEventListener("visibilitychange", onVisible);
   }, []);
 
+  // The shown date's "Preview made" marks stay polled while the board is up.
+  useWatchMarks(view.date, page === "games");
+
   const games = resp?.games ?? null;
   // The list cache, shared with Game Preview's picker and deep link.
   const board = useMemo(() => ({ data, errors, load }), [data, errors, load]);
@@ -828,7 +865,7 @@ export default function App() {
     <div className="min-h-screen bg-zinc-950 text-zinc-100">
       {/* Only the title, tabs and date strip stay pinned; the California
           filters scroll with the list. */}
-      <header className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-950/90 backdrop-blur">
+      <header ref={headerRef} className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-950/90 backdrop-blur">
         <div className={"mx-auto px-4 pt-4 " + (page === "games" ? "max-w-3xl" : "max-w-5xl pb-3")}>
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-3">
@@ -1054,8 +1091,14 @@ export default function App() {
             ))}
             {visible.length > FEATURED && (
               <>
-                <h2 className="mt-2 text-[11px] font-extrabold uppercase tracking-wider text-zinc-500">
+                {/* Sticky under the header, so the key to the rows' bare
+                    boxes stays in view down a Friday's ~400 rows. */}
+                <h2
+                  style={{ top: headerH }}
+                  className="sticky z-[5] -mx-4 mt-2 flex items-baseline justify-between gap-2 bg-zinc-950/90 px-4 py-1.5 text-[11px] font-extrabold uppercase tracking-wider text-zinc-500 backdrop-blur"
+                >
                   Everything else, {visible.length - FEATURED} games
+                  <MarkKey className="font-semibold" />
                 </h2>
                 <div className="flex flex-col">
                   {visible.slice(FEATURED).map((g) => (
@@ -1099,6 +1142,7 @@ export default function App() {
           : "Sorted by the weaker team's rating: a matchup is only as good as its weaker side. "}
         Kickoffs in Pacific time. Data from MaxPreps, private use only.
       </footer>
+      <MarkErrorToast />
     </div>
   );
 }

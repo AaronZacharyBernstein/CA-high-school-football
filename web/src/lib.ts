@@ -34,6 +34,10 @@ export interface Game {
   status: string;
   matchupScore: number | null;
   avgScore: number | null;
+  // The shared "Preview made" mark as of this response (absent from a worker
+  // that predates it). Read marks from the store (marks.ts), never from
+  // here: this copy goes stale with the cached list.
+  made?: boolean;
   home: TeamInfo;
   away: TeamInfo;
 }

@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { addDays, isRealDate, type DatesResponse, type Game, type GamesResponse, type Scope } from "./lib";
-import { SCOPES, gameTimeOf, listKey, longDate, pickerRange, pickerStartDate, searchGames } from "./gamePrefill";
+import { SCOPES, gameTimeOf, listKey, longDate, matchupName, pickerRange, pickerStartDate, searchGames } from "./gamePrefill";
+import { MarkBox, MarkKey, useWatchMarks } from "./MarkBox";
 
 // Game Preview's "Select a game" (spec 2026-09-30): a date's games from both
 // the California and National lists, searchable; choosing one fills the
@@ -30,8 +31,9 @@ const FIELD =
   "min-w-0 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none pointer-coarse:text-base";
 const STEP = "shrink-0 rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-zinc-400 hover:border-zinc-600";
 
-// One game. The list is a single Tab stop (the active row); the arrow keys,
-// Home and End move between rows.
+// One game: its "Preview made" box, then the row that picks it. The list
+// keeps one Tab stop per kind (the active row's box and its row); the arrow
+// keys, Home and End move between rows, or between boxes from a box.
 const Row = memo(function Row({
   g,
   selected,
@@ -46,25 +48,37 @@ const Row = memo(function Row({
   onFocus: (id: string) => void;
 }) {
   return (
-    <button
-      type="button"
-      data-row
-      tabIndex={active ? 0 : -1}
-      onClick={() => onPick(g)}
-      onFocus={() => onFocus(g.contestId)}
-      aria-pressed={selected}
+    <div
       className={
-        "flex w-full flex-col gap-0.5 border-b border-l-2 border-b-zinc-800/60 px-2.5 py-1.5 text-left hover:bg-zinc-900 focus:bg-zinc-900 focus:outline-none " +
+        "flex border-b border-l-2 border-b-zinc-800/60 " +
         (selected ? "border-l-amber-400 bg-amber-400/10" : "border-l-transparent")
       }
     >
-      <span className="w-full truncate text-[13px] font-semibold text-zinc-100">
-        {g.away.name} <span className="font-normal text-zinc-500">{g.neutral ? "vs" : "at"}</span> {g.home.name}
-      </span>
-      <span className="w-full truncate text-[11px] text-zinc-400">
-        {gameTimeOf(g) || "TBA"} · {g.venueCity ?? "?"}, {g.venueState ?? "?"}
-      </span>
-    </button>
+      <MarkBox
+        id={g.contestId}
+        name={matchupName(g)}
+        compact
+        tabIndex={active ? 0 : -1}
+        onFocus={() => onFocus(g.contestId)}
+        className="self-stretch pl-2 pr-1.5"
+      />
+      <button
+        type="button"
+        data-row
+        tabIndex={active ? 0 : -1}
+        onClick={() => onPick(g)}
+        onFocus={() => onFocus(g.contestId)}
+        aria-pressed={selected}
+        className="flex min-w-0 flex-1 flex-col gap-0.5 py-1.5 pl-1 pr-2.5 text-left hover:bg-zinc-900 focus:bg-zinc-900 focus:outline-none"
+      >
+        <span className="w-full truncate text-[13px] font-semibold text-zinc-100">
+          {g.away.name} <span className="font-normal text-zinc-500">{g.neutral ? "vs" : "at"}</span> {g.home.name}
+        </span>
+        <span className="w-full truncate text-[11px] text-zinc-400">
+          {gameTimeOf(g) || "TBA"} · {g.venueCity ?? "?"}, {g.venueState ?? "?"}
+        </span>
+      </button>
+    </div>
   );
 });
 
@@ -150,6 +164,9 @@ export default function GamePicker({
     };
   }, [today]);
 
+  // The listed date's "Preview made" marks stay polled while the page is up.
+  useWatchMarks(ready ? date : null, !hidden);
+
   useEffect(() => {
     if (!ready) return;
     for (const s of SCOPES) {
@@ -183,13 +200,15 @@ export default function GamePicker({
     shown[0]?.contestId;
 
   const onListKey = (e: KeyboardEvent<HTMLDivElement>) => {
-    const rows = [...e.currentTarget.querySelectorAll<HTMLButtonElement>("button[data-row]")];
-    const at = rows.indexOf(document.activeElement as HTMLButtonElement);
+    const from = document.activeElement;
+    const kind = from instanceof HTMLInputElement && from.dataset.mark !== undefined ? "input[data-mark]" : "button[data-row]";
+    const items = [...e.currentTarget.querySelectorAll<HTMLElement>(kind)];
+    const at = items.indexOf(from as HTMLElement);
     if (at < 0) return;
-    const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: rows.length - 1 }[e.key];
+    const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 }[e.key];
     if (to === undefined) return;
     e.preventDefault();
-    rows[Math.max(0, Math.min(rows.length - 1, to))].focus();
+    items[Math.max(0, Math.min(items.length - 1, to))].focus();
   };
 
   // Once per selection from elsewhere, bring its row into the list's view
@@ -272,8 +291,13 @@ export default function GamePicker({
                   </p>
                 ) : l.games.length > 0 ? (
                   <section key={l.scope} aria-label={`${NAMES[l.scope]} games`}>
-                    <h4 className={`sticky top-0 z-[1] border-b border-zinc-800 bg-zinc-950 px-2.5 py-1 ${HEADING}`}>
-                      {NAMES[l.scope]} · {l.games.length}
+                    <h4
+                      className={`sticky top-0 z-[1] flex items-baseline justify-between gap-2 border-b border-zinc-800 bg-zinc-950 px-2.5 py-1 ${HEADING}`}
+                    >
+                      <span>
+                        {NAMES[l.scope]} · {l.games.length}
+                      </span>
+                      <MarkKey className="font-semibold" />
                     </h4>
                     {l.games.map((g) => (
                       <Row

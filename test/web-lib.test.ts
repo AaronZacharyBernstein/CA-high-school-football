@@ -151,6 +151,14 @@ describe("the Instagram copy line", () => {
       gameLine(game("g5", central, carol, { kickoffLocal: "2026-10-30T00:00:00", kickoffEt: "2026-10-30T00:00:00-04:00" })),
     ).toBe("Central (3-1, #8 FL, #22 natl) at Carol City (-, #9 FL), Fri TBA");
   });
+
+  it("never carries the shared Preview made mark", () => {
+    const plain = game("g6", bosco, materDei);
+    const line = gameLine(plain);
+    expect(gameLine({ ...plain, made: true })).toBe(line);
+    expect(gameLine({ ...plain, made: false })).toBe(line);
+    expect(line).not.toMatch(/made|preview/i);
+  });
 });
 
 describe("California filters", () => {

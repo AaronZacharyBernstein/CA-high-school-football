@@ -40,10 +40,12 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 
 | Route | Description |
 |---|---|
-| `GET /` | The site (React SPA served as worker static assets), two top-level tabs: Games (the default) and Prompts (`?page=prompts`, see Prompts below; links without `page` open Games). Games is the board: California and National tabs, a date strip with the active tab's counts, and on the California tab section chips, division and league selects scoped to the chosen section, and a team search. The top 10 California games show as cards, the rest as compact rows (all rendered, off-screen rows lazily painted); national cards add the venue's local kickoff. Each game has a Copy button for an Instagram-ready line and a Preview link that opens the Game Preview prompt filled from it. Tab, date and filters live in the URL (`?tab=natl&date=2026-10-30`, `?date=2026-10-30&section=southern`), always dated once the view changes, so a shared slate keeps its day |
-| `GET /api/games?date=YYYY-MM-DD&scope=ca\|natl` | One list for a date (default today PT, scope `ca`), joined with both teams (list and physical state, section, division, league, guarded rank, rating and record). `ca` sorts by avg_score, `natl` by matchup_score with the day's cut (`cut` in the response). `pivotReady: false` while the serving run predates the California-first engine (read from runs.engine) |
+| `GET /` | The site (React SPA served as worker static assets), two top-level tabs: Games (the default) and Prompts (`?page=prompts`, see Prompts below; links without `page` open Games). Games is the board: California and National tabs, a date strip with the active tab's counts, and on the California tab section chips, division and league selects scoped to the chosen section, and a team search. The top 10 California games show as cards, the rest as compact rows (all rendered, off-screen rows lazily painted); national cards add the venue's local kickoff. Each game has a Copy button for an Instagram-ready line, a Preview link that opens the Game Preview prompt filled from it, and a shared "Preview made" checkbox (see Preview made marks below). Tab, date and filters live in the URL (`?tab=natl&date=2026-10-30`, `?date=2026-10-30&section=southern`), always dated once the view changes, so a shared slate keeps its day |
+| `GET /api/games?date=YYYY-MM-DD&scope=ca\|natl` | One list for a date (default today PT, scope `ca`), joined with both teams (list and physical state, section, division, league, guarded rank, rating and record). `ca` sorts by avg_score, `natl` by matchup_score with the day's cut (`cut` in the response). `pivotReady: false` while the serving run predates the California-first engine (read from runs.engine). Each game carries its `made` flag (Preview made marks) |
 | `GET /api/dates?from=&to=` | Per-date counts for the date strip, one map per list: `{ ca: {...}, natl: {...} }`, the national count capped at the day's cut |
 | `GET /api/meta` | Recent runs |
+| `GET /api/marks?date=YYYY-MM-DD` | The date's Preview made marks for the site's poll: `{ date, made: [contest ids], unmade: [contest ids] }` (unmade: checked once, cleared since; a game never marked is in neither). `cache-control: no-store` |
+| `PUT /api/marks` | Sets one game's Preview made mark to an explicit state, never a toggle: JSON body `{"contestId": "...", "made": true\|false}`, answering `{ contestId, made, updatedAt }`. Open to anyone, like the board. 404 for a contest not in games, 400 for anything but a string id and a boolean `made`, 413 over 1 KB, 415 without `content-type: application/json`, 405 for other methods |
 | `GET /admin/run?key=ADMIN_KEY` | Seed a full run if none is active, then drain one batch (~250 fetches). Hit repeatedly (~10x) for a full manual refresh |
 | `GET /admin/run?key=ADMIN_KEY&mode=patch` | Seed and drain a daily patch: record refresh plus ghost sweep (see Refresh mechanics). Optional `dates=YYYY-MM-DD[,YYYY-MM-DD]` overrides the seed window (every displayed team on those days, neither skip rule), e.g. `dates=<today>` to force a same-day ghost check, or to patch tonight's records before the ET day rolls over |
 | `GET /admin/status?key=ADMIN_KEY` | Latest run, queue counts and the 5 most recent alerts |
@@ -324,8 +326,8 @@ until `state` is `done` (the dev key lives in `.dev.vars`).
 ## Prompts
 
 The Prompts tab (`?page=prompts`) builds ChatGPT image prompts for the
-ca_HSFB graphics. Frontend only: it reads the board's existing API and
-writes nothing; no schema or cron involvement.
+ca_HSFB graphics. It reads the board's existing API; the only thing it
+writes is the shared Preview made mark (below). No cron involvement.
 
 - One file per prompt in `web/src/prompts/` (the file name is its id), with
   its title, reference image, field groups, template and checklist;
@@ -392,9 +394,57 @@ writes nothing; no schema or cron involvement.
   Screenshots go to a temp folder (or the folder given as its first
   argument). Needs Chrome at the default Windows path or `CHROME_PATH`.
 
+## Preview made marks
+
+A shared "Preview made" checkbox on every game (spec 2026-10-01), so
+whoever makes a game's preview graphic can tick it for everyone. No
+attribution: a game is checked or not.
+
+- Storage: `preview_marks` (migration 0005), one row per game keyed by
+  contest id, `made` 1 or 0 (unchecking keeps the row with 0) and
+  `updated_at`. Written only by `PUT /api/marks`, which writes nothing
+  unless the contest is in games (one `INSERT ... SELECT ... WHERE EXISTS
+  ... ON CONFLICT DO UPDATE ... RETURNING`). Sweeps, patches and finalize
+  never read, change or delete it: `src/engine.ts` never names the table,
+  and `test/engine.test.ts` runs a full sweep, a patch that hides a marked
+  game and a second sweep with write-logging triggers on the table (no
+  write) and again with the table renamed away (every item still done).
+  Games rows are never deleted, so a mark always has its game.
+- Deploy order: apply 0005 before deploying code that reads it. If the
+  code runs first, `/api/games` falls back to its lists without marks
+  (every game unchecked) and only the marks endpoints fail; an older
+  worker ignores the table, so a rollback after the migration is safe.
+- The site (`web/src/marks.ts`, one store for the whole page, and
+  `web/src/MarkBox.tsx`): a checkbox on every California card and compact
+  row, every National card, every Game Preview picker row and the selected
+  game in the Game Preview card, all reading one store, so a tick shows
+  everywhere at once. Cards and the selected game show the label; compact
+  rows and picker rows show a 14 px box under a sticky heading key, with
+  the tap area the row's full height (compact rows: from the board's left
+  padding, the screen edge on a phone, across the gap beside the box). Writes are optimistic: the box
+  flips at once, and a failed write (an error, a 404, or no answer in 15
+  s) puts it back and shows a short error. A game has one write in flight
+  at a time; a click meanwhile is sent when it lands, so the server ends
+  on the last click. Each `/api/games` list brings its games' marks; while
+  the page is visible the store polls `GET /api/marks` for each date on
+  screen every 20 s, at once when the page shows again or regains focus
+  (replacing a poll still out), and never while it is hidden. A read that
+  started before a write landed never undoes it.
+- The Copy line and the prompts never include the mark (tested in
+  `test/web-lib.test.ts` and `test/game-preview.test.ts`).
+- `npm run marks-check -- <outDir> <base>` (after `npm --prefix web run
+  build`, with `npx wrangler dev` over the local D1 as `<base>`, default
+  `http://127.0.0.1:8787`) drives two separate headless Chrome sessions at
+  390 px and 1280 px: a check in one shows in the other after a poll and
+  back, a held write flips at once, a failed one reverts with the error,
+  polling stops while hidden, the tap areas are hit-tested, and more (its
+  header lists every check). It writes marks, so it refuses a workers.dev
+  base without `--allow-prod`, and it puts back every mark it touched.
+
 ## Auth
 
-None by choice. The board is readable by anyone who knows the URL; the
+None by choice. The board is readable by anyone who knows the URL, and
+anyone can set or clear a Preview made mark (decided 2026-10-01); the
 admin endpoints are gated by the ADMIN_KEY secret. If site auth is ever
 wanted, Cloudflare Access supports workers.dev hostnames directly
 (Workers & Pages -> hs-slate -> Settings -> Domains & Routes -> Enable

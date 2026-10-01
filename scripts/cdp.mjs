@@ -1,6 +1,6 @@
-// Minimal Chrome DevTools Protocol driver for scripts/ui-check.mjs: launches
-// a headless Chrome and talks CDP over Node's global WebSocket (Node 22+),
-// so no browser package is needed.
+// Minimal Chrome DevTools Protocol driver for scripts/ui-check.mjs and
+// scripts/marks-check.mjs: launches a headless Chrome and talks CDP over
+// Node's global WebSocket (Node 22+), so no browser package is needed.
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

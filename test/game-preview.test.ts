@@ -578,4 +578,14 @@ describe("the Select a game picker", () => {
     expect(searchGames(all, "ELKO ")).toEqual([truckeeAtElko]);
     expect(searchGames(all, "zzz")).toEqual([]);
   });
+
+  it("never fills the shared Preview made mark into the form or the prompt", () => {
+    const values = previewValues(aquinasAtChaminade);
+    for (const made of [true, false]) {
+      expect(previewValues({ ...aquinasAtChaminade, made })).toEqual(values);
+    }
+    const text = fillPrompt(gp, { ...blankValues(gp), ...values }).text;
+    expect(fillPrompt(gp, { ...blankValues(gp), ...previewValues({ ...aquinasAtChaminade, made: true }) }).text).toBe(text);
+    expect(text).not.toMatch(/preview made/i);
+  });
 });

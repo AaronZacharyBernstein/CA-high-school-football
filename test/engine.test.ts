@@ -16,7 +16,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { alertSweep } from "../src/alerts";
-import { SERVING_SQL, apiDates, apiGames, venueTzOf } from "../src/api";
+import { MARKS_ON_DATE_SQL, MARK_BODY_MAX, SERVING_SQL, apiDates, apiGames, venueTzOf } from "../src/api";
 import { LIMITS, PATCH_CANDIDATES_SQL, PATCH_CRON, patchTick, tick, type Env } from "../src/engine";
 import worker from "../src/index";
 import { BUILD_ID_SOURCE_URL, ORIGIN, scheduleUrl } from "../src/scrape";
@@ -2746,6 +2746,109 @@ describe("California-first full run", () => {
     expect(dates).toMatchObject({ runId: 1, pivotReady: false, ca: {}, natl: {} });
   });
 
+  // --- Shared "Preview made" marks survive every run (spec 2026-10-01) -------
+
+  const putMark = (env: Env, contestId: string, made: boolean) =>
+    worker.fetch(
+      new Request("https://hs-slate.test/api/marks", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ contestId, made }),
+      }),
+      env,
+    );
+  const markRows = (db: DatabaseSync) => db.prepare("SELECT * FROM preview_marks ORDER BY contest_id").all();
+  async function drivePatch(env: Env, dates: string[]): Promise<void> {
+    for (let i = 0; i < 20; i++) {
+      const r = await patchTick(env, "admin", dates);
+      if (r.state === "done" || r.state === "failed") return;
+    }
+    throw new Error("patch did not finish in 20 ticks");
+  }
+  // Tru's schedule with g-nv soft-deleted, so the next patch's ghost sweep
+  // hides that marked game.
+  const deadNv = (routes: Record<string, RouteResult>) => {
+    const dead = game("g-nv", ["reno", "NV"], ["tru", "CA"], "2026-08-21T19:00:00");
+    dead[28] = "ContestState is Deleted.";
+    routes[sched("tru", "CA")] = schedPayload({ id: "tru", st: "CA", record: "3-1" }, [dead]);
+  };
+
+  it("a full sweep, a patch that hides a marked game, and another sweep leave every mark untouched", async () => {
+    let routes: Record<string, RouteResult> = {};
+    const { f, env } = world((r) => {
+      routes = r;
+    });
+    await drive(env);
+    // Marks through the real endpoint: two set, one set then cleared, and
+    // one on an old game no run displays any more.
+    for (const [id, made] of [["g-az", true], ["g-natl", true], ["g-nv", true], ["g-nv", false], ["g4", true]] as const) {
+      expect((await putMark(env, id, made)).status).toBe(200);
+    }
+    const before = markRows(f.db);
+    expect(before).toHaveLength(4);
+    // Any write to the table from here on, even rewriting the same values, is logged.
+    f.db.exec(`
+      CREATE TEMP TABLE mark_writes (op TEXT, contest_id TEXT);
+      CREATE TEMP TRIGGER mark_ins AFTER INSERT ON preview_marks BEGIN INSERT INTO mark_writes VALUES ('insert', new.contest_id); END;
+      CREATE TEMP TRIGGER mark_upd AFTER UPDATE ON preview_marks BEGIN INSERT INTO mark_writes VALUES ('update', old.contest_id); END;
+      CREATE TEMP TRIGGER mark_del AFTER DELETE ON preview_marks BEGIN INSERT INTO mark_writes VALUES ('delete', old.contest_id); END;
+    `);
+
+    // A patch over the marked games' date: records, the national refresh,
+    // and the ghost sweep hiding marked g-nv.
+    deadNv(routes);
+    await drivePatch(env, ["2026-08-21"]);
+    expect(run(f.db, 3)!.status).toBe("patch_done");
+    expect((f.db.prepare("SELECT hidden_at FROM games WHERE contest_id='g-nv'").get() as { hidden_at: string | null }).hidden_at).not.toBeNull();
+    // Another full sweep, through its finalize.
+    await drive(env);
+    expect(run(f.db, 4)!.status).toBe("done");
+
+    expect(f.db.prepare("SELECT * FROM mark_writes").all()).toEqual([]);
+    expect(markRows(f.db)).toEqual(before);
+    // And the board still reports them.
+    const marked = (await worker.fetch(new Request("https://hs-slate.test/api/marks?date=2026-08-21"), env).then((r) => r.json())) as { made: string[] };
+    expect(marked.made).toEqual(["g-az", "g-natl"]);
+    const ca = await gamesOf(env, "2026-08-21", "ca");
+    expect(ca.games.map((g) => [g.contestId, (g as unknown as { made: boolean }).made])).toEqual([["g-az", true]]);
+    const natl = await gamesOf(env, "2026-08-21", "natl");
+    expect(natl.games.map((g) => [g.contestId, (g as unknown as { made: boolean }).made])).toEqual([["g-natl", true]]);
+  });
+
+  it("the engine never reads preview_marks: sweeps and patches finish with the table renamed away", async () => {
+    let routes: Record<string, RouteResult> = {};
+    const { f, env } = world((r) => {
+      routes = r;
+    });
+    await drive(env);
+    expect((await putMark(env, "g-az", true)).status).toBe(200);
+    const before = markRows(f.db);
+    // Any statement naming preview_marks now fails ("no such table").
+    f.db.exec("ALTER TABLE preview_marks RENAME TO preview_marks_away");
+    deadNv(routes);
+    await drivePatch(env, ["2026-08-21"]);
+    expect(run(f.db, 3)!.status).toBe("patch_done");
+    await drive(env);
+    expect(run(f.db, 4)!.status).toBe("done");
+    // Every queue item of both runs succeeded (an item that touched the
+    // missing table would have failed into an anomaly, not the run), and
+    // the patch's ghost sweep ran.
+    expect(
+      f.db.prepare("SELECT run_id, status, COUNT(*) AS n FROM scrape_queue WHERE run_id IN (3, 4) AND status <> 'done' GROUP BY run_id, status").all(),
+    ).toEqual([]);
+    expect((f.db.prepare("SELECT hidden_at FROM games WHERE contest_id='g-nv'").get() as { hidden_at: string | null }).hidden_at).not.toBeNull();
+    f.db.exec("ALTER TABLE preview_marks_away RENAME TO preview_marks");
+    expect(markRows(f.db)).toEqual(before);
+  });
+
+  it("no engine module names preview_marks; only the read API does", () => {
+    const srcDir = join(HERE, "..", "src");
+    const naming = readdirSync(srcDir)
+      .filter((file) => readFileSync(join(srcDir, file), "utf8").includes("preview_marks"))
+      .sort();
+    expect(naming).toEqual(["api.ts"]);
+  });
+
   describe("Phase 4 mutation killers", () => {
     const DAY = 24 * 60 * 60 * 1000;
     const listAt = async (env: Env, date: string, scope: string, nowMs?: number) =>
@@ -4085,5 +4188,292 @@ describe("buildId lookups bypass stale CDN edges on the scheduled paths", () => 
     expect(run(f.db, 2)!.status).toBe("patch_done");
     expect(team(f.db, "ng1").record).toBe("1-0");
     expect(team(f.db, "la1").record).toBe("1-0");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Shared "Preview made" marks (spec 2026-10-01): PUT /api/marks sets one
+// game's mark to an explicit state, GET /api/marks lists a date's marked
+// games, and /api/games carries each game's flag. The engine never touches
+// the table (see "leave every mark untouched" above).
+
+describe("preview marks API", () => {
+  const MARKS = "https://hs-slate.test/api/marks";
+  const put = (env: Env, body: unknown, init: RequestInit = {}) =>
+    worker.fetch(
+      new Request(MARKS, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: typeof body === "string" ? body : JSON.stringify(body),
+        ...init,
+      }),
+      env,
+    );
+  const rows = (db: DatabaseSync) => db.prepare("SELECT * FROM preview_marks ORDER BY contest_id").all();
+  const get = async (env: Env, query: string) => {
+    const res = await worker.fetch(new Request(`${MARKS}${query}`), env);
+    return { status: res.status, cache: res.headers.get("cache-control"), body: (await res.json()) as Record<string, unknown> };
+  };
+
+  it("sets a mark true, then false, keeping one row with the latest state", async () => {
+    const f = seedBase();
+    const env = makeEnv(f.db, makeRoutes({}));
+    const on = await put(env, { contestId: "g1", made: true });
+    expect(on.status).toBe(200);
+    expect(on.headers.get("cache-control")).toBe("no-store");
+    expect(await on.json()).toEqual({ contestId: "g1", made: true, updatedAt: FIXED_NOW.toISOString() });
+    expect(rows(f.db)).toEqual([{ contest_id: "g1", made: 1, updated_at: FIXED_NOW.toISOString() }]);
+    const later = new Date(FIXED_NOW.getTime() + 60_000);
+    vi.setSystemTime(later);
+    const off = await put(env, { contestId: "g1", made: false });
+    expect(off.status).toBe(200);
+    expect(await off.json()).toEqual({ contestId: "g1", made: false, updatedAt: later.toISOString() });
+    expect(rows(f.db)).toEqual([{ contest_id: "g1", made: 0, updated_at: later.toISOString() }]);
+  });
+
+  it("is idempotent: the same state twice is one row in that state", async () => {
+    const f = seedBase();
+    const env = makeEnv(f.db, makeRoutes({}));
+    for (let i = 0; i < 2; i++) {
+      const res = await put(env, { contestId: "g2", made: true });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ contestId: "g2", made: true });
+      expect(rows(f.db)).toEqual([{ contest_id: "g2", made: 1, updated_at: FIXED_NOW.toISOString() }]);
+    }
+    for (let i = 0; i < 2; i++) {
+      const res = await put(env, { contestId: "g2", made: false });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ contestId: "g2", made: false });
+      expect(rows(f.db)).toEqual([{ contest_id: "g2", made: 0, updated_at: FIXED_NOW.toISOString() }]);
+    }
+  });
+
+  it("rejects a contest that is not in games, writing nothing", async () => {
+    const f = seedBase();
+    const env = makeEnv(f.db, makeRoutes({}));
+    // gNEW is only ever offered in a payload; ids match exactly (G1 is not g1).
+    for (const contestId of ["00000000-0000-0000-0000-000000000000", "gNEW", "G1"]) {
+      const res = await put(env, { contestId, made: true });
+      expect(res.status, contestId).toBe(404);
+      expect(await res.json()).toEqual({ error: "unknown contestId" });
+    }
+    expect(rows(f.db)).toEqual([]);
+  });
+
+  it("rejects anything but {contestId: string, made: boolean}, writing nothing", async () => {
+    const f = seedBase();
+    const env = makeEnv(f.db, makeRoutes({}));
+    const bad: unknown[] = [
+      { contestId: "g1", made: "true" },
+      { contestId: "g1", made: 1 },
+      { contestId: "g1", made: 0 },
+      { contestId: "g1", made: null },
+      { contestId: "g1", made: [true] },
+      { contestId: "g1" },
+      { made: true },
+      { contestId: 1, made: true },
+      { contestId: "", made: true },
+      { contestId: "g1' OR 1=1 --", made: true },
+      { contestId: "g".repeat(65), made: true },
+      [{ contestId: "g1", made: true }],
+      "null",
+      "true",
+      '"g1"',
+      "{not json",
+      "",
+    ];
+    for (const body of bad) {
+      const res = await put(env, body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(await res.json()).toHaveProperty("error");
+    }
+    expect(rows(f.db)).toEqual([]);
+  });
+
+  it("caps the body: a declared length over the cap, or a longer stream, is refused unread", async () => {
+    const f = seedBase();
+    const env = makeEnv(f.db, makeRoutes({}));
+    // A declared length over the cap is refused without reading a byte, even
+    // when the body itself would be small.
+    let touched = 0;
+    // highWaterMark 0: the stream is pulled only when someone reads it.
+    const unread = new ReadableStream<Uint8Array>(
+      {
+        pull() {
+          touched++;
+          throw new Error("read");
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const declared = await worker.fetch(
+      new Request(MARKS, {
+        method: "PUT",
+        headers: { "content-type": "application/json", "content-length": String(MARK_BODY_MAX + 1) },
+        body: unread,
+        duplex: "half",
+      } as RequestInit),
+      env,
+    );
+    expect(declared.status).toBe(413);
+    expect(touched).toBe(0);
+    // A 64 KB body streamed with no length header.
+    const bytes = new TextEncoder().encode(JSON.stringify({ contestId: "g1", made: true, pad: "x".repeat(65_536) }));
+    let pulls = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(ctl) {
+        const at = pulls++ * 256;
+        if (at >= bytes.length) ctl.close();
+        else ctl.enqueue(bytes.slice(at, at + 256));
+      },
+    });
+    const res = await put(env, "", { body: stream, duplex: "half" } as RequestInit);
+    expect(res.status).toBe(413);
+    // Reading stopped just past the cap (4 chunks of 256 bytes, plus what
+    // the stream pulls ahead), far short of its 257 chunks.
+    expect(pulls).toBeLessThan(12);
+    expect(rows(f.db)).toEqual([]);
+    // Bodies with their true length, as browsers send them, are read: a
+    // plain one, and one exactly at the cap.
+    const plain = JSON.stringify({ contestId: "g2", made: true });
+    const fits = JSON.stringify({ contestId: "g1", made: true, pad: "" });
+    const atCap = fits.slice(0, -2) + "x".repeat(MARK_BODY_MAX - fits.length) + '"}';
+    expect(new TextEncoder().encode(atCap).length).toBe(MARK_BODY_MAX);
+    for (const body of [plain, atCap]) {
+      const res = await put(env, body, {
+        headers: { "content-type": "application/json", "content-length": String(new TextEncoder().encode(body).length) },
+      });
+      expect(res.status).toBe(200);
+    }
+    expect(rows(f.db)).toMatchObject([{ contest_id: "g1", made: 1 }, { contest_id: "g2", made: 1 }]);
+  });
+
+  it("requires a JSON content type, and answers only GET and PUT", async () => {
+    const f = seedBase();
+    const env = makeEnv(f.db, makeRoutes({}));
+    const body = JSON.stringify({ contestId: "g1", made: true });
+    for (const type of [
+      "text/plain",
+      "application/x-www-form-urlencoded",
+      "multipart/form-data; boundary=x",
+      "application/jsonp",
+      "application/json-patch+json",
+      // A CORS-safelisted type with application/json only as a parameter.
+      "text/plain;application/json",
+      "text/plain; x=application/json",
+    ]) {
+      expect((await put(env, body, { headers: { "content-type": type } })).status, type).toBe(415);
+    }
+    expect(rows(f.db)).toEqual([]);
+    expect((await put(env, body, { headers: { "content-type": "application/json; charset=utf-8" } })).status).toBe(200);
+    for (const method of ["POST", "DELETE", "PATCH", "OPTIONS"]) {
+      const res = await worker.fetch(
+        new Request(MARKS, {
+          method,
+          headers: { "content-type": "application/json" },
+          body: method === "OPTIONS" ? undefined : JSON.stringify({ contestId: "g1", made: false }),
+        }),
+        env,
+      );
+      expect(res.status, method).toBe(405);
+      expect(res.headers.get("allow")).toBe("GET, PUT");
+    }
+    expect(rows(f.db)).toMatchObject([{ contest_id: "g1", made: 1 }]);
+  });
+
+  it("lists a date's checked and cleared games for the poll, and only that date's", async () => {
+    const f = seedBase();
+    const env = makeEnv(f.db, makeRoutes({}));
+    expect(await get(env, `?date=${f.d1}`)).toEqual({ status: 200, cache: "no-store", body: { date: f.d1, made: [], unmade: [] } });
+    for (const [id, made] of [["g3", true], ["g1", true], ["g2", true], ["g1", false]] as const) {
+      expect((await put(env, { contestId: id, made })).status).toBe(200);
+    }
+    // Checked and cleared games both report; a never-marked game in neither.
+    expect((await get(env, `?date=${f.d1}`)).body).toEqual({ date: f.d1, made: ["g3"], unmade: ["g1"] });
+    expect((await get(env, `?date=${f.d2}`)).body).toEqual({ date: f.d2, made: ["g2"], unmade: [] });
+    for (const q of ["", "?date=", "?date=2026-8-1", "?date=today"]) {
+      const r = await get(env, q);
+      expect(r.status, q).toBe(400);
+      expect(r.cache).toBe("no-store");
+    }
+  });
+
+  it("the poll query walks the marks, not the date's games", () => {
+    const f = seedBase();
+    const plan = f.db.prepare(`EXPLAIN QUERY PLAN ${MARKS_ON_DATE_SQL}`).all(f.d1) as { detail: string }[];
+    expect(plan[0].detail).toMatch(/^SCAN m\b/);
+    expect(plan[1].detail).toMatch(/^SEARCH g USING (INDEX sqlite_autoindex_games_1|PRIMARY KEY) \(contest_id=\?\)/);
+  });
+
+  it("carries each game's flag in /api/games, and leaves the board's lists and counts as they were", async () => {
+    const f = seedBase();
+    const env = makeEnv(f.db, makeRoutes({}));
+    type List = { games: ({ contestId: string; made: boolean } & Record<string, unknown>)[] };
+    const list = async (scope: string) => (await bodyOf(await apiGames(env, f.d1, scope))) as List;
+    const flags = (r: List) => r.games.map((g) => [g.contestId, g.made]);
+    const strip = (r: List) => ({ ...r, games: r.games.map(({ made: _made, ...g }) => g) });
+    const natlBefore = await list("natl");
+    const caBefore = await list("ca");
+    const datesBefore = await bodyOf(await apiDates(env, f.d2, f.d1));
+    expect(flags(natlBefore)).toEqual([["g1", false]]);
+    expect(flags(caBefore)).toEqual([["g3", false]]);
+
+    for (const [id, made] of [["g1", true], ["g3", true], ["g3", false]] as const) {
+      expect((await put(env, { contestId: id, made })).status).toBe(200);
+    }
+    const natlAfter = await list("natl");
+    const caAfter = await list("ca");
+    expect(flags(natlAfter)).toEqual([["g1", true]]);
+    expect(flags(caAfter)).toEqual([["g3", false]]);
+    // Only the flag differs: same games, order and fields; same counts.
+    expect(strip(natlAfter)).toEqual(strip(natlBefore));
+    expect(strip(caAfter)).toEqual(strip(caBefore));
+    expect(await bodyOf(await apiDates(env, f.d2, f.d1))).toEqual(datesBefore);
+    // Through the worker's routing, as the frontend calls it.
+    const routed = await worker.fetch(new Request(`https://hs-slate.test/api/games?date=${f.d1}&scope=natl`), env);
+    expect(((await routed.json()) as List).games.map((g) => g.made)).toEqual([true]);
+  });
+
+  it("keeps the board up without migration 0005: lists come unmarked, counts unchanged", async () => {
+    const f = seedBase();
+    const env = makeEnv(f.db, makeRoutes({}));
+    expect((await put(env, { contestId: "g1", made: true })).status).toBe(200);
+    const natl = await bodyOf(await apiGames(env, f.d1, "natl"));
+    const ca = await bodyOf(await apiGames(env, f.d1, "ca"));
+    const dates = await bodyOf(await apiDates(env, f.d2, f.d1));
+    f.db.exec("DROP TABLE preview_marks");
+    const unmark = (r: Record<string, unknown>) => ({
+      ...r,
+      games: (r.games as Record<string, unknown>[]).map((g) => ({ ...g, made: false })),
+    });
+    const routed = await worker.fetch(new Request(`https://hs-slate.test/api/games?date=${f.d1}&scope=natl`), env);
+    expect(routed.status).toBe(200);
+    expect(await routed.json()).toEqual(unmark(natl));
+    expect(await bodyOf(await apiGames(env, f.d1, "ca"))).toEqual(unmark(ca));
+    expect(await bodyOf(await apiDates(env, f.d2, f.d1))).toEqual(dates);
+  });
+
+  it("falls back only for a missing marks table: any other error in the marked query still surfaces", async () => {
+    const f = seedBase();
+    const env = makeEnv(f.db, makeRoutes({}));
+    expect((await put(env, { contestId: "g1", made: true })).status).toBe(200);
+    // The marked query alone breaks (the unmarked one would work): it must
+    // fail, never answer with every game unchecked.
+    f.db.exec("ALTER TABLE preview_marks RENAME COLUMN made TO made_away");
+    await expect(apiGames(env, f.d1, "natl")).rejects.toThrow(/no such column: pm.made/);
+    await expect(apiGames(env, f.d1, "ca")).rejects.toThrow(/no such column: pm.made/);
+  });
+
+  it("keeps the admin endpoints behind the key", async () => {
+    const f = seedBase();
+    const env = makeEnv(f.db, makeRoutes({}), "test-key");
+    for (const path of ["/admin/status", "/admin/run", "/admin/run?mode=patch", "/admin/alert-test"]) {
+      expect((await worker.fetch(new Request(`https://hs-slate.test${path}`), env)).status, path).toBe(401);
+      const sep = path.includes("?") ? "&" : "?";
+      expect((await worker.fetch(new Request(`https://hs-slate.test${path}${sep}key=wrong`), env)).status, path).toBe(401);
+    }
+    expect((await worker.fetch(new Request("https://hs-slate.test/admin/status?key=test-key"), env)).status).toBe(200);
+    // No rejected request seeded a run.
+    expect((f.db.prepare("SELECT COUNT(*) AS n FROM runs").get() as { n: number }).n).toBe(1);
   });
 });
