@@ -75,6 +75,9 @@ export function addDays(date: string, days: number): string {
   return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
 }
 
+// A YYYY-MM-DD string naming a real calendar day (URL and date-input guard).
+export const isRealDate = (d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d) && addDays(d, 0) === d;
+
 export function dateParts(date: string): { weekday: string; day: number; month: string } {
   const [y, m, d] = date.split("-").map(Number);
   const wd = new Date(Date.UTC(y, m - 1, d)).getUTCDay();

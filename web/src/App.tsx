@@ -1,4 +1,4 @@
-import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ALL,
   FEATURED,
@@ -10,6 +10,7 @@ import {
   filtersActive,
   gameLine,
   isNiaa,
+  isRealDate,
   isOos,
   kickoffPt,
   localHint,
@@ -32,6 +33,8 @@ import {
   type TeamInfo,
 } from "./lib";
 import { copyText } from "./copy";
+import type { Selection } from "./GamePicker";
+import { matchupName } from "./gamePrefill";
 import PromptsPage from "./PromptsPage";
 
 // California-first board (docs/ca-focus-report.md, section F and G Phase 5).
@@ -96,7 +99,8 @@ function Name({ team, prefix, hit }: { team: TeamInfo; prefix?: string; hit: boo
   return <span className={"truncate font-semibold " + (hit ? "text-amber-300" : "")}>{text}</span>;
 }
 
-function CopyButton({ g }: { g: Game }) {
+// tight: the compact row's narrower padding (its column holds two actions).
+function CopyButton({ g, tight }: { g: Game; tight?: boolean }) {
   const [state, setState] = useState<"idle" | "done" | "failed">("idle");
   const timer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(timer.current), []);
@@ -112,11 +116,32 @@ function CopyButton({ g }: { g: Game }) {
       aria-label={state === "idle" ? "Copy game line" : label}
       onClick={async () => flash((await copyText(gameLine(g))) ? "done" : "failed")}
       className={
-        "rounded px-1.5 py-1 text-xs hover:text-amber-300 " + (state === "failed" ? "text-red-400" : "text-zinc-500")
+        `rounded ${tight ? "px-1" : "px-1.5"} py-1 text-xs hover:text-amber-300 ` +
+        (state === "failed" ? "text-red-400" : "text-zinc-500")
       }
     >
       {label}
     </button>
+  );
+}
+
+// Opens the Game Preview prompt filled from this game. A real link (its
+// deep link), so a new tab or a long press works too; a plain click stays
+// in the page and adds a history entry, so Back returns to the board.
+function PreviewLink({ g, onPreview, tight }: { g: Game; onPreview: (g: Game) => void; tight?: boolean }) {
+  return (
+    <a
+      href={previewHref(g)}
+      aria-label={`Preview ${matchupName(g)}`}
+      onClick={(e) => {
+        if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        e.preventDefault();
+        onPreview(g);
+      }}
+      className={`rounded ${tight ? "px-1" : "px-1.5"} py-1 text-xs text-zinc-500 hover:text-amber-300`}
+    >
+      Preview
+    </a>
   );
 }
 
@@ -182,12 +207,14 @@ const GameCard = memo(function GameCard({
   hitAway,
   hitHome,
   index,
+  onPreview,
 }: {
   g: Game;
   scope: Scope;
   hitAway: boolean;
   hitHome: boolean;
   index?: number;
+  onPreview: (g: Game) => void;
 }) {
   const hint = scope === "natl" ? localHint(g) : null;
   const sections = scope === "ca" ? [...new Set([sectionKey(g.away), sectionKey(g.home)].filter(Boolean))] : [];
@@ -212,13 +239,16 @@ const GameCard = memo(function GameCard({
         <TeamLine team={g.away} scope={scope} hit={hitAway} />
         <TeamLine team={g.home} prefix={g.neutral ? "vs" : "at"} scope={scope} hit={hitHome} />
       </div>
-      <div className="mt-2 flex items-center justify-between gap-2 border-t border-zinc-800/60 pt-2 text-xs text-zinc-500">
-        <span className="truncate">
+      {/* On a narrow card a long venue keeps its line and the actions wrap
+          under it, so the section stays readable. */}
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-zinc-800/60 pt-2 text-xs text-zinc-500">
+        <span className="min-w-0 truncate">
           {g.venueCity ?? "?"}, {g.venueState ?? "?"}
           {sections.length > 0 && ` · ${sections.map((s) => shortSection(s as string)).join(" / ")}`}
         </span>
-        <span className="flex shrink-0 items-center gap-2">
+        <span className="ml-auto flex shrink-0 items-center gap-2">
           <CopyButton g={g} />
+          <PreviewLink g={g} onPreview={onPreview} />
           {g.boxUrl && (
             <a href={g.boxUrl} target="_blank" rel="noreferrer" className="font-medium text-amber-400/90 hover:text-amber-300">
               MaxPreps &#8599;
@@ -245,15 +275,32 @@ function RowTeam({ team, prefix, hit }: { team: TeamInfo; prefix?: string; hit: 
   );
 }
 
-const GameRow = memo(function GameRow({ g, hitAway, hitHome }: { g: Game; hitAway: boolean; hitHome: boolean }) {
+const GameRow = memo(function GameRow({
+  g,
+  hitAway,
+  hitHome,
+  onPreview,
+}: {
+  g: Game;
+  hitAway: boolean;
+  hitHome: boolean;
+  onPreview: (g: Game) => void;
+}) {
   return (
     <div className="lazy-row grid grid-cols-[1fr_auto] items-center gap-x-2 gap-y-0.5 border-b border-zinc-800/70 py-1.5">
       <RowTeam team={g.away} hit={hitAway} />
+      {/* The kickoff sits beside the score and Copy and Preview share the
+          line under it; a third line would make every row taller. The
+          kickoff + score line now sets the column's width, about 7 px wider
+          than before Preview (12 px beside a negative score). */}
       <div className="row-span-2 flex flex-col items-end gap-0.5">
-        <ScoreBadge g={g} scope="ca" />
         <span className="flex items-center gap-1 text-[11px] text-zinc-400">
           {kickoffPt(g).replace(/^\w+ /, "").replace(" PT", "")}
-          <CopyButton g={g} />
+          <ScoreBadge g={g} scope="ca" />
+        </span>
+        <span className="flex items-center">
+          <CopyButton g={g} tight />
+          <PreviewLink g={g} onPreview={onPreview} tight />
         </span>
       </div>
       <RowTeam team={g.home} prefix={g.neutral ? "vs" : "at"} hit={hitHome} />
@@ -400,8 +447,6 @@ interface View {
   q: string;
 }
 
-const isRealDate = (d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d) && addDays(d, 0) === d;
-
 function readView(): View {
   const p = new URLSearchParams(window.location.search);
   const date = p.get("date");
@@ -416,9 +461,37 @@ function readView(): View {
   };
 }
 
+// The Game Preview deep link (spec 2026-09-30):
+// ?page=prompts&prompt=game-preview&date=YYYY-MM-DD&game=<contest id>. Its
+// date is the game's list date, which the board shares (a Preview tap comes
+// from that date's list, and a pick in the picker moves the board there).
+const PREVIEW_PROMPT = "game-preview";
+const CONTEST_ID = /^[0-9a-f-]{8,64}$/i;
+
+const previewHref = (g: Game) =>
+  `?page=prompts&prompt=${PREVIEW_PROMPT}&date=${g.dateLocal}&game=${encodeURIComponent(g.contestId)}`;
+
+function readPreview(): { date: string; game: string } | null {
+  const p = new URLSearchParams(window.location.search);
+  const date = p.get("date") ?? "";
+  const game = p.get("game") ?? "";
+  if (p.get("page") !== "prompts" || p.get("prompt") !== PREVIEW_PROMPT) return null;
+  return isRealDate(date) && CONTEST_ID.test(game) ? { date, game } : null;
+}
+
+// The board part of a query: everything but the page and the Game Preview
+// selection.
+function boardQuery(search: string): string {
+  const p = new URLSearchParams(search);
+  for (const k of ["page", "prompt", "game"]) p.delete(k);
+  return p.toString();
+}
+
 // board: whether the board's view was changed here; until then the URL
-// keeps the board state the link opened with.
-function writeView(v: View, page: Page, board: boolean): void {
+// keeps base, the board state the app opened with (so a bare "/" stays
+// undated, even after a Preview put a date on the Prompts URL). On Prompts,
+// the Game Preview selection rides along; the Games page drops it.
+function viewUrl(v: View, page: Page, board: boolean, preview: Selection | null, base: string): string {
   const p = new URLSearchParams();
   if (page !== "games") p.set("page", page);
   if (board) {
@@ -434,10 +507,21 @@ function writeView(v: View, page: Page, board: boolean): void {
       if (v.q) p.set("q", v.q);
     }
   } else {
-    for (const [k, val] of new URLSearchParams(window.location.search)) if (k !== "page") p.append(k, val);
+    for (const [k, val] of new URLSearchParams(base)) p.append(k, val);
+  }
+  if (page === "prompts" && preview) {
+    p.set("prompt", PREVIEW_PROMPT);
+    p.set("date", preview.date);
+    p.set("game", preview.game);
   }
   const qs = p.toString();
-  window.history.replaceState(null, "", qs ? `?${qs}` : window.location.pathname);
+  return qs ? `?${qs}` : window.location.pathname;
+}
+
+// Rewrites the current history entry, keeping its state (the board's
+// scroll spot saved for Back).
+function writeView(v: View, page: Page, board: boolean, preview: Selection | null, base: string): void {
+  window.history.replaceState(window.history.state, "", viewUrl(v, page, board, preview, base));
 }
 
 function PageTabs({ page, onChange }: { page: Page; onChange: (p: Page) => void }) {
@@ -467,10 +551,15 @@ type Counts = { ca: Record<string, number>; natl: Record<string, number> };
 
 export default function App() {
   const [page, setPage] = useState<Page>(readPage);
-  // Once opened, Prompts stays mounted (hidden under Games) so its Undo and
-  // checklist ticks survive a look at the board.
+  // Once opened, Prompts stays mounted (hidden under Games) so its forms,
+  // Undo and checklist ticks survive a look at the board.
   const [promptsOpened, setPromptsOpened] = useState(page === "prompts");
   const [view, setView] = useState<View>(readView);
+  // The game the Game Preview form was last filled from (see Selection).
+  const [preview, setPreview] = useState<Selection | null>(() => {
+    const r = readPreview();
+    return r ? { ...r, nonce: 1 } : null;
+  });
   const [today, setToday] = useState(todayPt);
   const [data, setData] = useState<Record<string, GamesResponse>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -489,6 +578,8 @@ export default function App() {
   // throttled write cannot take the page down.
   const touched = useRef(false);
   const pageTouched = useRef(false);
+  // The board state the app opened with, kept until the board is touched.
+  const openedWith = useRef(boardQuery(window.location.search));
   const update = useCallback((patch: Partial<View>) => {
     touched.current = true;
     setView((v) => ({ ...v, ...patch }));
@@ -505,13 +596,88 @@ export default function App() {
     if (!touched.current && !pageTouched.current) return;
     const t = window.setTimeout(() => {
       try {
-        writeView(view, page, touched.current);
+        writeView(view, page, touched.current, preview, openedWith.current);
       } catch {
         // Rate limited: the next change writes the URL again.
       }
     }, 250);
     return () => window.clearTimeout(t);
-  }, [view, page]);
+  }, [view, page, preview]);
+
+  // The Games tab's Preview action: Game Preview filled from the game, as a
+  // new history entry (Back returns to the board at the same spot).
+  const latest = useRef({ view, page, preview });
+  latest.current = { view, page, preview };
+  const openPreview = useCallback((g: Game) => {
+    const { view: v, page: from, preview: prev } = latest.current;
+    const next: Selection = { date: g.dateLocal, game: g.contestId, nonce: (prev?.nonce ?? 0) + 1 };
+    try {
+      // This entry first gets the board's current URL (a debounced write may
+      // still be pending) and its scroll spot.
+      window.history.replaceState(
+        { ...window.history.state, scrollY: window.scrollY },
+        "",
+        viewUrl(v, from, touched.current, prev, openedWith.current),
+      );
+      window.history.pushState(null, "", viewUrl(v, "prompts", touched.current, next, openedWith.current));
+    } catch {
+      // Rate limited: the page still opens; the URL catches up on the next write.
+    }
+    pageTouched.current = true;
+    setPreview(next);
+    setPage("prompts");
+    setPromptsOpened(true);
+    window.scrollTo({ top: 0 });
+    // The tapped link is hidden now: keyboard focus goes to the card it filled.
+    requestAnimationFrame(() => document.getElementById("game-preview-title")?.focus({ preventScroll: true }));
+  }, []);
+
+  // A pick in Game Preview's picker: fill from that game, and move the
+  // board to its date so the URL's one date stays true for both pages. The
+  // URL is written at once, not debounced, so a quick Back keeps the pick.
+  const pickGame = useCallback((g: Game) => {
+    const { view: v, preview: prev } = latest.current;
+    const next: Selection = { date: g.dateLocal, game: g.contestId, nonce: (prev?.nonce ?? 0) + 1 };
+    const moved = v.date === g.dateLocal ? v : { ...v, date: g.dateLocal };
+    touched.current = true;
+    try {
+      writeView(moved, "prompts", true, next, openedWith.current);
+    } catch {
+      // Rate limited: the debounced write catches up.
+    }
+    setView(moved);
+    setPreview(next);
+  }, []);
+
+  // Back and Forward: the page, the board and the selection follow the
+  // entry's URL. A selection that is already applied is kept (the form keeps
+  // what was typed); a different one refills the form.
+  const restoreY = useRef<number | null>(null);
+  useEffect(() => {
+    const onPop = (e: PopStateEvent) => {
+      const p = readPage();
+      setPage(p);
+      if (p === "prompts") setPromptsOpened(true);
+      setView(readView());
+      const r = readPreview();
+      if (r) {
+        setPreview((prev) =>
+          prev && prev.date === r.date && prev.game === r.game ? prev : { ...r, nonce: (prev?.nonce ?? 0) + 1 },
+        );
+      }
+      const y = (e.state as { scrollY?: unknown } | null)?.scrollY;
+      restoreY.current = typeof y === "number" ? y : null;
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+  // After the entry's page has rendered, back to where the board was.
+  useLayoutEffect(() => {
+    if (restoreY.current === null) return;
+    const y = restoreY.current;
+    restoreY.current = null;
+    window.scrollTo({ top: y });
+  });
 
   useEffect(() => {
     document.title = page === "prompts" ? "Prompts · hs-slate" : "hs-slate";
@@ -601,7 +767,9 @@ export default function App() {
       if (document.visibilityState !== "visible") return;
       const t = todayPt();
       setToday(t);
-      if (!touched.current && !new URLSearchParams(window.location.search).has("date")) {
+      // An untouched board's own URL state is what it opened with (on Prompts
+      // the address bar carries the preview's date, not the board's).
+      if (!touched.current && !new URLSearchParams(openedWith.current).has("date")) {
         setView((v) => (v.date === t ? v : { ...v, date: t }));
       }
       setRefresh((n) => n + 1);
@@ -611,6 +779,8 @@ export default function App() {
   }, []);
 
   const games = resp?.games ?? null;
+  // The list cache, shared with Game Preview's picker and deep link.
+  const board = useMemo(() => ({ data, errors, load }), [data, errors, load]);
 
   // California filters (pure, in lib.ts). The search runs on a deferred
   // value so typing stays responsive over about 450 rows.
@@ -750,7 +920,15 @@ export default function App() {
 
       {/* The board stays mounted under the Prompts tab, hidden, so switching
           back keeps its lists and filters. */}
-      {promptsOpened && <PromptsPage hidden={page !== "prompts"} />}
+      {promptsOpened && (
+        <PromptsPage
+          hidden={page !== "prompts"}
+          board={board}
+          today={today}
+          selection={preview}
+          onPick={pickGame}
+        />
+      )}
 
       <main className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-4" hidden={page !== "games"}>
         {view.tab === "ca" && ready && total > 0 && (
@@ -871,6 +1049,7 @@ export default function App() {
                 scope="ca"
                 hitAway={nameHit(g.away, query)}
                 hitHome={nameHit(g.home, query)}
+                onPreview={openPreview}
               />
             ))}
             {visible.length > FEATURED && (
@@ -885,6 +1064,7 @@ export default function App() {
                       g={g}
                       hitAway={nameHit(g.away, query)}
                       hitHome={nameHit(g.home, query)}
+                      onPreview={openPreview}
                     />
                   ))}
                 </div>
@@ -899,7 +1079,15 @@ export default function App() {
               Top games{resp?.cut ? `, up to ${resp.cut}` : ""}
             </h2>
             {visible.map((g, i) => (
-              <GameCard key={g.contestId} g={g} scope="natl" hitAway={false} hitHome={false} index={i + 1} />
+              <GameCard
+                key={g.contestId}
+                g={g}
+                scope="natl"
+                hitAway={false}
+                hitHome={false}
+                index={i + 1}
+                onPreview={openPreview}
+              />
             ))}
           </>
         )}
@@ -911,11 +1099,6 @@ export default function App() {
           : "Sorted by the weaker team's rating: a matchup is only as good as its weaker side. "}
         Kickoffs in Pacific time. Data from MaxPreps, private use only.
       </footer>
-      {page === "prompts" && (
-        <footer className="px-4 pb-8 pt-2 text-center text-xs text-zinc-600">
-          Drafts and saved lists stay in this browser, on this device only.
-        </footer>
-      )}
     </div>
   );
 }

@@ -1,16 +1,24 @@
-// Pure helpers behind the Prompts tab: fill a prompt's template, gate Copy
-// on its required fields, and shape the list behind "Fill last week". Each
-// prompt is one file in ./prompts/ (see promptRegistry.ts). No React or DOM
-// here, so the root test suite covers them (test/prompts.test.ts).
+// Pure helpers behind the Prompts tab: fill a prompt's template and gate
+// Copy on its required fields. Each prompt is one file in ./prompts/ (see
+// promptRegistry.ts). No React or DOM here, so the root test suite covers
+// them (test/prompts.test.ts, test/game-preview.test.ts).
 
 export interface FieldDef {
-  // The form, draft and saved-list key.
+  // The form's key for the field.
   key: string;
   // Names the field for screen readers and in the missing list.
   label: string;
+  // The visible label, in a group that shows labels (FieldGroup.labels).
+  short?: string;
   required?: boolean;
   // A whole number (the week): numeric keypad, digits only.
   numeric?: boolean;
+  // A ranking whose "#" the template already prints: every "#" typed is
+  // dropped ("#2" reads 2), and phones get the numeric keypad.
+  rank?: boolean;
+  // What the prompt reads when an optional field is left blank (the
+  // national ranking's "-"). Such a field never drops its line.
+  fallback?: string;
   placeholder?: string;
   // Phone keyboard capitalization: "words" for names, "none" for handles.
   caps?: "words" | "none";
@@ -24,8 +32,13 @@ export interface FieldGroup {
   columns?: 1 | 2 | 3;
   // Shows each input's position (1, 2, ...) in front of it.
   numbered?: boolean;
+  // Shows each field's short label in front of its input.
+  labels?: boolean;
   // Text in front of every input of the group, e.g. the camera emoji.
   prefix?: string;
+  // A button on this group that trades its values, field by field, with
+  // the group titled `with` (Swap teams).
+  swap?: { with: string; label: string };
   fields: FieldDef[];
 }
 
@@ -33,8 +46,14 @@ export interface FieldGroup {
 // of several fields joined (empty ones skipped).
 export type Slot = string | { join: string[]; separator: string };
 
+export interface CheckItem {
+  label: string;
+  // Shown after the label, which then turns bold.
+  detail?: string;
+}
+
 export interface PromptDef {
-  // The file's name without .ts; also keys this prompt's browser storage.
+  // The file's name without .ts.
   id: string;
   title: string;
   // The reference image, served from web/public.
@@ -42,18 +61,19 @@ export interface PromptDef {
   groups: FieldGroup[];
   slots: Record<string, Slot>;
   // Placeholders are {NAME}, a key of slots. A line with a placeholder whose
-  // fields are all optional and all empty is dropped whole, along with one
-  // of the blank lines around it, so no double gap is left behind. Such an
-  // optional placeholder must be the only one on its line (validatePrompt
-  // checks), so a drop never takes a filled value with it.
+  // fields are all optional (without a fallback) and all empty is dropped
+  // whole, along with one of the blank lines around it, so no double gap is
+  // left behind. Such an optional placeholder must be the only one on its
+  // line (validatePrompt checks), so a drop never takes a filled value with
+  // it.
   template: string;
-  // The images to attach, as a checklist beside the actions. The template
-  // lists them too, under the same title.
-  checklist: { title: string; items: string[] };
-  // "Fill last week": the fields a successful Copy saves and a fill loads
-  // back, the whole-number field a fill moves on by one, the button's
-  // label, and how the saved list is named ("Week {WEEK}").
-  carry?: { label: string; keys: string[]; advance?: string; name: string };
+  // The images to attach, as a checklist beside the actions. When
+  // inTemplate is set, the template lists the same labels, one per line,
+  // under "TITLE:" (validatePrompt checks it word for word).
+  checklist: { title: string; items: CheckItem[]; inTemplate: boolean };
+  // "game": the card offers the board's Select a game picker, which fills
+  // the form from a game on the board (web/src/gamePrefill.ts).
+  prefill?: "game";
 }
 
 export type Values = Record<string, string>;
@@ -76,12 +96,6 @@ export interface Filled {
   complete: boolean;
 }
 
-export interface Saved {
-  // The carry fields as the copied prompt used them.
-  values: Values;
-  savedAt: string;
-}
-
 const PLACEHOLDER = /\{([^{}\n]+)\}/g;
 const WHOLE = /^\d{1,3}$/;
 
@@ -91,24 +105,43 @@ export const blankValues = (def: PromptDef): Values => Object.fromEntries(fields
 
 export const isBlank = (values: Values): boolean => Object.values(values).every((v) => v.trim() === "");
 
-// Where a prompt keeps its draft and its saved list in the browser.
-export const storageKey = (def: PromptDef, what: "draft" | "saved") => `hs-slate.prompt.${def.id}.${what}`;
-
 // A field's value as the prompt uses it: trimmed, inner runs of whitespace
-// as one space, a whole number without leading zeros. Empty when blank, or
-// when a numeric field does not hold a whole number.
+// as one space, a ranking without its "#", a whole number without leading
+// zeros. Empty when blank, or when a numeric field does not hold a whole
+// number; a blank field with a fallback reads the fallback.
 export function fieldValue(f: FieldDef, raw: string | undefined): string {
-  const v = (raw ?? "").replace(/\s+/g, " ").trim();
-  if (!f.numeric) return v;
-  return WHOLE.test(v) ? String(Number(v)) : "";
+  let v = raw ?? "";
+  if (f.rank) v = v.replace(/#/g, "");
+  v = v.replace(/\s+/g, " ").trim();
+  if (f.numeric) v = WHOLE.test(v) ? String(Number(v)) : "";
+  return v === "" && f.fallback !== undefined ? f.fallback : v;
+}
+
+// The values after trading two groups' fields, position by position.
+export function swapGroups(def: PromptDef, values: Values, a: string, b: string): Values {
+  const ga = def.groups.find((g) => g.title === a);
+  const gb = def.groups.find((g) => g.title === b);
+  if (!ga || !gb || ga.fields.length !== gb.fields.length) return values;
+  const out = { ...values };
+  ga.fields.forEach((f, i) => {
+    const g = gb.fields[i];
+    out[f.key] = values[g.key] ?? "";
+    out[g.key] = values[f.key] ?? "";
+  });
+  return out;
 }
 
 const slotKeys = (slot: Slot): string[] => (typeof slot === "string" ? [slot] : slot.join);
 
-// A slot none of whose fields is required: its line drops when it is empty.
+// A slot none of whose fields is required or has a fallback: its line drops
+// when it is empty.
 function optionalSlot(def: PromptDef): (slot: Slot) => boolean {
-  const required = new Set(fieldsOf(def).filter((f) => f.required).map((f) => f.key));
-  return (slot) => slotKeys(slot).every((k) => !required.has(k));
+  const kept = new Set(
+    fieldsOf(def)
+      .filter((f) => f.required || f.fallback !== undefined)
+      .map((f) => f.key),
+  );
+  return (slot) => slotKeys(slot).every((k) => !kept.has(k));
 }
 
 function reader(def: PromptDef, values: Values): (key: string) => string {
@@ -208,73 +241,31 @@ export function fillPrompt(def: PromptDef, values: Values): Filled {
   return { text: parts.map((p) => p.text).join(""), parts, missing, complete: missing.length === 0 };
 }
 
-// Fills a one-line text (a label) from the same slots; unfilled
-// placeholders stay as written.
-export function fillText(def: PromptDef, text: string, values: Values): string {
-  const read = reader(def, values);
-  return text.replace(PLACEHOLDER, (whole, name: string) => {
-    const slot = def.slots[name];
-    return (slot !== undefined && slotValue(slot, read)) || whole;
-  });
+// What Copy prompt writes: the whole filled prompt, first line to last,
+// whatever part of it the preview box shows; nothing while a required field
+// is empty.
+export const copyPayload = (filled: Filled): string | null => (filled.complete ? filled.text : null);
+
+// Browser storage the Prompts tab kept until 2026-10-01 (autosaved drafts
+// and the list saved for next week, keyed hs-slate.prompt.<id>.draft and
+// .saved). Nothing is stored any more; the app clears these keys on load so
+// no stale data lingers on a device. Returns the keys it removed.
+export const OLD_STORAGE_PREFIX = "hs-slate.prompt.";
+
+export interface KeyStore {
+  readonly length: number;
+  key(index: number): string | null;
+  removeItem(key: string): void;
 }
 
-// What a successful Copy saves for "Fill last week".
-export function savedFrom(def: PromptDef, values: Values, savedAt: string): Saved | null {
-  if (!def.carry) return null;
-  const read = reader(def, values);
-  return { values: Object.fromEntries(def.carry.keys.map((k) => [k, read(k)])), savedAt };
-}
-
-// The form after "Fill last week": the saved fields, the advance field one
-// higher, and every other field (the photo credit) blank.
-export function fillFromSaved(def: PromptDef, saved: Saved): Values {
-  const out = blankValues(def);
-  if (!def.carry) return out;
-  for (const k of def.carry.keys) out[k] = saved.values[k] ?? "";
-  const adv = def.carry.advance;
-  if (adv) out[adv] = WHOLE.test(out[adv]) ? String(Number(out[adv]) + 1) : "";
-  return out;
-}
-
-const isRecord = (o: unknown): o is Record<string, unknown> => !!o && typeof o === "object" && !Array.isArray(o);
-
-function asObject(raw: string | null): Record<string, unknown> | null {
-  if (!raw) return null;
-  try {
-    const o: unknown = JSON.parse(raw);
-    return isRecord(o) ? o : null;
-  } catch {
-    return null;
+export function forgetOldStorage(store: KeyStore): string[] {
+  const old: string[] = [];
+  for (let i = 0; i < store.length; i++) {
+    const k = store.key(i);
+    if (k !== null && k.startsWith(OLD_STORAGE_PREFIX)) old.push(k);
   }
-}
-
-// The saved list from browser storage, or null when there is none or it is
-// unreadable (a saved list always has a whole-number advance field).
-export function parseSaved(def: PromptDef, raw: string | null): Saved | null {
-  const o = asObject(raw);
-  if (!def.carry || !o || typeof o.savedAt !== "string" || Number.isNaN(Date.parse(o.savedAt))) return null;
-  if (!isRecord(o.values)) return null;
-  const stored = o.values;
-  const values: Values = {};
-  for (const k of def.carry.keys) {
-    const v = stored[k];
-    values[k] = typeof v === "string" ? v : "";
-  }
-  const adv = def.carry.advance;
-  if (adv && !WHOLE.test(values[adv])) return null;
-  return { values, savedAt: o.savedAt };
-}
-
-// The autosaved draft from browser storage: known fields only, strings only.
-export function parseDraft(def: PromptDef, raw: string | null): Values | null {
-  const o = asObject(raw);
-  if (!o) return null;
-  const out = blankValues(def);
-  for (const k of Object.keys(out)) {
-    const v = o[k];
-    if (typeof v === "string") out[k] = v;
-  }
-  return out;
+  for (const k of old) store.removeItem(k);
+  return old;
 }
 
 // Problems with a prompt definition, empty when it is sound. The test suite
@@ -302,14 +293,25 @@ export function validatePrompt(def: PromptDef): string[] {
       if (optional(def.slots[n])) errors.push(`optional placeholder {${n}} shares its line with another placeholder`);
     }
   }
-  if (def.carry) {
-    for (const k of def.carry.keys) if (!keys.includes(k)) errors.push(`carry names unknown field "${k}"`);
-    const adv = def.carry.advance;
-    if (adv && !def.carry.keys.includes(adv)) errors.push(`carry.advance "${adv}" is not a carry key`);
-    if (adv && !fieldsOf(def).find((f) => f.key === adv)?.numeric) errors.push(`carry.advance "${adv}" is not numeric`);
+  for (const f of fieldsOf(def)) {
+    if (f.required && f.fallback !== undefined) errors.push(`field "${f.key}" is required and has a fallback`);
   }
-  const listed = [`${def.checklist.title}:`, ...def.checklist.items.map((item, i) => `${i + 1}. ${item}`)].join("\n");
-  if (!def.template.includes(listed)) errors.push("the template does not list the checklist under its title");
+  const titles = def.groups.map((g) => g.title);
+  for (const t of new Set(titles.filter((t, i) => titles.indexOf(t) !== i))) errors.push(`group "${t}" is defined twice`);
+  for (const g of def.groups) {
+    if (!g.swap) continue;
+    const other = def.groups.find((o) => o.title === g.swap!.with);
+    if (!other || other === g) errors.push(`group "${g.title}" swaps with unknown group "${g.swap.with}"`);
+    else if (other.fields.length !== g.fields.length) {
+      errors.push(`group "${g.title}" swaps with "${other.title}", which has a different number of fields`);
+    }
+  }
+  const labels = def.checklist.items.map((i) => i.label);
+  for (const l of new Set(labels.filter((l, i) => labels.indexOf(l) !== i))) errors.push(`checklist item "${l}" is listed twice`);
+  if (def.checklist.inTemplate) {
+    const listed = [`${def.checklist.title}:`, ...labels].join("\n");
+    if (!def.template.includes(listed)) errors.push("the template does not list the checklist under its title");
+  }
   if (!def.image.src.startsWith("/")) errors.push(`image.src "${def.image.src}" is not a site path`);
   return errors;
 }

@@ -1,5 +1,6 @@
 import {
   Fragment,
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -7,52 +8,32 @@ import {
   useState,
   type CSSProperties,
   type KeyboardEvent,
+  type ReactNode,
 } from "react";
 import { copyText } from "./copy";
+import GamePicker, { type Board, type Selection } from "./GamePicker";
+import { SCOPES, findGame, listKey, matchupName, previewValues } from "./gamePrefill";
 import {
   blankValues,
+  copyPayload,
   fieldsOf,
-  fillFromSaved,
   fillPrompt,
-  fillText,
   isBlank,
   missingSummary,
-  parseDraft,
-  parseSaved,
-  savedFrom,
-  storageKey,
+  swapGroups,
   type FieldDef,
   type FieldGroup,
   type PromptDef,
-  type Saved,
   type Values,
 } from "./promptKit";
 import { PROMPTS } from "./promptRegistry";
+import type { Game } from "./lib";
 
-// The Prompts tab (spec 2026-09-28): a card per prompt file in ./prompts/,
-// each with its reference image, a form, a live preview of the completed
-// prompt and the actions that take it to ChatGPT. The draft and the list
-// behind "Fill last week" stay in this browser (per-device, decided
-// 2026-09-28).
-
-// Browser storage can throw (private mode, blocked site data): every access
-// is guarded, and the card works without it.
-function readStore(key: string): string | null {
-  try {
-    return window.localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function writeStore(key: string, value: string | null): void {
-  try {
-    if (value === null) window.localStorage.removeItem(key);
-    else window.localStorage.setItem(key, value);
-  } catch {
-    // Full or blocked: the form still works, just unsaved.
-  }
-}
+// The Prompts tab (spec 2026-09-28, Game Preview 2026-09-30): a card per
+// prompt file in ./prompts/, each with its reference image, a form, a live
+// preview of the completed prompt and the actions that take it to ChatGPT.
+// Nothing is saved (decided 2026-09-30): every visit starts blank, and the
+// forms live in memory only, so a look at the Games tab keeps them.
 
 type Flash = "idle" | "done" | "failed";
 
@@ -79,8 +60,8 @@ function canCopyImage(): boolean {
   return typeof supports !== "function" || supports("image/png");
 }
 
-// Clipboard images must be PNG: redraw the JPEG on a canvas (same origin,
-// so the canvas stays readable).
+// Clipboard images must be PNG: redraw the reference image on a canvas
+// (same origin, so the canvas stays readable).
 function pngOf(src: string): Promise<Blob> {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -137,6 +118,11 @@ function Field({
           {n}
         </span>
       )}
+      {group.labels && (
+        <span aria-hidden className="w-24 shrink-0 text-xs text-zinc-400">
+          {f.short ?? f.label}
+        </span>
+      )}
       {group.prefix && (
         <span aria-hidden className="shrink-0 text-sm text-zinc-400">
           {group.prefix}
@@ -150,12 +136,12 @@ function Field({
         aria-required={f.required || undefined}
         aria-invalid={invalid || undefined}
         placeholder={f.placeholder}
-        inputMode={f.numeric ? "numeric" : undefined}
+        inputMode={f.numeric || f.rank ? "numeric" : undefined}
         pattern={f.numeric ? "[0-9]*" : undefined}
         maxLength={f.numeric ? 3 : 100}
         autoComplete="off"
         autoCorrect="off"
-        autoCapitalize={f.numeric ? "off" : f.caps}
+        autoCapitalize={f.numeric || f.rank ? "off" : f.caps}
         spellCheck={false}
         enterKeyHint={last ? "done" : "next"}
         onChange={(e) => onEdit(f.key, f.numeric ? e.target.value.replace(/\D/g, "") : e.target.value)}
@@ -168,13 +154,30 @@ function Field({
   );
 }
 
-function PromptCard({ def }: { def: PromptDef }) {
-  const [values, setValues] = useState<Values>(
-    () => parseDraft(def, readStore(storageKey(def, "draft"))) ?? blankValues(def),
-  );
-  const [saved, setSaved] = useState<Saved | null>(() => parseSaved(def, readStore(storageKey(def, "saved"))));
-  // The form before the last Fill or Clear, while no edit has followed.
-  const [undo, setUndo] = useState<{ note: string; values: Values } | null>(null);
+// A form filled from outside the card (a picked game). Applied once per
+// nonce, over whatever the form held.
+export interface Prefill {
+  nonce: number;
+  values: Values;
+  note: string;
+}
+
+function PromptCard({
+  def,
+  hidden,
+  prefill,
+  top,
+}: {
+  def: PromptDef;
+  // The Prompts page is hidden (under Games): nothing has a size then.
+  hidden: boolean;
+  prefill?: Prefill | null;
+  top?: ReactNode;
+}) {
+  const [values, setValues] = useState<Values>(() => blankValues(def));
+  // The last fill or clear, and the form before it while no edit has
+  // followed (Undo). In memory only.
+  const [status, setStatus] = useState<{ note: string; before: Values | null } | null>(null);
   const [ticks, setTicks] = useState<boolean[]>(() => def.checklist.items.map(() => false));
   const [copyState, flashCopy] = useFlash();
   const [imageState, flashImage] = useFlash();
@@ -192,21 +195,43 @@ function PromptCard({ def }: { def: PromptDef }) {
   );
   const lastKey = fieldsOf(def).at(-1)?.key;
 
-  // Autosaved draft (decided 2026-09-28): a reload on this device keeps the
-  // form. A blank form leaves nothing behind.
-  useEffect(() => {
-    writeStore(storageKey(def, "draft"), isBlank(values) ? null : JSON.stringify(values));
-  }, [def, values]);
-
-  // A copy in another tab saves a newer list: pick it up.
-  useEffect(() => {
-    const key = storageKey(def, "saved");
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === key || e.key === null) setSaved(parseSaved(def, readStore(key)));
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
+  const current = useRef(values);
+  current.current = values;
+  // The preview follows the form: after an edit it scrolls (itself, never
+  // the page) to that field's value, after a fill or swap to the first one.
+  // Game Preview's values sit near the end of a ~1,300-line prompt.
+  const box = useRef<HTMLDivElement | null>(null);
+  const reveal = useRef<string | null>(null);
+  const slotsOf = useMemo(() => {
+    const m = new Map<string, string[]>();
+    for (const [name, slot] of Object.entries(def.slots)) {
+      for (const k of typeof slot === "string" ? [slot] : slot.join) m.set(k, [...(m.get(k) ?? []), name]);
+    }
+    return m;
   }, [def]);
+  useEffect(() => {
+    const el = box.current;
+    if (!reveal.current || !el || hidden) return;
+    const want = reveal.current === "*" ? null : (slotsOf.get(reveal.current) ?? []);
+    reveal.current = null;
+    const mark = [...el.querySelectorAll<HTMLElement>("mark")].find(
+      (m) => want === null || want.includes(m.dataset.slot ?? ""),
+    );
+    if (!mark) return;
+    const b = el.getBoundingClientRect();
+    const r = mark.getBoundingClientRect();
+    if (r.top < b.top || r.bottom > b.bottom) el.scrollTop += r.top - b.top - el.clientHeight / 3;
+  }, [filled, hidden, slotsOf]);
+
+  const applied = useRef(0);
+  useEffect(() => {
+    if (!prefill || prefill.nonce === applied.current) return;
+    applied.current = prefill.nonce;
+    const before = current.current;
+    setStatus({ note: prefill.note, before: isBlank(before) ? null : before });
+    reveal.current = "*";
+    setValues({ ...blankValues(def), ...prefill.values });
+  }, [def, prefill]);
 
   // iOS opens the share sheet only straight from the tap, so the file is
   // fetched up front and the button shows once it can be shared.
@@ -229,51 +254,35 @@ function PromptCard({ def }: { def: PromptDef }) {
   }, [phone, def.image.src, def.image.fileName]);
 
   const edit = useCallback((key: string, value: string) => {
-    setUndo(null);
+    setStatus(null);
+    reveal.current = key;
     setValues((v) => ({ ...v, [key]: value }));
   }, []);
 
-  const savedName = saved && def.carry ? fillText(def, def.carry.name, saved.values) : null;
-  // The form still holds the list already copied (the autosaved draft keeps
-  // it): next week has to start from Fill, not from this form.
-  const copiedForm = useMemo(() => {
-    const current = savedFrom(def, values, "");
-    return !!saved && !!current && Object.keys(current.values).every((k) => current.values[k] === saved.values[k]);
-  }, [def, values, saved]);
-
-  const fill = () => {
-    // Storage first: another tab may have saved a newer list.
-    const latest = parseSaved(def, readStore(storageKey(def, "saved"))) ?? saved;
-    if (!latest || !def.carry) return;
-    setSaved(latest);
-    setUndo({ note: `Filled from your ${fillText(def, def.carry.name, latest.values)} list.`, values });
-    setValues(fillFromSaved(def, latest));
-  };
-
   const clear = () => {
-    setUndo({ note: "Cleared the form.", values });
+    setStatus({ note: "Cleared the form.", before: values });
     setValues(blankValues(def));
   };
 
   const revert = () => {
-    if (!undo) return;
-    setValues(undo.values);
-    setUndo(null);
+    if (!status?.before) return;
+    setValues(status.before);
+    setStatus(null);
   };
 
-  // Every successful copy saves the list for next week's fill.
+  const swap = (g: FieldGroup) => {
+    if (!g.swap) return;
+    setStatus(null);
+    reveal.current = "*";
+    setValues((v) => swapGroups(def, v, g.title, g.swap!.with));
+  };
+
+  // Copy writes the whole filled prompt (filled.text), never what the
+  // preview box shows or has scrolled to.
   const copyPrompt = async () => {
-    if (!filled.complete) return;
-    if (!(await copyText(filled.text))) {
-      flashCopy("failed");
-      return;
-    }
-    const s = savedFrom(def, values, new Date().toISOString());
-    if (s) {
-      writeStore(storageKey(def, "saved"), JSON.stringify(s));
-      setSaved(s);
-    }
-    flashCopy("done");
+    const text = copyPayload(filled);
+    if (text === null) return;
+    flashCopy((await copyText(text)) ? "done" : "failed");
   };
 
   const share = async () => {
@@ -311,16 +320,15 @@ function PromptCard({ def }: { def: PromptDef }) {
     else t.blur();
   };
 
-  const savedDay = saved
-    ? new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }).format(new Date(saved.savedAt))
-    : null;
   const copyLabel = copyState === "done" ? "Copied" : copyState === "failed" ? "Copy failed" : "Copy prompt";
   const imageLabel = (idle: string) =>
     imageState === "done" ? "Copied" : imageState === "failed" ? `${idle} failed` : idle;
   const id = (part: string) => `${def.id}-${part}`;
+  // Long checklist items (a label and its detail) get the full width.
+  const detailed = def.checklist.items.some((item) => item.detail);
 
   return (
-    <article aria-labelledby={id("title")} className="rounded-xl border border-zinc-800 bg-zinc-900 p-3 sm:p-4">
+    <article id={id("card")} aria-labelledby={id("title")} className="rounded-xl border border-zinc-800 bg-zinc-900 p-3 sm:p-4">
       <div className="flex gap-3">
         <a
           href={def.image.src}
@@ -336,82 +344,93 @@ function PromptCard({ def }: { def: PromptDef }) {
           />
         </a>
         <div className="flex min-w-0 flex-1 flex-col gap-2">
-          <h2 id={id("title")} className="text-lg font-black leading-tight tracking-tight">
+          <h2 id={id("title")} tabIndex={-1} className="text-lg font-black leading-tight tracking-tight focus:outline-none">
             {def.title}
           </h2>
           <div className="flex flex-wrap items-center gap-2">
-            {def.carry && (
-              <button
-                type="button"
-                onClick={fill}
-                disabled={!saved}
-                className="rounded-lg border border-amber-400/40 bg-amber-400/10 px-3 py-1.5 text-sm font-semibold text-amber-300 hover:border-amber-400/70 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                {def.carry.label}
-              </button>
-            )}
             <button
               type="button"
               onClick={clear}
               disabled={blank}
-              className="rounded-lg px-2 py-1.5 text-sm text-zinc-400 hover:text-zinc-200 disabled:cursor-not-allowed disabled:opacity-40"
+              className="rounded-lg border border-zinc-800 px-3 py-1.5 text-sm text-zinc-400 hover:text-zinc-200 disabled:cursor-not-allowed disabled:opacity-40"
             >
               Clear
             </button>
           </div>
-          <p role="status" className={"text-xs " + (!undo && copiedForm ? "text-amber-200/90" : "text-zinc-400")}>
-            {undo ? (
+          <p role="status" className="text-xs text-zinc-400">
+            {status && (
               <>
-                {undo.note}{" "}
-                <button type="button" onClick={revert} className="font-semibold text-amber-300 underline">
-                  Undo
-                </button>
+                {status.note}
+                {status.before && (
+                  <>
+                    {" "}
+                    <button type="button" onClick={revert} className="font-semibold text-amber-300 underline">
+                      Undo
+                    </button>
+                  </>
+                )}
               </>
-            ) : savedName && copiedForm && def.carry ? (
-              `This is your ${savedName} list, copied ${savedDay} and saved on this device. For next week, start with ${def.carry.label}.`
-            ) : savedName ? (
-              `Saved on this device: your ${savedName} list, copied ${savedDay}.`
-            ) : def.carry ? (
-              "Copy a finished prompt to save its list for next week."
-            ) : null}
+            )}
           </p>
         </div>
       </div>
 
       <div className="mt-4 grid gap-5 md:grid-cols-2 md:gap-6" onKeyDown={onKeyDown}>
         <div className="flex min-w-0 flex-col gap-4">
+          {top}
           {def.groups.map((g) => (
-            <fieldset key={g.title} className="min-w-0">
-              <legend className={HEADING}>
-                {g.title}
-                {g.hint && (
-                  <>
-                    {" "}
-                    <span className="ml-1 font-semibold normal-case tracking-normal text-zinc-400">{g.hint}</span>
-                  </>
-                )}
-              </legend>
-              <div
-                className={`mt-1.5 grid gap-1.5 ${COLUMNS[g.columns ?? 1]}`}
-                style={{ "--rows": Math.ceil(g.fields.length / (g.columns ?? 1)) } as CSSProperties}
-              >
-                {g.fields.map((f, i) => (
-                  <Field
-                    key={f.key}
-                    f={f}
-                    n={i + 1}
-                    group={g}
-                    value={values[f.key] ?? ""}
-                    invalid={invalid.has(f.key)}
-                    last={f.key === lastKey}
-                    onEdit={edit}
-                  />
-                ))}
-              </div>
-            </fieldset>
+            <Fragment key={g.title}>
+              <fieldset className="min-w-0">
+                <legend className={HEADING}>
+                  {g.title}
+                  {g.hint && (
+                    <>
+                      {" "}
+                      <span className="ml-1 font-semibold normal-case tracking-normal text-zinc-400">{g.hint}</span>
+                    </>
+                  )}
+                </legend>
+                <div
+                  className={`mt-1.5 grid gap-1.5 ${COLUMNS[g.columns ?? 1]}`}
+                  style={{ "--rows": Math.ceil(g.fields.length / (g.columns ?? 1)) } as CSSProperties}
+                >
+                  {g.fields.map((f, i) => (
+                    <Field
+                      key={f.key}
+                      f={f}
+                      n={i + 1}
+                      group={g}
+                      value={values[f.key] ?? ""}
+                      invalid={invalid.has(f.key)}
+                      last={f.key === lastKey}
+                      onEdit={edit}
+                    />
+                  ))}
+                </div>
+              </fieldset>
+              {/* Between the two groups it trades (Team 1 and Team 2). */}
+              {g.swap && (
+                <div className="-my-1.5 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => swap(g)}
+                    disabled={blank}
+                    aria-label={g.swap.label}
+                    className="rounded-md border border-zinc-800 px-3 py-1 text-xs font-semibold text-zinc-300 hover:border-zinc-600 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    &#8645; {g.swap.label}
+                  </button>
+                </div>
+              )}
+            </Fragment>
           ))}
 
-          <section aria-label="Actions" className="grid gap-4 rounded-lg border border-zinc-800 bg-zinc-950/50 p-3 sm:grid-cols-2">
+          <section
+            aria-label="Actions"
+            className={
+              "grid gap-4 rounded-lg border border-zinc-800 bg-zinc-950/50 p-3 " + (detailed ? "" : "sm:grid-cols-2")
+            }
+          >
             <div className="flex flex-col gap-2">
               <button
                 type="button"
@@ -443,7 +462,7 @@ function PromptCard({ def }: { def: PromptDef }) {
               <legend className={HEADING}>{def.checklist.title}</legend>
               <ol className="mt-2 flex flex-col gap-1.5">
                 {def.checklist.items.map((item, i) => (
-                  <li key={item}>
+                  <li key={item.label}>
                     <label className="flex items-start gap-2 text-sm">
                       <input
                         type="checkbox"
@@ -452,7 +471,14 @@ function PromptCard({ def }: { def: PromptDef }) {
                         className="mt-0.5 size-4 shrink-0 accent-amber-400"
                       />
                       <span className={ticks[i] ? "text-zinc-500 line-through" : "text-zinc-200"}>
-                        {i + 1}. {item}
+                        {item.detail ? (
+                          <>
+                            <span className="font-semibold">{item.label}</span>{" "}
+                            <span className={ticks[i] ? "" : "text-zinc-400"}>{item.detail}</span>
+                          </>
+                        ) : (
+                          item.label
+                        )}
                       </span>
                     </label>
                   </li>
@@ -466,13 +492,21 @@ function PromptCard({ def }: { def: PromptDef }) {
           <h3 id={id("preview")} className={HEADING}>
             Preview
           </h3>
-          <div className="mt-1.5 whitespace-pre-wrap break-words rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-[13px] leading-relaxed text-zinc-300">
+          {/* A fixed max height: the prompt scrolls inside the box and the
+              page does not grow with it (focusable, so keys scroll it too). */}
+          <div
+            id={id("preview-box")}
+            ref={box}
+            tabIndex={0}
+            className="scroll-box mt-1.5 max-h-[26rem] overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-[13px] leading-relaxed text-zinc-300 focus:border-zinc-600 focus:outline-none md:max-h-[40rem]"
+          >
             {filled.parts.map((p, i) =>
               p.slot === undefined ? (
                 <Fragment key={i}>{p.text}</Fragment>
               ) : (
                 <mark
                   key={i}
+                  data-slot={p.slot}
                   className={p.empty ? "rounded bg-red-950/70 px-0.5 text-red-300" : "bg-transparent text-amber-200"}
                 >
                   {p.text}
@@ -486,14 +520,71 @@ function PromptCard({ def }: { def: PromptDef }) {
   );
 }
 
-// hidden: under the Games tab. The page stays mounted once opened, so Undo
-// and the checklist ticks survive a look at the board.
-export default function PromptsPage({ hidden }: { hidden: boolean }) {
+// hidden: under the Games tab. The page stays mounted once opened, so the
+// forms, Undo and the checklist ticks survive a look at the board.
+// Memoized: the board's renders (every search keystroke) skip this hidden
+// page, whose props do not change with the board.
+export default memo(function PromptsPage({
+  hidden,
+  board,
+  today,
+  selection,
+  onPick,
+}: {
+  hidden: boolean;
+  board: Board;
+  today: string;
+  // The game the Game Preview form was last filled from (App keeps it in
+  // the URL: ?page=prompts&prompt=game-preview&date=...&game=...).
+  selection: Selection | null;
+  onPick: (g: Game) => void;
+}) {
+  const { data, errors, load } = board;
+
+  // The selection's lists (it may come from a link, before the board has
+  // loaded that date).
+  useEffect(() => {
+    if (!selection) return;
+    for (const s of SCOPES) {
+      const k = listKey(s, selection.date);
+      if (!data[k] && !errors[k]) void load(s, selection.date);
+    }
+  }, [selection, data, errors, load]);
+
+  const found = selection ? findGame(data, selection.date, selection.game) : undefined;
+  const settled =
+    !!selection && SCOPES.every((s) => data[listKey(s, selection.date)] || errors[listKey(s, selection.date)]);
+  const failed = !!selection && SCOPES.some((s) => errors[listKey(s, selection.date)]);
+  const prefill = useMemo<Prefill | null>(
+    () =>
+      selection && found
+        ? { nonce: selection.nonce, values: previewValues(found), note: `Filled from ${matchupName(found)}.` }
+        : null,
+    [selection, found],
+  );
+
   return (
     <main className="mx-auto flex max-w-5xl flex-col gap-4 px-4 py-4" hidden={hidden}>
       {PROMPTS.map((def) => (
-        <PromptCard key={def.id} def={def} />
+        <PromptCard
+          key={def.id}
+          def={def}
+          hidden={hidden}
+          prefill={def.prefill === "game" ? prefill : null}
+          top={
+            def.prefill === "game" ? (
+              <GamePicker
+                board={board}
+                today={today}
+                selection={selection}
+                missing={settled && !failed && !found}
+                hidden={hidden}
+                onPick={onPick}
+              />
+            ) : undefined
+          }
+        />
       ))}
     </main>
   );
-}
+});

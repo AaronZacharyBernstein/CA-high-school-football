@@ -75,13 +75,8 @@ The attached images are: the reference photo (image 1), all 10 schools' logos in
 On the bottom right of the middle image in small but legible text, put "📸: {PHOTO CREDIT}"`,
   checklist: {
     title: "IMAGES TO INCLUDE IN THIS ORDER",
-    items: ["Reference photo", "School logos 1-10", "Photo to use in the middle"],
-  },
-  carry: {
-    label: "Fill last week's Top 10",
-    keys: ["week", ...teams.map((t) => t.key), ...watch.map((w) => w.key)],
-    advance: "week",
-    name: "Week {WEEK}",
+    items: [{ label: "1. Reference photo" }, { label: "2. School logos 1-10" }, { label: "3. Photo to use in the middle" }],
+    inTemplate: true,
   },
 };
 

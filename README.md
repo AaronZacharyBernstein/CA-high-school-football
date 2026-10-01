@@ -40,7 +40,7 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 
 | Route | Description |
 |---|---|
-| `GET /` | The site (React SPA served as worker static assets), two top-level tabs: Games (the default) and Prompts (`?page=prompts`, see Prompts below; links without `page` open Games). Games is the board: California and National tabs, a date strip with the active tab's counts, and on the California tab section chips, division and league selects scoped to the chosen section, and a team search. The top 10 California games show as cards, the rest as compact rows (all rendered, off-screen rows lazily painted); national cards add the venue's local kickoff. Each game has a Copy button for an Instagram-ready line. Tab, date and filters live in the URL (`?tab=natl&date=2026-10-30`, `?date=2026-10-30&section=southern`), always dated once the view changes, so a shared slate keeps its day |
+| `GET /` | The site (React SPA served as worker static assets), two top-level tabs: Games (the default) and Prompts (`?page=prompts`, see Prompts below; links without `page` open Games). Games is the board: California and National tabs, a date strip with the active tab's counts, and on the California tab section chips, division and league selects scoped to the chosen section, and a team search. The top 10 California games show as cards, the rest as compact rows (all rendered, off-screen rows lazily painted); national cards add the venue's local kickoff. Each game has a Copy button for an Instagram-ready line and a Preview link that opens the Game Preview prompt filled from it. Tab, date and filters live in the URL (`?tab=natl&date=2026-10-30`, `?date=2026-10-30&section=southern`), always dated once the view changes, so a shared slate keeps its day |
 | `GET /api/games?date=YYYY-MM-DD&scope=ca\|natl` | One list for a date (default today PT, scope `ca`), joined with both teams (list and physical state, section, division, league, guarded rank, rating and record). `ca` sorts by avg_score, `natl` by matchup_score with the day's cut (`cut` in the response). `pivotReady: false` while the serving run predates the California-first engine (read from runs.engine) |
 | `GET /api/dates?from=&to=` | Per-date counts for the date strip, one map per list: `{ ca: {...}, natl: {...} }`, the national count capped at the day's cut |
 | `GET /api/meta` | Recent runs |
@@ -306,31 +306,73 @@ until `state` is `done` (the dev key lives in `.dev.vars`).
 ## Prompts
 
 The Prompts tab (`?page=prompts`) builds ChatGPT image prompts for the
-ca_HSFB graphics. Frontend only: no API, schema or cron involvement.
+ca_HSFB graphics. Frontend only: it reads the board's existing API and
+writes nothing; no schema or cron involvement.
 
 - One file per prompt in `web/src/prompts/` (the file name is its id), with
   its title, reference image, field groups, template and checklist;
   `web/src/promptRegistry.ts` picks every file up, so a new prompt is one
   new file (plus its reference image in `web/public/prompts/`). The
   template's `{NAME}` placeholders map to fields through `slots`; a line
-  whose placeholder reads only optional fields that are all empty is dropped
-  with one adjacent blank line. `test/prompts.test.ts` validates every
-  prompt file.
+  whose placeholder reads only optional fields that are all empty (and have
+  no fallback) is dropped with one adjacent blank line.
+  `test/prompts.test.ts` validates every prompt file.
 - Top 10 California (`top10-california.ts`, reference
   `/prompts/top10-reference.jpg`): week, teams 1-10 and the photo credit
   are required (Copy stays disabled and the missing ones are listed); the
   three teams to watch are optional, joined with ", ", and the whole
   "(Small text...)" line is dropped when all three are empty.
-- Actions: Copy prompt; Download reference image; on phones (coarse
-  pointer) Save/Share image through the Web Share API, on desktops Copy
-  image (the JPEG redrawn as a PNG on a canvas); each hides where the
-  browser lacks support.
-- Per-device storage (decided 2026-09-28), localStorage only: the form
-  autosaves as a draft (`hs-slate.prompt.<id>.draft`), and every
-  successful Copy saves the week, the ten teams and the teams to watch
-  (`hs-slate.prompt.<id>.saved`). "Fill last week's Top 10" loads that
-  list with the week plus one and the photo credit blank (Undo restores the
-  form). Nothing syncs between devices.
+- Game Preview (`game-preview.ts`, reference
+  `/prompts/game-preview-reference.png`): Aaron's master prompt, restored
+  from the blank copy in GamePreviewPrompt.pdf (its text layer had lost
+  every line break) with the words unchanged; `test/game-preview.test.ts`
+  checks it word for word against `fixtures/game-preview-pdf.json`. Three
+  approved edits: "Images 1-5" in FINAL COMMAND, a Team Colors line after
+  Team 2's block, and "-" for the PDF's two long dashes in the team
+  headings. Values go inside the template's brackets
+  (`**Record:** [4-0]`, `#[2]`). Required: both names, records, states and
+  state rankings, the date and the time. National rankings are optional
+  and print `#[-]` when blank. Any "#" typed into a ranking is dropped (the
+  template prints its own).
+- Game Preview prefill (`web/src/gamePrefill.ts`, `GamePicker.tsx`): the
+  card's Select a game lists a date's games from both the California and
+  National lists, with a team search; it opens on today when today has
+  games, else on the next date that has any. The Games tab's Preview action
+  (every card and row) opens
+  `?page=prompts&prompt=game-preview&date=YYYY-MM-DD&game=<contest id>` as
+  a new history entry, so Back returns to the board at the same spot and a
+  refresh fills the form again. Team 1 (LEFT) is the away team, the one the
+  board lists first (also on a neutral site); Team 2 is home; Swap teams
+  flips them. Values are what the board shows: name, record, state rank and
+  national rank (blank where the board shows a dash), State as the full
+  name of the state whose list ranks the team (Truckee, in Nevada's NIAA:
+  Nevada), Game Date ("October 2") and Game Time ("7:00 PM PT") from the
+  Pacific kickoff, the time blank when TBA. Every field stays editable. A
+  pick in the picker also moves the board to the game's date, so the URL's
+  one `date` holds for both pages.
+- Actions: Copy prompt (always the whole prompt, wherever the preview box
+  is scrolled); Download reference image; on phones (coarse pointer)
+  Save/Share image through the Web Share API, on desktops Copy image (the
+  image redrawn as a PNG on a canvas); each hides where the browser lacks
+  support. The preview box has a fixed max height and scrolls inside, so
+  the page does not grow with the prompt.
+- Nothing is saved (decided 2026-09-30): forms start blank on every visit
+  and live in memory only, so switching between Games and Prompts keeps
+  what was typed; Clear, and a prefill that replaces typed values, offer an
+  in-memory Undo. On load the
+  app deletes the `hs-slate.prompt.*` localStorage keys the tab used to
+  keep (the old drafts and the Top 10 week-to-week list, both removed).
+- `npm run ui-check` (after `npm --prefix web run build`) drives headless
+  Chrome at 390 px (touch) and 1280 px against `web/dist`, with `/api` GETs
+  forwarded read-only to the live board and test games found in its data.
+  Its header lists what it checks: storage cleanup, the picker and prefill
+  (against an independent oracle), Swap, "#" stripping, gating, both
+  scrolling preview boxes with Copy from a scrolled box read back from the
+  clipboard, Clear/Undo, the Games round trip, Preview on every California
+  card and row and every National card, Back/Forward/refresh, and deep
+  links. A check whose kind of game the board lacks (off season) is a SKIP.
+  Screenshots go to a temp folder (or the folder given as its first
+  argument). Needs Chrome at the default Windows path or `CHROME_PATH`.
 
 ## Auth
 
