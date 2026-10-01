@@ -469,8 +469,9 @@ if (import.meta.main) {
     "runs-check": () => runsCheck(arg),
     "wait-until": () => waitUntil(arg),
     deploy: async () => {
-      const code = await deploy(rest);
-      if (code !== 0) process.exit(code);
+      // exitCode, not process.exit(): see deploy-logos.mjs (a libuv
+      // assertion on Windows when exiting with a fetch socket closing).
+      process.exitCode = await deploy(rest);
     },
     drive: () => drive(),
     board: () => board(arg),

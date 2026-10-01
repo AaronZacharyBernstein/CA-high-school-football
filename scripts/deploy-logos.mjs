@@ -1110,5 +1110,8 @@ if (import.meta.main) {
     process.exit(1);
   }
   for (const note of cli.notes) console.log(note);
-  process.exit(await deployLogos(cli.argv));
+  // exitCode, not process.exit(): exiting while a fetch's socket is still
+  // closing trips a libuv assertion on Windows (seen 2026-10-01 after
+  // "Nothing new"), and the run then reports exit 127 instead of 0.
+  process.exitCode = await deployLogos(cli.argv);
 }
