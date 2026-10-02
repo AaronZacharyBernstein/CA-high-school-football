@@ -27,6 +27,15 @@
 //   sync-master            abort step 4: branch, revert, push, restore crons
 //
 // Wrangler runs through its JS entry point (no shell), so SQL quoting is exact.
+//
+// Every command returns its exit code (or throws), and the process exits
+// through process.exitCode, never process.exit(): on Windows (Node 24.14),
+// process.exit() moments after fetch traffic trips a libuv assertion
+// (UV_HANDLE_CLOSING in src\win\async.c), and the command then exits 127 in
+// Git Bash (an abort code elsewhere) instead of its own code. Two fetches in
+// a row, or one large answer, crashed every time (a drive's last tick, or
+// one fetch of production's /), so no command may count on getting away
+// with it.
 import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
@@ -42,6 +51,7 @@ const PRE_PIVOT_COMMIT = "5600935";
 const WRANGLER = join(ROOT, "node_modules", "wrangler", "bin", "wrangler.js");
 
 const DRIVE_INTERVAL_MS = 60_000;
+const DRIVE_MIN_WAIT_MS = 5_000;
 const DRIVE_DEADLINE_MS = 30 * 60_000;
 const DRIVE_MAX_ERRORS = 5;
 const LIVE = new Set(["seeding", "active", "patch_seeding", "patch_active"]);
@@ -55,7 +65,7 @@ function adminKey() {
   return key;
 }
 const redact = (s) => (key ? String(s).split(key).join("<key>") : String(s));
-const utc = () => new Date().toISOString().slice(11, 19) + "Z";
+const utc = (ms = Date.now()) => new Date(ms).toISOString().slice(11, 19) + "Z";
 
 async function get(path, { admin = false, timeoutMs = 120_000 } = {}) {
   const url = new URL(path, BASE);
@@ -96,19 +106,38 @@ function d1(sql) {
   return JSON.parse(out.slice(start))[0];
 }
 
+// A command's failure: the command line prints "FAIL: <message>" and exits
+// with code.
+class Fail extends Error {
+  constructor(message, code) {
+    super(message);
+    this.code = code;
+  }
+}
 function fail(msg, code = 1) {
-  console.log(`FAIL: ${msg}`);
-  process.exit(code);
+  throw new Fail(msg, code);
 }
 
-async function status() {
-  const r = await get("/admin/status", { admin: true });
-  console.log(`HTTP ${r.status}`);
-  if (!r.body) fail(`non-JSON body: ${redact(r.text).slice(0, 300)}`);
+// The admin endpoints, the clock and the terminal for status and drive.
+const adminIo = {
+  get: (path, opts) => get(path, opts),
+  now: () => Date.now(),
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  log: (line) => console.log(line),
+};
+
+// Returns the exit code: 0 on HTTP 200 with a JSON body, else 1.
+export async function status(io = adminIo) {
+  const r = await io.get("/admin/status", { admin: true });
+  io.log(`HTTP ${r.status}`);
+  if (!r.body) {
+    io.log(`FAIL: non-JSON body: ${redact(r.text).slice(0, 300)}`);
+    return 1;
+  }
   const alerts = r.body.alerts;
-  console.log(`alerts field: ${Array.isArray(alerts) ? `array(${alerts.length})` : "missing"}`);
-  console.log(JSON.stringify(r.body));
-  if (r.status !== 200) process.exit(1);
+  io.log(`alerts field: ${Array.isArray(alerts) ? `array(${alerts.length})` : "missing"}`);
+  io.log(JSON.stringify(r.body));
+  return r.status === 200 ? 0 : 1;
 }
 
 async function runsCheck(date) {
@@ -263,52 +292,50 @@ export async function deploy(argv = [], io = deployIo) {
   }
 }
 
-// Exit codes: 0 done; 2 failed (circuit breaker or other); 3 unexpected state;
-// 4 repeated request errors; 5 not finalized within 30 minutes; 6 unauthorized.
-async function drive() {
-  const first = Date.now();
+// Returns the exit code: 0 done; 2 failed (circuit breaker or other); 3
+// unexpected state; 4 repeated request errors; 5 not finalized within 30
+// minutes; 6 unauthorized.
+export async function drive(io = adminIo) {
+  const first = io.now();
   let errors = 0;
   for (let n = 1; ; n++) {
-    if (Date.now() - first >= DRIVE_DEADLINE_MS) {
-      console.log(`RESULT: ABORT, not finalized within 30 minutes of the first /admin/run call`);
-      process.exit(5);
+    if (io.now() - first >= DRIVE_DEADLINE_MS) {
+      io.log(`RESULT: ABORT, not finalized within 30 minutes of the first /admin/run call`);
+      return 5;
     }
-    const started = Date.now();
-    let line;
+    const started = io.now();
     try {
-      const r = await get("/admin/run", { admin: true });
+      const r = await io.get("/admin/run", { admin: true });
       if (r.status === 401) {
-        console.log(`${utc()} tick ${n}: HTTP 401 unauthorized`);
-        console.log("RESULT: ABORT, admin key refused");
-        process.exit(6);
+        io.log(`${utc(io.now())} tick ${n}: HTTP 401 unauthorized`);
+        io.log("RESULT: ABORT, admin key refused");
+        return 6;
       }
       if (r.status !== 200 || !r.body) throw new Error(`HTTP ${r.status}: ${redact(r.text).slice(0, 200)}`);
       errors = 0;
       const b = r.body;
-      line = `${utc()} tick ${n}: state=${b.state} run=${b.runId} processed=${b.processed ?? "-"} failed=${b.failed ?? "-"} notFound=${b.notFound ?? "-"} queue=${JSON.stringify(b.queue ?? {})}${b.note ? ` note=${b.note}` : ""}`;
-      console.log(line);
+      io.log(`${utc(io.now())} tick ${n}: state=${b.state} run=${b.runId} processed=${b.processed ?? "-"} failed=${b.failed ?? "-"} notFound=${b.notFound ?? "-"} queue=${JSON.stringify(b.queue ?? {})}${b.note ? ` note=${b.note}` : ""}`);
       if (b.state === "done") {
-        console.log(`RESULT: DONE, run ${b.runId} finalized ${Math.round((Date.now() - first) / 60_000)} min after the first call`);
-        process.exit(0);
+        io.log(`RESULT: DONE, run ${b.runId} finalized ${Math.round((io.now() - first) / 60_000)} min after the first call`);
+        return 0;
       }
       if (b.state === "failed") {
-        console.log(`RESULT: ABORT, run ${b.runId} failed${b.note ? `: ${b.note}` : ""}`);
-        process.exit(2);
+        io.log(`RESULT: ABORT, run ${b.runId} failed${b.note ? `: ${b.note}` : ""}`);
+        return 2;
       }
       if (b.state !== "seeded" && b.state !== "working") {
-        console.log(`RESULT: ABORT, unexpected state ${b.state}`);
-        process.exit(3);
+        io.log(`RESULT: ABORT, unexpected state ${b.state}`);
+        return 3;
       }
     } catch (err) {
       errors++;
-      console.log(`${utc()} tick ${n}: request error ${errors}/${DRIVE_MAX_ERRORS}: ${redact(err?.message ?? err)}`);
+      io.log(`${utc(io.now())} tick ${n}: request error ${errors}/${DRIVE_MAX_ERRORS}: ${redact(err?.message ?? err)}`);
       if (errors >= DRIVE_MAX_ERRORS) {
-        console.log("RESULT: ABORT, repeated request errors");
-        process.exit(4);
+        io.log("RESULT: ABORT, repeated request errors");
+        return 4;
       }
     }
-    const wait = Math.max(started + DRIVE_INTERVAL_MS - Date.now(), 5_000);
-    await new Promise((resolve) => setTimeout(resolve, wait));
+    await io.sleep(Math.max(started + DRIVE_INTERVAL_MS - io.now(), DRIVE_MIN_WAIT_MS));
   }
 }
 
@@ -468,24 +495,23 @@ if (import.meta.main) {
     status: () => status(),
     "runs-check": () => runsCheck(arg),
     "wait-until": () => waitUntil(arg),
-    deploy: async () => {
-      // exitCode, not process.exit(): see deploy-logos.mjs (a libuv
-      // assertion on Windows when exiting with a fetch socket closing).
-      process.exitCode = await deploy(rest);
-    },
+    deploy: () => deploy(rest),
     drive: () => drive(),
     board: () => board(arg),
-    rollback: async () => {
-      const code = await rollback(arg);
-      if (code !== 0) process.exit(code);
-    },
+    rollback: () => rollback(arg),
     "close-orphan": () => closeOrphan(),
     "sync-master": () => syncMaster(),
   };
-  if (!commands[cmd]) fail(`unknown command ${cmd ?? "(none)"}; one of ${Object.keys(commands).join(", ")}`);
+  // The exit code: what the command returned (nothing is 0), a Fail's, or 1
+  // for anything else it threw. Set, not passed to process.exit() (see the
+  // top of this file).
+  let code;
   try {
-    await commands[cmd]();
+    if (!Object.hasOwn(commands, cmd)) fail(`unknown command ${cmd ?? "(none)"}; one of ${Object.keys(commands).join(", ")}`);
+    code = (await commands[cmd]()) ?? 0;
   } catch (err) {
-    fail(redact(err?.stack ?? err));
+    console.log(`FAIL: ${redact(err instanceof Fail ? err.message : (err?.stack ?? err))}`);
+    code = err instanceof Fail ? err.code : 1;
   }
+  process.exitCode = code;
 }

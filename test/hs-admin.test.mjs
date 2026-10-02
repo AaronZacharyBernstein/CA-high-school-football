@@ -1,10 +1,12 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { deploy, deployMessage, rollback, rollbackTarget } from "../scripts/hs-admin.mjs";
+import { deploy, deployMessage, drive, rollback, rollbackTarget, status } from "../scripts/hs-admin.mjs";
 import { liveCommit } from "../scripts/deploy-logos.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -606,7 +608,299 @@ describe("deploy", () => {
   });
 });
 
+describe("status", () => {
+  // GET /admin/status as the fake answers it (an Error is thrown).
+  const fake = (answer) => {
+    const calls = [];
+    const lines = [];
+    return {
+      calls,
+      lines,
+      async get(path, opts) {
+        calls.push({ path, opts });
+        if (answer instanceof Error) throw answer;
+        return { text: JSON.stringify(answer.body), ...answer };
+      },
+      log: (line) => lines.push(line),
+    };
+  };
+
+  it("exits 0 on HTTP 200 with JSON, printing the alerts field and the body", async () => {
+    const body = { alerts: [{ kind: "stale" }], runs: [{ run_id: 80, status: "patch_done" }] };
+    const io = fake({ status: 200, body });
+    expect(await status(io)).toBe(0);
+    expect(io.calls).toEqual([{ path: "/admin/status", opts: { admin: true } }]);
+    expect(io.lines).toEqual(["HTTP 200", "alerts field: array(1)", JSON.stringify(body)]);
+    const before = fake({ status: 200, body: { runs: [] } });
+    expect(await status(before)).toBe(0);
+    expect(before.lines[1]).toBe("alerts field: missing");
+  });
+
+  it("exits 1 on any other status, after printing the body", async () => {
+    for (const code of [401, 500]) {
+      const io = fake({ status: code, body: { error: "unauthorized" } });
+      expect(await status(io), String(code)).toBe(1);
+      expect(io.lines).toEqual([`HTTP ${code}`, "alerts field: missing", '{"error":"unauthorized"}']);
+    }
+  });
+
+  it("exits 1 on a body that is not JSON", async () => {
+    for (const code of [200, 502]) {
+      const io = fake({ status: code, body: null, text: "<html>bad gateway</html>" });
+      expect(await status(io), String(code)).toBe(1);
+      expect(io.lines).toEqual([`HTTP ${code}`, "FAIL: non-JSON body: <html>bad gateway</html>"]);
+    }
+  });
+
+  it("throws when the request fails (the command line prints FAIL and exits 1)", async () => {
+    await expect(status(fake(new TypeError("fetch failed")))).rejects.toThrow("fetch failed");
+  });
+});
+
+describe("drive", () => {
+  // /admin/run answering in order: a body is HTTP 200 JSON, [status, text]
+  // anything else, an Error is thrown. Every call takes callMs on the fake
+  // clock and every sleep what it slept, so no test waits.
+  const T0 = Date.parse("2026-10-02T16:00:00Z");
+  const fake = (answers, { callMs = 3_000 } = {}) => {
+    let clock = T0;
+    const calls = [];
+    const sleeps = [];
+    const lines = [];
+    return {
+      calls,
+      sleeps,
+      lines,
+      now: () => clock,
+      async get(path, opts) {
+        calls.push({ path, opts });
+        clock += callMs;
+        const a = answers[Math.min(calls.length - 1, answers.length - 1)];
+        if (a instanceof Error) throw a;
+        if (Array.isArray(a)) {
+          let body = null;
+          try {
+            body = JSON.parse(a[1]);
+          } catch {}
+          return { status: a[0], body, text: a[1] };
+        }
+        return { status: 200, body: a, text: JSON.stringify(a) };
+      },
+      async sleep(ms) {
+        sleeps.push(ms);
+        clock += ms;
+      },
+      log: (line) => lines.push(line),
+    };
+  };
+  const seeded = { state: "seeded", runId: 81 };
+  const working = { state: "working", runId: 81, processed: 250, failed: 0, notFound: 1, queue: { pending: 900, done: 250 } };
+
+  it("exits 0 once the run is done, calling /admin/run about once a minute", async () => {
+    const io = fake([seeded, working, { ...working, note: "national ranks applied" }, { state: "done", runId: 81 }]);
+    expect(await drive(io)).toBe(0);
+    expect(io.calls).toEqual(Array(4).fill({ path: "/admin/run", opts: { admin: true } }));
+    // A minute from the start of each call, which took 3 s.
+    expect(io.sleeps).toEqual([57_000, 57_000, 57_000]);
+    expect(io.lines).toEqual([
+      "16:00:03Z tick 1: state=seeded run=81 processed=- failed=- notFound=- queue={}",
+      '16:01:03Z tick 2: state=working run=81 processed=250 failed=0 notFound=1 queue={"pending":900,"done":250}',
+      '16:02:03Z tick 3: state=working run=81 processed=250 failed=0 notFound=1 queue={"pending":900,"done":250} note=national ranks applied',
+      "16:03:03Z tick 4: state=done run=81 processed=- failed=- notFound=- queue={}",
+      "RESULT: DONE, run 81 finalized 3 min after the first call",
+    ]);
+  });
+
+  it("exits 2 when the run fails, and 3 on any other state", async () => {
+    const failed = fake([working, { state: "failed", runId: 81, note: "circuit breaker: 40% of items failed" }]);
+    expect(await drive(failed)).toBe(2);
+    expect(failed.lines.at(-1)).toBe("RESULT: ABORT, run 81 failed: circuit breaker: 40% of items failed");
+    const bare = fake([{ state: "failed", runId: 81 }]);
+    expect(await drive(bare)).toBe(2);
+    expect(bare.lines.at(-1)).toBe("RESULT: ABORT, run 81 failed");
+    for (const state of ["idle", "patch_active", undefined]) {
+      const io = fake([seeded, { state, runId: null, note: "recent run exists; not reseeding" }]);
+      expect(await drive(io), String(state)).toBe(3);
+      expect(io.lines.at(-1)).toBe(`RESULT: ABORT, unexpected state ${state}`);
+      expect(io.calls).toHaveLength(2);
+    }
+  });
+
+  it("exits 6 at once when the admin key is refused, without calling again", async () => {
+    const io = fake([working, [401, '{"error":"unauthorized"}'], working]);
+    expect(await drive(io)).toBe(6);
+    expect(io.calls).toHaveLength(2);
+    expect(io.lines.slice(1)).toEqual(["16:01:03Z tick 2: HTTP 401 unauthorized", "RESULT: ABORT, admin key refused"]);
+  });
+
+  it("exits 4 after 5 request errors in a row, and an answer in between resets the count", async () => {
+    const errors = [new TypeError("fetch failed"), [500, '{"error":"boom"}'], [502, "<html>bad gateway</html>"], new Error("The operation was aborted due to timeout"), [200, "not json"]];
+    const io = fake(errors);
+    expect(await drive(io)).toBe(4);
+    expect(io.calls).toHaveLength(5);
+    expect(io.sleeps).toHaveLength(4);
+    expect(io.lines).toEqual([
+      "16:00:03Z tick 1: request error 1/5: fetch failed",
+      '16:01:03Z tick 2: request error 2/5: HTTP 500: {"error":"boom"}',
+      "16:02:03Z tick 3: request error 3/5: HTTP 502: <html>bad gateway</html>",
+      "16:03:03Z tick 4: request error 4/5: The operation was aborted due to timeout",
+      "16:04:03Z tick 5: request error 5/5: HTTP 200: not json",
+      "RESULT: ABORT, repeated request errors",
+    ]);
+    const recovered = fake([...errors.slice(0, 4), working, ...errors.slice(0, 4), { state: "done", runId: 81 }]);
+    expect(await drive(recovered)).toBe(0);
+    expect(recovered.calls).toHaveLength(10);
+    expect(recovered.lines.filter((l) => l.includes("request error 4/5"))).toHaveLength(2);
+  });
+
+  it("exits 5 when 30 minutes pass without a final state, before calling again", async () => {
+    const io = fake([seeded, working]);
+    expect(await drive(io)).toBe(5);
+    // Calls at minutes 0..29; the 31st would start 30 minutes after the first.
+    expect(io.calls).toHaveLength(30);
+    expect(io.lines.at(-1)).toBe("RESULT: ABORT, not finalized within 30 minutes of the first /admin/run call");
+  });
+
+  it("waits a minute from the start of each call, but at least 5 s after a slow one", async () => {
+    const quick = fake([working, { state: "done", runId: 81 }], { callMs: 0 });
+    expect(await drive(quick)).toBe(0);
+    expect(quick.sleeps).toEqual([60_000]);
+    const slow = fake([working, working, { state: "done", runId: 81 }], { callMs: 70_000 });
+    expect(await drive(slow)).toBe(0);
+    expect(slow.sleeps).toEqual([5_000, 5_000]);
+  });
+});
+
 describe("as a command", () => {
+  it("never calls process.exit(), which can abort the process after a fetch on Windows", () => {
+    // Whole-line comments may name it; code may not.
+    const code = readFileSync(join(ROOT, "scripts", "hs-admin.mjs"), "utf8").replace(/^\s*\/\/.*$/gm, "");
+    expect(code).not.toMatch(/process\.exit\s*\(/);
+    expect(code.match(/process\.exitCode =/g)).toHaveLength(1);
+  });
+
+  it("exits with each command's own code after real compressed fetches", { timeout: 60_000 }, async () => {
+    // A copy of the script whose fetch reaches a local server instead of
+    // production (a preload swaps the origin), with drive's minute between
+    // calls and 5 s floor cut to 10 ms. The server compresses every answer,
+    // as Cloudflare does. On Windows (Node 24.14), process.exit() after two
+    // such fetches failed libuv's UV_HANDLE_CLOSING assertion, so a drive
+    // that finished "done" exited 127 in Git Bash (3221226505 here).
+    const KEY = "test-admin-key-5f0c";
+    const ORIGIN = "https://hs-slate.aaronbernstein2005.workers.dev";
+    let answers = [];
+    const requests = [];
+    const server = createServer((req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      requests.push(`${url.pathname} key=${url.searchParams.get("key") === KEY ? "ok" : url.searchParams.get("key")}`);
+      const [code, body] = answers.shift() ?? [500, { error: "no answer left" }];
+      if (code === "hang up") return req.socket.destroy();
+      // A string body is the request's own URL in HTML, admin key and all.
+      const text = typeof body === "string" ? `<html>${body} ${req.url}</html>` : JSON.stringify(body);
+      const gz = gzipSync(text);
+      res.writeHead(code, { "content-type": typeof body === "string" ? "text/html" : "application/json", "content-encoding": "gzip", "content-length": gz.length });
+      res.end(gz);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const dir = mkdtempSync(join(tmpdir(), "hs-admin-exit-"));
+    try {
+      const source = readFileSync(join(ROOT, "scripts", "hs-admin.mjs"), "utf8");
+      const fast = source.replace("const DRIVE_INTERVAL_MS = 60_000;", "const DRIVE_INTERVAL_MS = 10;").replace("const DRIVE_MIN_WAIT_MS = 5_000;", "const DRIVE_MIN_WAIT_MS = 10;");
+      expect(fast).toContain("const DRIVE_INTERVAL_MS = 10;");
+      expect(fast).toContain("const DRIVE_MIN_WAIT_MS = 10;");
+      mkdirSync(join(dir, "scripts"));
+      writeFileSync(join(dir, "scripts", "hs-admin.mjs"), fast);
+      writeFileSync(join(dir, "ADMIN_KEY.txt"), `${KEY}\n`);
+      const local = `http://127.0.0.1:${server.address().port}`;
+      // Anything the swap misses fails instead of reaching production.
+      writeFileSync(
+        join(dir, "preload.mjs"),
+        `const realFetch = globalThis.fetch;\n` +
+          `globalThis.fetch = (url, init) => {\n` +
+          `  const target = String(url).replace(${JSON.stringify(ORIGIN)}, ${JSON.stringify(local)});\n` +
+          `  if (!target.startsWith(${JSON.stringify(`${local}/`)})) return Promise.reject(new Error("not the test server: " + target));\n` +
+          `  return realFetch(target, init);\n` +
+          `};\n`,
+      );
+      // wrangler: notes its arguments and answers d1 with two live runs.
+      const record = join(dir, "wrangler.txt");
+      const twoLive = [{ results: [{ run_id: 81, status: "active", engine: "ca-first" }, { run_id: 82, status: "seeding", engine: "ca-first" }], success: true }];
+      mkdirSync(join(dir, "node_modules", "wrangler", "bin"), { recursive: true });
+      writeFileSync(join(dir, "node_modules", "wrangler", "package.json"), '{ "name": "wrangler", "type": "commonjs" }\n');
+      writeFileSync(
+        join(dir, "node_modules", "wrangler", "bin", "wrangler.js"),
+        `require("node:fs").appendFileSync(${JSON.stringify(record)}, JSON.stringify(process.argv.slice(2)) + "\\n");\nconsole.log(${JSON.stringify(JSON.stringify(twoLive))});\n`,
+      );
+      // Asynchronous, so this process's server can answer.
+      const run = (args, queued) =>
+        new Promise((resolve, reject) => {
+          answers = [...queued];
+          requests.length = 0;
+          const child = spawn(process.execPath, ["--import", pathToFileURL(join(dir, "preload.mjs")).href, join(dir, "scripts", "hs-admin.mjs"), ...args], { cwd: dir });
+          let out = "";
+          let err = "";
+          child.stdout.on("data", (d) => (out += d));
+          child.stderr.on("data", (d) => (err += d));
+          child.on("error", reject);
+          child.on("close", (code, signal) => resolve({ code, signal, out, err, lines: out.trim().split(/\r?\n/) }));
+        });
+      const working = [200, { state: "working", runId: 81, processed: 250, failed: 0, notFound: 0, queue: { pending: 10 } }];
+
+      for (const [name, last, code, result] of [
+        ["done", [200, { state: "done", runId: 81 }], 0, "RESULT: DONE, run 81 finalized 0 min after the first call"],
+        ["failed", [200, { state: "failed", runId: 81, note: "circuit breaker" }], 2, "RESULT: ABORT, run 81 failed: circuit breaker"],
+        ["idle", [200, { state: "idle", runId: null }], 3, "RESULT: ABORT, unexpected state idle"],
+        ["401", [401, { error: "unauthorized" }], 6, "RESULT: ABORT, admin key refused"],
+      ]) {
+        const r = await run(["drive"], [working, working, last]);
+        expect({ code: r.code, signal: r.signal, err: r.err }, `drive ${name}: ${r.out}`).toEqual({ code, signal: null, err: "" });
+        expect(r.lines.at(-1)).toBe(result);
+        expect(requests).toEqual(Array(3).fill("/admin/run key=ok"));
+      }
+      const errors = await run(["drive"], Array(5).fill([500, { error: "boom" }]));
+      expect({ code: errors.code, err: errors.err }, errors.out).toEqual({ code: 4, err: "" });
+      expect(errors.lines.at(-1)).toBe("RESULT: ABORT, repeated request errors");
+
+      const ok = await run(["status"], [[200, { alerts: [], runs: [] }]]);
+      expect({ code: ok.code, err: ok.err }, ok.out).toEqual({ code: 0, err: "" });
+      expect(ok.lines).toEqual(["HTTP 200", "alerts field: array(0)", '{"alerts":[],"runs":[]}']);
+      const down = await run(["status"], [[500, { error: "boom" }]]);
+      expect({ code: down.code, err: down.err }, down.out).toEqual({ code: 1, err: "" });
+      // A page that echoes the URL never prints the admin key.
+      const page = await run(["status"], [[502, "bad gateway"]]);
+      expect({ code: page.code, err: page.err }, page.out).toEqual({ code: 1, err: "" });
+      expect(page.lines.at(-1)).toBe("FAIL: non-JSON body: <html>bad gateway /admin/status?key=<key></html>");
+      expect(page.out).not.toContain(KEY);
+      expect(requests).toEqual(["/admin/status key=ok"]);
+
+      // A command's own failure, through the same exit.
+      const rc = await run(["runs-check", "2026-10-01"], [[200, { runs: [{ run_id: 81, status: "patch_active", started_at: "2026-10-01T14:00:03Z" }] }]]);
+      expect({ code: rc.code, err: rc.err }, rc.out).toEqual({ code: 1, err: "" });
+      expect(rc.lines.at(-1)).toBe("FAIL: no full run started 2026-10-01 03:00-05:00 UTC finished done (found: none); live run(s): 81 patch_active");
+      // A failure's own code: close-orphan leaves two live runs alone, exit 3.
+      const orphans = await run(["close-orphan"], []);
+      expect({ code: orphans.code, err: orphans.err }, orphans.out).toEqual({ code: 3, err: "" });
+      expect(orphans.lines.at(-1)).toBe("FAIL: expected exactly one seeding or active ca-first run; left untouched for Aaron");
+      const d1Calls = readFileSync(record, "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l));
+      expect(d1Calls).toHaveLength(1);
+      expect(d1Calls[0].at(-1)).toMatch(/^SELECT /);
+      // Anything else thrown exits 1, here a connection the server dropped.
+      const dropped = await run(["status"], [["hang up"]]);
+      expect({ code: dropped.code, err: dropped.err }, dropped.out).toEqual({ code: 1, err: "" });
+      expect(dropped.lines[0]).toBe("FAIL: TypeError: fetch failed");
+      // Only the commands themselves, not names every object has.
+      for (const name of ["toString", "constructor"]) {
+        const unknown = await run([name], []);
+        expect({ code: unknown.code, err: unknown.err }, unknown.out).toEqual({ code: 1, err: "" });
+        expect(unknown.lines).toEqual([`FAIL: unknown command ${name}; one of status, runs-check, wait-until, deploy, drive, board, rollback, close-orphan, sync-master`]);
+      }
+    } finally {
+      server.closeAllConnections();
+      server.close();
+      rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
   it("runs through a junction or symlinked path, and never when imported", { timeout: 30_000 }, () => {
     // Node real-paths the main module but not process.argv[1], so a check
     // that compares the two runs nothing from such a path, and exits 0.
