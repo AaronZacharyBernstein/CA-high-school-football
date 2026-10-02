@@ -36,11 +36,9 @@ import { launch, sleep } from "./cdp.mjs";
 const args = process.argv.slice(2).filter((a) => !a.startsWith("--"));
 const OUT = resolve(args[0] ?? mkdtempSync(join(tmpdir(), "hs-slate-marks-check-")));
 const BASE = (args[1] ?? "http://127.0.0.1:8787").replace(/\/$/, "");
-if (/workers\.dev/.test(BASE) && !process.argv.includes("--allow-prod")) {
-  console.error(`refusing to write marks on ${BASE} (production) without --allow-prod`);
-  process.exit(2);
-}
-mkdirSync(OUT, { recursive: true });
+const refused = /workers\.dev/.test(BASE) && !process.argv.includes("--allow-prod");
+if (refused) console.error(`refusing to write marks on ${BASE} (production) without --allow-prod`);
+else mkdirSync(OUT, { recursive: true });
 
 const POLL_MS = 20000;
 const getJson = async (path) => {
@@ -61,22 +59,9 @@ const addDays = (d, n) => {
   const [y, m, day] = d.split("-").map(Number);
   return new Date(Date.UTC(y, m - 1, day + n)).toISOString().slice(0, 10);
 };
-const counts = await getJson(`/api/dates?from=${today}&to=${addDays(today, 14)}`);
-const DATE = Object.entries(counts.ca ?? {}).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
-if (!DATE || counts.ca[DATE] < 12) {
-  console.error(`no date with 12+ California games between ${today} and ${addDays(today, 14)}`);
-  process.exit(2);
-}
-// Another date for the picker, with games if any.
-const OTHER = Object.keys(counts.ca ?? {}).filter((d) => d !== DATE && counts.ca[d] > 0).sort()[0] ?? addDays(DATE, 1);
-const ca = (await getJson(`/api/games?date=${DATE}&scope=ca`)).games;
-const natl = (await getJson(`/api/games?date=${DATE}&scope=natl`)).games;
-const CARD = ca[0];
-const ROW = ca[12];
-const PICK = ca[3];
-const PICK2 = ca[5];
-const touched = [CARD, ROW, PICK, PICK2];
-const initial = await madeOn(DATE);
+// The date and the games the checks use, and the marks they started with;
+// main() sets them before any check runs.
+let DATE, OTHER, ca, natl, CARD, ROW, PICK, PICK2, touched, initial;
 const name = (g) => `${g.away.name} ${g.neutral ? "vs" : "at"} ${g.home.name}`;
 
 const results = [];
@@ -85,10 +70,22 @@ const check = (n, ok, detail) => {
   console.log(`${ok ? "PASS" : "FAIL"} ${n}${detail === undefined ? "" : `: ${JSON.stringify(detail)}`}`);
 };
 
+// Every Chrome a session started and has not closed. main() closes any left
+// after each mode (a session whose setup failed, or one a failed run never
+// reached): an open Chrome keeps Node from exiting.
+const browsers = new Set();
+const closeAll = async () => {
+  for (const browser of [...browsers]) {
+    browsers.delete(browser);
+    await browser.close().catch(() => undefined);
+  }
+};
+
 // One browser session: its own Chrome, profile and page, a log of its marks
 // polls, and switches to hold or fail its writes and to hold its polls.
 async function session(mode) {
   const browser = await launch();
+  browsers.add(browser);
   await browser.send("Browser.grantPermissions", { origin: BASE, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] });
   const page = await browser.newPage();
   await page.init();
@@ -156,7 +153,10 @@ async function session(mode) {
       }
       await sleep(250);
     },
-    close: () => browser.close(),
+    close: () => {
+      browsers.delete(browser);
+      return browser.close();
+    },
   };
 }
 
@@ -427,23 +427,62 @@ async function run(mode) {
   }
 }
 
-try {
-  console.log(`site ${BASE}; date ${DATE} (${ca.length} California, ${natl.length} National), other ${OTHER}; card ${name(CARD)}; row ${name(ROW)}; picked ${name(PICK)}, then ${name(PICK2)}`);
-  for (const mode of ["phone", "desktop"]) {
-    try {
-      await run(mode);
-    } catch (err) {
-      check(`${mode}: ran to the end`, false, String(err?.stack ?? err).slice(0, 600));
-    }
-    // Back to how the date was before the next mode.
-    for (const g of touched) await setMark(g.contestId, initial.has(g.contestId));
+// The exit code: 0 when every check passed, 1 when one failed, 2 when no
+// date has the 13 California games the checks use (ROW is the 13th).
+async function main() {
+  const counts = await getJson(`/api/dates?from=${today}&to=${addDays(today, 14)}`);
+  DATE = Object.entries(counts.ca ?? {}).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
+  if (!DATE || counts.ca[DATE] < 13) {
+    console.error(`no date with 13+ California games between ${today} and ${addDays(today, 14)}`);
+    return 2;
   }
-} finally {
-  for (const g of touched) await setMark(g.contestId, initial.has(g.contestId)).catch(() => undefined);
+  // Another date for the picker, with games if any.
+  OTHER = Object.keys(counts.ca ?? {}).filter((d) => d !== DATE && counts.ca[d] > 0).sort()[0] ?? addDays(DATE, 1);
+  ca = (await getJson(`/api/games?date=${DATE}&scope=ca`)).games;
+  natl = (await getJson(`/api/games?date=${DATE}&scope=natl`)).games;
+  // The count and the list come from separate reads.
+  if (ca.length < 13) {
+    console.error(`${DATE} listed ${ca.length} California games, fewer than the 13 its count promised`);
+    return 2;
+  }
+  CARD = ca[0];
+  ROW = ca[12];
+  PICK = ca[3];
+  PICK2 = ca[5];
+  touched = [CARD, ROW, PICK, PICK2];
+  initial = await madeOn(DATE);
+  try {
+    console.log(`site ${BASE}; date ${DATE} (${ca.length} California, ${natl.length} National), other ${OTHER}; card ${name(CARD)}; row ${name(ROW)}; picked ${name(PICK)}, then ${name(PICK2)}`);
+    for (const mode of ["phone", "desktop"]) {
+      try {
+        await run(mode);
+      } catch (err) {
+        check(`${mode}: ran to the end`, false, String(err?.stack ?? err).slice(0, 600));
+      } finally {
+        await closeAll();
+      }
+      // Back to how the date was before the next mode.
+      for (const g of touched) await setMark(g.contestId, initial.has(g.contestId));
+    }
+  } finally {
+    await closeAll();
+    for (const g of touched) await setMark(g.contestId, initial.has(g.contestId)).catch(() => undefined);
+  }
+  const after = await madeOn(DATE);
+  check("every mark the check touched is back as it was", touched.every((g) => after.has(g.contestId) === initial.has(g.contestId)));
+  const failed = results.filter((r) => !r.ok);
+  writeFileSync(join(OUT, "results.json"), JSON.stringify(results, null, 2));
+  console.log(`\n${results.length - failed.length} passed, ${failed.length} failed; screenshots in ${OUT}`);
+  return failed.length ? 1 : 0;
 }
-const after = await madeOn(DATE);
-check("every mark the check touched is back as it was", touched.every((g) => after.has(g.contestId) === initial.has(g.contestId)));
-const failed = results.filter((r) => !r.ok);
-writeFileSync(join(OUT, "results.json"), JSON.stringify(results, null, 2));
-console.log(`\n${results.length - failed.length} passed, ${failed.length} failed; screenshots in ${OUT}`);
-process.exit(failed.length ? 1 : 0);
+
+// Every exit goes through process.exitCode, letting Node exit on its own:
+// on Windows (Node 24.14), process.exit() moments after a fetch can fail a
+// libuv assertion (UV_HANDLE_CLOSING) and exit 127, so a passing run read
+// as failed. Anything thrown exits 1, as an uncaught error did.
+try {
+  process.exitCode = refused ? 2 : await main();
+} catch (err) {
+  console.error(err?.stack ?? err);
+  process.exitCode = 1;
+}
