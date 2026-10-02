@@ -19,6 +19,15 @@
 //   - Preview on every California card and row and every National card;
 //     a row's Preview as a new history entry with focus on the card; Back
 //     to the same scroll spot; Forward; a refresh refilling from the link
+//   - the MaxPreps link on every California card and row and every
+//     National card: the game's own URL, a new tab; the rows' arrow after
+//     Copy and Preview, its 32 x 32 px tap area hit-tested (inside its row,
+//     clear of the score and Preview), its keyboard focus ring drawn
+//     inside it (Tab from Preview), and a real click in its outer half
+//     opening a new tab at that URL (the page itself is never fetched);
+//     games served without a usable URL (null, empty, relative,
+//     javascript:) showing nothing there, rows keeping the slot so Copy
+//     and Preview stay aligned
 //   - deep links to a National game, a neutral site and a missing game
 // Screenshots land in the output folder.
 //
@@ -50,14 +59,23 @@ async function api(pathAndQuery) {
   }
   return apiCache.get(pathAndQuery);
 }
+// Games served without a usable MaxPreps URL, for the no-URL checks:
+// contest id -> the boxUrl sent instead. Empty otherwise.
+const noUrl = new Map();
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url, "http://local");
     if (url.pathname.startsWith("/api/")) {
       if (req.method !== "GET") return res.writeHead(405).end();
       const c = await api(url.pathname + url.search);
+      let body = c.body;
+      if (noUrl.size && url.pathname === "/api/games" && c.status === 200) {
+        const list = JSON.parse(body.toString("utf8"));
+        for (const g of list.games ?? []) if (noUrl.has(g.contestId)) g.boxUrl = noUrl.get(g.contestId);
+        body = Buffer.from(JSON.stringify(list));
+      }
       res.writeHead(c.status, { "content-type": c.type, "cache-control": "no-store" });
-      return res.end(c.body);
+      return res.end(body);
     }
     let file = join(DIST, normalize(decodeURIComponent(url.pathname)));
     const rel = relative(DIST, file);
@@ -334,12 +352,254 @@ async function run(mode) {
       const sel = await ev(`(() => { const box = ${picker}.querySelector(".scroll-box"); const rows = [...${picker}.querySelectorAll("button[aria-pressed=true]")]; const b = box.getBoundingClientRect(); const r = rows[0]?.getBoundingClientRect(); return { n: rows.length, text: rows[0]?.textContent ?? "", inView: !!r && r.top >= b.top && r.bottom <= b.bottom + 1, pageY: scrollY }; })()`);
       check(T("refresh refills from the link and shows the game selected in the list"), mismatches(await vals(), rowGame).length === 0 && sel.n === 1 && sel.text.startsWith(`${rowGame.away.name} `) && sel.inView && sel.pageY === 0, sel);
     }
-    if (!natlDay) check(T("Preview on every National card"), null, "no National games on the board");
-    else {
+    // Every card's and row's game id and links that open a new tab, and the
+    // actions on each row's second line.
+    const LINKS = `(() => {
+      const m = document.querySelector("main.max-w-3xl");
+      const gameOf = (el) => new URLSearchParams(el.querySelector('a[href*="game="]').getAttribute("href")).get("game");
+      const read = (el) => [...el.querySelectorAll("a[target]")].map((a) => ({ href: a.getAttribute("href"), target: a.getAttribute("target"), rel: a.getAttribute("rel"), label: a.getAttribute("aria-label"), text: a.textContent.trim() }));
+      const actions = (r) => [...r.querySelector(".row-span-2.flex-col > span:last-child").children].map((x) => (x.matches("a[target]") ? "MaxPreps" : x.matches("[data-maxpreps-slot][aria-hidden=true]") ? "slot" : x.textContent.trim()));
+      return {
+        cards: [...m.querySelectorAll("article")].map((c) => ({ id: gameOf(c), links: read(c) })),
+        rows: [...m.querySelectorAll(".lazy-row")].map((r) => ({ id: gameOf(r), links: read(r), actions: actions(r) })),
+      };
+    })()`;
+    // The link a game must show, written apart from web/src/lib.ts: its
+    // boxUrl trimmed when that is a full http(s) URL, else none (null).
+    const mpUrl = (u) => {
+      const t = typeof u === "string" ? u.trim() : "";
+      if (!/^https?:\/\//i.test(t)) return null;
+      try {
+        return new URL(t) && t;
+      } catch {
+        return null;
+      }
+    };
+    const CARD_TEXT = `MaxPreps ${String.fromCharCode(0x2197)}`;
+    const cardLinkOk = (c, url) =>
+      url === null ? c.links.length === 0 : c.links.length === 1 && c.links[0].href === url && c.links[0].target === "_blank" && c.links[0].rel === "noreferrer" && c.links[0].text === CARD_TEXT;
+    const rowLinkOk = (r, url, name) =>
+      url === null
+        ? r.links.length === 0 && r.actions.join() === "Copy,Preview,slot"
+        : r.links.length === 1 &&
+          r.links[0].href === url &&
+          r.links[0].target === "_blank" &&
+          r.links[0].rel === "noreferrer" &&
+          r.links[0].label === `MaxPreps, ${name}` &&
+          r.links[0].text === "" &&
+          r.actions.join() === "Copy,Preview,MaxPreps";
+
+    if (!natlDay) {
+      check(T("Preview on every National card"), null, "no National games on the board");
+      check(T("MaxPreps on every National card: the game's own URL, in a new tab"), null, "no National games on the board");
+    } else {
       await page.goto(`${BASE}/?tab=natl&date=${natlDay}`);
       await waitFor(`document.querySelectorAll("main.max-w-3xl article").length > 0`);
       const n = await ev(`(() => { const m = document.querySelector("main.max-w-3xl"); return { cards: m.querySelectorAll("article").length, previews: [...m.querySelectorAll("a")].filter((a) => a.textContent === "Preview").length }; })()`);
       check(T("Preview on every National card"), n.cards > 0 && n.previews === n.cards, n);
+      const natlUrl = Object.fromEntries((lists[`natl|${natlDay}`] ?? []).map((g) => [g.contestId, mpUrl(g.boxUrl)]));
+      const nl = await ev(LINKS);
+      const bad = nl.cards.filter((c) => !(c.id in natlUrl) || !cardLinkOk(c, natlUrl[c.id]));
+      check(T("MaxPreps on every National card: the game's own URL, in a new tab"), nl.cards.length === Object.keys(natlUrl).length && nl.rows.length === 0 && bad.length === 0, { cards: nl.cards.length, bad: bad.slice(0, 3) });
+    }
+
+    // The MaxPreps link: the word on cards, an arrow on rows. Each group of
+    // checks needs only its own kind of game on the busy date.
+    const mpNames = [
+      "MaxPreps on every California card: the game's own URL, in a new tab",
+      "a MaxPreps arrow on every California row, after Copy and Preview: the game's own URL, in a new tab, named for its game",
+      "the arrow: a visible 14 px glyph in the line's slot; its tap area 32 x 32 px, all of it the link (hit-tested), inside its row, half of it in the page's right padding, the line no taller",
+      "the arrow's tap area leaves the score and Preview their own",
+      "a real click in the arrow's outer half opens the game's MaxPreps page in a new tab; the board stays",
+      "games served without a usable URL (null, empty, relative, javascript:) show no MaxPreps link; every other game keeps its own",
+      "a row without a URL keeps the arrow's slot, empty, so Copy and Preview line up with the rows around it",
+      "Tab from Preview reaches the arrow, its focus ring drawn inside it (the row clips anything outside)",
+    ];
+    if (!busy || busyCa.length === 0) {
+      for (const n of mpNames) check(T(n), null, "no California games on the board");
+    } else {
+      const urlOf = Object.fromEntries(busyCa.map((g) => [g.contestId, mpUrl(g.boxUrl)]));
+      const nameOf = Object.fromEntries(busyCa.map((g) => [g.contestId, `${g.away.name} ${g.neutral ? "vs" : "at"} ${g.home.name}`]));
+      const rowCount = Math.max(0, busyCa.length - 10);
+      const loaded = rowCount
+        ? `document.querySelectorAll("main.max-w-3xl .lazy-row").length === ${rowCount}`
+        : `document.querySelectorAll("main.max-w-3xl article").length === ${busyCa.length}`;
+      await page.goto(`${BASE}/?date=${busy}`);
+      await waitFor(loaded);
+      const all = await ev(LINKS);
+      const cardBad = all.cards.filter((c) => !cardLinkOk(c, urlOf[c.id]));
+      check(T(mpNames[0]), all.cards.length === Math.min(10, busyCa.length) && cardBad.length === 0, { cards: all.cards.length, bad: cardBad.slice(0, 3) });
+      if (!rowCount) check(T(mpNames[1]), null, "no compact rows on the busy date");
+      else {
+        const rowBad = all.rows.filter((r) => !rowLinkOk(r, urlOf[r.id], nameOf[r.id]));
+        check(T(mpNames[1]), all.rows.length === rowCount && rowBad.length === 0, { rows: all.rows.length, bad: rowBad.slice(0, 3) });
+      }
+
+      // One row's arrow (a row whose game has a URL, about 30 rows down),
+      // hit-tested over its whole tap area. The area fills the line's
+      // height plus the gap above it and the row's bottom padding, so it
+      // meets the score's box edge to edge. The boxes must not overlap; the
+      // probes stay 2 px inside each edge, since Chrome snaps a fractional
+      // edge to the device pixels (seen 1 px either way, with the scroll
+      // position).
+      const linked = busyCa.slice(10).filter((g) => urlOf[g.contestId]);
+      const tapGame = linked[Math.min(30, linked.length - 1)];
+      if (!tapGame) {
+        for (const i of [2, 3, 7, 4]) check(T(mpNames[i]), null, "no compact row with a MaxPreps URL");
+      } else {
+        const tapId = tapGame.contestId;
+        const arrowJs = `document.querySelector('main.max-w-3xl .lazy-row a[href*="game=${tapId}"]').closest(".lazy-row").querySelector("a[target]")`;
+        await ev(`${arrowJs}.scrollIntoView({ block: "center" }), true`);
+        await sleep(400);
+        const tap = await ev(`(() => {
+          const a = ${arrowJs};
+          const row = a.closest(".lazy-row");
+          const line = a.parentElement;
+          const r = a.getBoundingClientRect();
+          const rr = row.getBoundingClientRect();
+          const lr = line.getBoundingClientRect();
+          const col = line.parentElement.getBoundingClientRect();
+          const main = document.querySelector("main.max-w-3xl").getBoundingClientRect();
+          const at = (x, y) => document.elementFromPoint(x, y);
+          const miss = [];
+          const xs = [r.left + 2, r.left + r.width / 4, r.left + r.width / 2, r.right - r.width / 4, r.right - 2];
+          const ys = [r.top + 2, r.top + r.height / 4, r.top + r.height / 2, r.bottom - r.height / 4, r.bottom - 2];
+          for (const x of xs) for (const y of ys) if (at(x, y)?.closest("a") !== a) miss.push([Math.round(x), Math.round(y)]);
+          const badge = row.querySelector("button[aria-expanded]").getBoundingClientRect();
+          const preview = [...row.querySelectorAll("a")].find((x) => x.textContent === "Preview").getBoundingClientRect();
+          const copy = [...row.querySelectorAll("button")].find((x) => x.textContent === "Copy").getBoundingClientRect();
+          // The glyph: drawn, opaque, in a color that shows, inside the
+          // line's slot (right of Preview, within the column).
+          const svg = a.querySelector("svg");
+          const sr = svg?.getBoundingClientRect();
+          const scs = svg ? getComputedStyle(svg) : null;
+          const alpha = (c) => { const m = /\\/\\s*([\\d.]+)(%?)\\s*\\)$/.exec(c) ?? /^rgba\\([^,]+,[^,]+,[^,]+,\\s*([\\d.]+)\\)$/.exec(c); return m ? Number(m[1]) / (m[2] === "%" ? 100 : 1) : 1; };
+          return {
+            w: r.width,
+            h: r.height,
+            miss,
+            inRow: r.top >= rr.top - 0.5 && r.bottom <= rr.bottom + 0.5 && r.right <= rr.right + 0.5,
+            outer: Math.round(r.right - col.right),
+            rowRight: Math.round(rr.right - main.right),
+            lineH: lr.height,
+            copyH: copy.height,
+            glyph: sr ? { w: sr.width, h: sr.height, inSlot: sr.left >= preview.right - 0.01 && sr.right <= col.right + 0.01 && sr.top >= lr.top - 0.5 && sr.bottom <= lr.bottom + 0.5, stroke: scs.stroke, alpha: alpha(scs.color), opacity: getComputedStyle(a).opacity + "/" + scs.opacity, visibility: scs.visibility } : null,
+            // Edge to edge at most: no overlap with the score or Preview.
+            clear: r.top >= badge.bottom - 0.01 && r.left >= preview.right - 0.01,
+            badgeHit: !!at(badge.left + badge.width / 2, badge.top + badge.height / 2)?.closest("button[aria-expanded]"),
+            badgeEdgeHit: !!at(badge.right - 2, badge.bottom - 2)?.closest("button[aria-expanded]"),
+            previewHit: at(preview.left + preview.width / 2, preview.top + preview.height / 2)?.closest("a")?.textContent === "Preview",
+            previewEdgeHit: at(preview.right - 2, preview.bottom - 2)?.closest("a")?.textContent === "Preview",
+          };
+        })()`);
+        const g = tap.glyph;
+        const glyphOk = !!g && g.w === 14 && g.h === 14 && g.inSlot && g.stroke !== "none" && g.alpha >= 0.5 && g.opacity === "1/1" && g.visibility === "visible";
+        check(T(mpNames[2]), glyphOk && tap.w >= 32 && tap.h >= 32 && tap.miss.length === 0 && tap.inRow && tap.outer === 16 && tap.rowRight === 0 && tap.lineH === tap.copyH, tap);
+        check(T(mpNames[3]), tap.clear && tap.badgeHit && tap.badgeEdgeHit && tap.previewHit && tap.previewEdgeHit, tap);
+
+        // Tab from the row's Preview to its arrow (a real key press): the
+        // ring is drawn inside the link, since the row clips anything
+        // outside it.
+        await ev(`[...${arrowJs}.closest(".lazy-row").querySelectorAll("a")].find((x) => x.textContent === "Preview").focus(), true`);
+        for (const type of ["keyDown", "keyUp"]) await page.send("Input.dispatchKeyEvent", { type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+        await sleep(150);
+        const ring = await ev(`(() => {
+          const a = ${arrowJs};
+          const cs = getComputedStyle(a);
+          return { focused: document.activeElement === a, visible: a.matches(":focus-visible"), style: cs.outlineStyle, width: parseFloat(cs.outlineWidth), offset: parseFloat(cs.outlineOffset) };
+        })()`);
+        check(T(mpNames[7]), ring.focused && ring.visible && ring.style !== "none" && ring.width >= 2 && ring.offset <= -ring.width, ring);
+        await ev(`document.activeElement?.blur(), true`);
+
+        // A real tap (phone) or click (desktop) 6 px from the arrow's outer
+        // edge, in the page's right padding. The new tab's request for the
+        // MaxPreps page is answered here, so MaxPreps is never fetched.
+        const opened = [];
+        const fetched = [];
+        const onBrowser = (msg) => {
+          if (msg.sessionId) return;
+          if ((msg.method === "Target.targetCreated" || msg.method === "Target.targetInfoChanged") && msg.params.targetInfo.type === "page") {
+            opened.push({ id: msg.params.targetInfo.targetId, url: msg.params.targetInfo.url });
+          }
+          if (msg.method === "Fetch.requestPaused") {
+            fetched.push(msg.params.request.url);
+            const body = Buffer.from("<!doctype html><title>ui-check</title>").toString("base64");
+            void browser.send("Fetch.fulfillRequest", { requestId: msg.params.requestId, responseCode: 200, responseHeaders: [{ name: "content-type", value: "text/html" }], body }).catch(() => undefined);
+          }
+        };
+        const { targetInfos } = await browser.send("Target.getTargets");
+        const existing = new Set(targetInfos.map((t) => t.targetId));
+        browser.listeners.add(onBrowser);
+        try {
+          await browser.send("Fetch.enable", { patterns: [{ urlPattern: "https://www.maxpreps.com/*", requestStage: "Request" }] });
+          await browser.send("Target.setDiscoverTargets", { discover: true });
+          const before = await ev(`location.href`);
+          const pt = await ev(`(() => { const r = ${arrowJs}.getBoundingClientRect(); return { x: r.right - 6, y: r.top + r.height / 2 }; })()`);
+          if (mode === "phone") {
+            for (const type of ["touchStart", "touchEnd"]) await page.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [pt] });
+          } else {
+            for (const type of ["mousePressed", "mouseReleased"]) await page.send("Input.dispatchMouseEvent", { type, x: pt.x, y: pt.y, button: "left", clickCount: 1 });
+          }
+          const want = urlOf[tapId];
+          const isNew = (t) => !existing.has(t.id);
+          const end = Date.now() + 10000;
+          while (Date.now() < end && !(opened.some((t) => isNew(t) && t.url === want) && fetched.includes(want))) await sleep(100);
+          await sleep(300);
+          const after = await ev(`location.href`);
+          const tabs = [...new Set(opened.filter(isNew).map((t) => t.id))];
+          // The new tab also asks for MaxPreps' favicon, answered here too.
+          const pages = fetched.filter((u) => u !== "https://www.maxpreps.com/favicon.ico");
+          check(T(mpNames[4]), opened.some((t) => isNew(t) && t.url === want) && tabs.length === 1 && pages.length >= 1 && pages.every((u) => u === want) && after === before && (await pageTab()) === "Games", { want, opened: opened.filter(isNew).map((t) => t.url), fetched, tabs: tabs.length, stayed: after === before });
+        } finally {
+          browser.listeners.delete(onBrowser);
+          await browser.send("Target.setDiscoverTargets", { discover: false }).catch(() => undefined);
+          await browser.send("Fetch.disable").catch(() => undefined);
+          for (const id of new Set(opened.map((t) => t.id))) if (!existing.has(id)) await browser.send("Target.closeTarget", { targetId: id }).catch(() => undefined);
+        }
+      }
+
+      // Games served without a usable URL: the second card and four rows in
+      // a row (the 2nd to 5th), between rows that keep their URLs.
+      if (busyCa.length < 16) {
+        for (const i of [5, 6]) check(T(mpNames[i]), null, "no date with 16+ California games on the board");
+      } else {
+        const cardNo = busyCa[1];
+        const rowsNo = busyCa.slice(11, 15);
+        noUrl.set(cardNo.contestId, null);
+        [null, "", "/ca/football/game/relative/", "javascript:void(0)"].forEach((v, i) => noUrl.set(rowsNo[i].contestId, v));
+        const want = (id) => (noUrl.has(id) ? null : urlOf[id]);
+        try {
+          await page.goto(`${BASE}/?date=${busy}`);
+          await waitFor(loaded);
+          const none = await ev(LINKS);
+          const cardsBad = none.cards.filter((c) => !cardLinkOk(c, want(c.id)));
+          const rowsBad = none.rows.filter((r) => !rowLinkOk(r, want(r.id), nameOf[r.id]));
+          const shown = none.cards.filter((c) => noUrl.has(c.id)).length + none.rows.filter((r) => noUrl.has(r.id)).length;
+          check(T(mpNames[5]), shown === 5 && cardsBad.length === 0 && rowsBad.length === 0 && none.rows.length === rowCount, { shown, cardsBad, rowsBad: rowsBad.slice(0, 5) });
+          // The rows around the four must keep their arrows to compare with.
+          if (!urlOf[busyCa[10].contestId] || !urlOf[busyCa[15].contestId]) check(T(mpNames[6]), null, "the rows around the injected ones have no URL either");
+          else {
+            await ev(`document.querySelector('main.max-w-3xl .lazy-row a[href*="game=${busyCa[12].contestId}"]').scrollIntoView({ block: "center" }), true`);
+            await sleep(400);
+            const lines = await ev(`(() => [...document.querySelectorAll("main.max-w-3xl .lazy-row")].slice(0, 6).map((r) => {
+              const line = r.querySelector(".row-span-2.flex-col > span:last-child");
+              const last = line.lastElementChild;
+              return {
+                slot: last.matches("[data-maxpreps-slot]"),
+                slotW: last.getBoundingClientRect().width,
+                copy: Math.round([...line.children].find((x) => x.textContent === "Copy").getBoundingClientRect().left * 10) / 10,
+                preview: Math.round([...line.children].find((x) => x.textContent === "Preview").getBoundingClientRect().right * 10) / 10,
+              };
+            }))()`);
+            const slots = lines.filter((l) => l.slot);
+            const aligned = new Set(lines.map((l) => l.copy)).size === 1 && new Set(lines.map((l) => l.preview)).size === 1;
+            check(T(mpNames[6]), lines.length === 6 && slots.length === 4 && slots.every((l) => l.slotW === 16) && !lines[0].slot && !lines[5].slot && aligned, lines);
+            await page.shot(join(OUT, `${mode}-games-rows-no-url.png`), { full: false });
+          }
+        } finally {
+          noUrl.clear();
+        }
+      }
     }
 
     // Deep links: a National game, a neutral site, a missing game.

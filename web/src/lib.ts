@@ -177,6 +177,22 @@ export function gameLine(g: Game): string {
   return `${side(g.away)} ${g.neutral ? "vs" : "at"} ${side(g.home)}, ${kickoffPt(g)}`;
 }
 
+// The game's MaxPreps page, linked from every card and compact row. Only a
+// full http(s) URL counts: anything else (no URL, an empty or relative one)
+// would be a dead link, so the board shows no link at all. That includes
+// "https:www.maxpreps.com/...": new URL() reads it as absolute, but in an
+// href on this https page it is a path on the board's own site.
+export function maxprepsUrl(g: Pick<Game, "boxUrl">): string | null {
+  const url = g.boxUrl?.trim();
+  if (!url || !/^https?:\/\//i.test(url)) return null;
+  try {
+    new URL(url);
+    return url;
+  } catch {
+    return null;
+  }
+}
+
 export function scoreOf(g: Game, scope: Scope): number | null {
   return scope === "ca" ? g.avgScore : g.matchupScore;
 }

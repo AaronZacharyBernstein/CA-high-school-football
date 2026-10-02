@@ -15,6 +15,7 @@ import {
   isOos,
   kickoffPt,
   localHint,
+  maxprepsUrl,
   nameHit,
   rankTag,
   scopedOptions,
@@ -38,6 +39,7 @@ import type { Selection } from "./GamePicker";
 import { matchupName } from "./gamePrefill";
 import { findLogo } from "./logoSearch";
 import LogosPage from "./LogosPage";
+import MaxPrepsIcon from "./MaxPrepsIcon";
 import { MarkBox, MarkErrorToast, MarkKey, marks, useWatchMarks } from "./MarkBox";
 import PromptsPage from "./PromptsPage";
 
@@ -103,7 +105,8 @@ function Name({ team, prefix, hit }: { team: TeamInfo; prefix?: string; hit: boo
   return <span className={"truncate font-semibold " + (hit ? "text-amber-300" : "")}>{text}</span>;
 }
 
-// tight: the compact row's narrower padding (its column holds two actions).
+// tight: the compact row's narrower padding (its line holds Copy, Preview
+// and the MaxPreps arrow).
 function CopyButton({ g, tight }: { g: Game; tight?: boolean }) {
   const [state, setState] = useState<"idle" | "done" | "failed">("idle");
   const timer = useRef<number | undefined>(undefined);
@@ -222,6 +225,7 @@ const GameCard = memo(function GameCard({
 }) {
   const hint = scope === "natl" ? localHint(g) : null;
   const sections = scope === "ca" ? [...new Set([sectionKey(g.away), sectionKey(g.home)].filter(Boolean))] : [];
+  const url = maxprepsUrl(g);
   return (
     <article className="rounded-xl border border-zinc-800 bg-zinc-900 p-3">
       <div className="flex items-start justify-between gap-2">
@@ -257,8 +261,8 @@ const GameCard = memo(function GameCard({
           <MarkBox id={g.contestId} name={matchupName(g)} className="-my-1 px-1.5 py-2 text-xs" />
           <CopyButton g={g} />
           <PreviewLink g={g} onPreview={onPreview} />
-          {g.boxUrl && (
-            <a href={g.boxUrl} target="_blank" rel="noreferrer" className="font-medium text-amber-400/90 hover:text-amber-300">
+          {url && (
+            <a href={url} target="_blank" rel="noreferrer" className="font-medium text-amber-400/90 hover:text-amber-300">
               MaxPreps &#8599;
             </a>
           )}
@@ -296,11 +300,12 @@ const GameRow = memo(function GameRow({
   hitHome: boolean;
   onPreview: (g: Game) => void;
 }) {
-  // The row reaches into the page's left padding (its separator does not),
-  // so the box's tap area can too: content-visibility on .lazy-row clips
-  // painting and taps to the row's own box.
+  // The row reaches into the page's left and right padding (its separator
+  // does not), so the box's and the MaxPreps arrow's tap areas can too:
+  // content-visibility on .lazy-row clips painting and taps to the row's
+  // own box.
   return (
-    <div className="lazy-row relative -ml-4 grid grid-cols-[auto_1fr_auto] items-center gap-x-2 gap-y-0.5 py-1.5 after:pointer-events-none after:absolute after:bottom-0 after:left-4 after:right-0 after:border-b after:border-zinc-800/70">
+    <div className="lazy-row relative -mx-4 grid grid-cols-[auto_1fr_auto] items-center gap-x-2 gap-y-0.5 py-1.5 pr-4 after:pointer-events-none after:absolute after:inset-x-4 after:bottom-0 after:border-b after:border-zinc-800/70">
       {/* The "Preview made" box: 14 px, with a tap area that runs the row's
           full height, from the page's left padding across the empty gap
           beside it (pr-1 -mr-2 keeps the column 26 px), away from Copy and
@@ -312,10 +317,11 @@ const GameRow = memo(function GameRow({
         className="row-span-2 -my-1.5 -mr-2 self-stretch pl-4 pr-1"
       />
       <RowTeam team={g.away} hit={hitAway} />
-      {/* The kickoff sits beside the score and Copy and Preview share the
-          line under it; a third line would make every row taller. The
-          kickoff + score line now sets the column's width, about 7 px wider
-          than before Preview (12 px beside a negative score). */}
+      {/* The kickoff sits beside the score and Copy, Preview and the
+          MaxPreps arrow share the line under it; a third line would make
+          every row taller. That line now sets the column's width, 100 px;
+          before the arrow the wider line set it, at 84 to 95 px (measured
+          2026-10-02 at 390 px: 7 to 10 more names truncated a Friday). */}
       <div className="row-span-2 flex flex-col items-end gap-0.5">
         <span className="flex items-center gap-1 text-[11px] text-zinc-400">
           {kickoffPt(g).replace(/^\w+ /, "").replace(" PT", "")}
@@ -324,6 +330,7 @@ const GameRow = memo(function GameRow({
         <span className="flex items-center">
           <CopyButton g={g} tight />
           <PreviewLink g={g} onPreview={onPreview} tight />
+          <MaxPrepsIcon g={g} />
         </span>
       </div>
       <RowTeam team={g.home} prefix={g.neutral ? "vs" : "at"} hit={hitHome} />

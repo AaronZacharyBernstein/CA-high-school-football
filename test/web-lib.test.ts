@@ -1,3 +1,6 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   ALL,
@@ -7,6 +10,7 @@ import {
   gameLine,
   kickoffPt,
   localHint,
+  maxprepsUrl,
   nameHit,
   rankTag,
   scopedOptions,
@@ -229,5 +233,41 @@ describe("California filters", () => {
     expect(featuredHeading(2, true)).toBe("2 matching games");
     expect(featuredHeading(1, true)).toBe("1 matching game");
     expect(featuredHeading(3, false)).toBe("3 games, by average rating");
+  });
+});
+
+describe("the MaxPreps link", () => {
+  const url =
+    "https://www.maxpreps.com/ca/football/game/mater-dei-santa-ana-vs-santa-margarita-rancho-santa-margarita/10-2-2026/?c=fd805c03-43b6-4239-bbbd-438d47cf2b7b";
+
+  it("is the game's own URL, unchanged", () => {
+    expect(maxprepsUrl({ boxUrl: url })).toBe(url);
+    expect(maxprepsUrl(game("g", bosco, materDei, { boxUrl: url }))).toBe(url);
+    expect(maxprepsUrl({ boxUrl: "http://www.maxpreps.com/game/?c=1" })).toBe("http://www.maxpreps.com/game/?c=1");
+    expect(maxprepsUrl({ boxUrl: "HTTPS://www.maxpreps.com/game/?c=1" })).toBe("HTTPS://www.maxpreps.com/game/?c=1");
+    expect(maxprepsUrl({ boxUrl: ` ${url}\n` })).toBe(url);
+  });
+
+  it("is nothing, not a dead link, when the game has no full http(s) URL", () => {
+    for (const boxUrl of [null, "", "   ", "/ca/football/game/x/?c=1", "www.maxpreps.com/game", "javascript:alert(1)", "data:text/html,x", "mailto:a@b.c", "https://", "about:blank"]) {
+      expect(maxprepsUrl({ boxUrl }), String(boxUrl)).toBeNull();
+    }
+    // new URL() reads these as absolute, but an href on the board's https
+    // page resolves them to a path on the board's own site.
+    for (const boxUrl of ["https:www.maxpreps.com/game/?c=1", "https:/www.maxpreps.com/game/?c=1"]) {
+      expect(new URL(boxUrl, "https://hs-slate.aaronbernstein2005.workers.dev/?date=2026-10-02").host).toBe("hs-slate.aaronbernstein2005.workers.dev");
+      expect(maxprepsUrl({ boxUrl }), boxUrl).toBeNull();
+    }
+  });
+
+  it("is the one source of every card's and row's link on the Games tab", () => {
+    const src = join(dirname(fileURLToPath(import.meta.url)), "..", "web", "src");
+    const read = (f: string) => readFileSync(join(src, f), "utf8");
+    // The card's link (App.tsx) and the row's arrow (MaxPrepsIcon.tsx) both
+    // read it; nothing but lib.ts reads the raw field.
+    expect(read("App.tsx").match(/maxprepsUrl\(g\)/g)).toHaveLength(1);
+    expect(read("MaxPrepsIcon.tsx").match(/maxprepsUrl\(g\)/g)).toHaveLength(1);
+    const raw = readdirSync(src, { recursive: true, encoding: "utf8" }).filter((f) => /\.tsx?$/.test(f) && read(f).includes("boxUrl"));
+    expect(raw).toEqual(["lib.ts"]);
   });
 });

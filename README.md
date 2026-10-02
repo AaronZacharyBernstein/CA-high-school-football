@@ -40,7 +40,7 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 
 | Route | Description |
 |---|---|
-| `GET /` | The site (React SPA served as worker static assets), three top-level tabs: Games (the default), Prompts (`?page=prompts`, see Prompts below) and Logos (`?page=logos`, see Logos below); links without `page` open Games. Games is the board: California and National tabs, a date strip with the active tab's counts, and on the California tab section chips, division and league selects scoped to the chosen section, and a team search. The top 10 California games show as cards, the rest as compact rows (all rendered, off-screen rows lazily painted); national cards add the venue's local kickoff. Each game has a Copy button for an Instagram-ready line, a Preview link that opens the Game Preview prompt filled from it, and a shared "Preview made" checkbox (see Preview made marks below). Tab, date and filters live in the URL (`?tab=natl&date=2026-10-30`, `?date=2026-10-30&section=southern`), always dated once the view changes, so a shared slate keeps its day |
+| `GET /` | The site (React SPA served as worker static assets), three top-level tabs: Games (the default), Prompts (`?page=prompts`, see Prompts below) and Logos (`?page=logos`, see Logos below); links without `page` open Games. Games is the board: California and National tabs, a date strip with the active tab's counts, and on the California tab section chips, division and league selects scoped to the chosen section, and a team search. The top 10 California games show as cards, the rest as compact rows (all rendered, off-screen rows lazily painted); national cards add the venue's local kickoff. Each game has a Copy button for an Instagram-ready line, a Preview link that opens the Game Preview prompt filled from it, a shared "Preview made" checkbox (see Preview made marks below), and a link to its MaxPreps page in a new tab: "MaxPreps" on cards, an arrow on compact rows (a 32 px tap area reaching into the page's right padding), and nothing when the game has no http(s) URL. Tab, date and filters live in the URL (`?tab=natl&date=2026-10-30`, `?date=2026-10-30&section=southern`), always dated once the view changes, so a shared slate keeps its day |
 | `GET /api/games?date=YYYY-MM-DD&scope=ca\|natl` | One list for a date (default today PT, scope `ca`), joined with both teams (list and physical state, section, division, league, guarded rank, rating and record). `ca` sorts by avg_score, `natl` by matchup_score with the day's cut (`cut` in the response). `pivotReady: false` while the serving run predates the California-first engine (read from runs.engine). Each game carries its `made` flag (Preview made marks) |
 | `GET /api/dates?from=&to=` | Per-date counts for the date strip, one map per list: `{ ca: {...}, natl: {...} }`, the national count capped at the day's cut |
 | `GET /api/meta` | Recent runs |
@@ -398,8 +398,11 @@ writes is the shared Preview made mark (below). No cron involvement.
   (against an independent oracle), Swap, "#" stripping, gating, both
   scrolling preview boxes with Copy from a scrolled box read back from the
   clipboard, Clear/Undo, the Games round trip, Preview on every California
-  card and row and every National card, Back/Forward/refresh, and deep
-  links. A check whose kind of game the board lacks (off season) is a SKIP.
+  card and row and every National card, the MaxPreps link on every card
+  and row (the game's own URL, a new tab, the rows' 32 px tap area
+  hit-tested and clicked) and nothing in its place for games served
+  without a URL, Back/Forward/refresh, and deep links. A check whose kind
+  of game the board lacks (off season) is a SKIP.
   Screenshots go to a temp folder (or the folder given as its first
   argument). Needs Chrome at the default Windows path or `CHROME_PATH`.
 
