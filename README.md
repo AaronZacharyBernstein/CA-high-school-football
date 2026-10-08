@@ -58,9 +58,15 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 
 - Crons (UTC), three windows aligned to MaxPreps' Sunday/Thursday ranking
   processing: `* 3-4 * * MON` (Sun ~11pm ET, digests the weekend),
-    `* 11-12 * * THU` (Thu ~7am ET, after MaxPreps' Thursday rankings publish with DST margin; schedule freshness before the Thursday
-  slate), and `* 12-13 * * FRI` (Fri 5-6 AM PDT, 4-5 AM PST: the Friday
-  slate's schedules as of Friday morning, and a backstop for a late
+  `* 19-20 * * THU` (Thu 12 PM PDT, 11 AM PST: after MaxPreps' Thursday
+  rankings publish, whose lists are stamped about 9:10-9:30 AM Pacific, with
+  at least 1.5 hours of margin on both sides of DST, and fresh schedules
+  before Thursday-night games; moved from THU 11-12 UTC on
+  2026-10-08 because the stamps are Pacific, not UTC, and the 11 UTC sweep
+  read the previous week's list on 2026-10-01 and 2026-10-08; it runs after
+  that day's daily patch, so Thursday's patch fetches its whole look-ahead,
+  about 1,000 pages), and `* 12-13 * * FRI` (Fri 5-6 AM PDT, 4-5 AM PST:
+  the Friday slate's schedules as of Friday morning, and a backstop for a late
   Thursday publish; moved from FRI 3-4 UTC on 2026-09-26 per the report's
   Phase 3 cron review, and the daily patch 2 hours later skips what it
   fetched). Cloudflare cron weekdays are 1=Sunday..7=Saturday,
@@ -524,7 +530,7 @@ the first failed gate, and a refusal changes nothing:
    new or changed file in the folder becomes a logo (move or delete
    anything the build would skip).
 3. Not inside a cron window or the 5 minutes before one (MON 03:00-05:00,
-   THU 11:00-13:00, FRI 12:00-14:00 and daily 14:00-16:00 UTC, read from
+   THU 19:00-21:00, FRI 12:00-14:00 and daily 14:00-16:00 UTC, read from
    `wrangler.jsonc`, and from the live commit's copy when it differs), and
    no run seeding or active (`/api/meta`). A refusal prints the next safe
    time in UTC and local time.

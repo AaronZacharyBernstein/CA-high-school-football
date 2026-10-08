@@ -9,8 +9,8 @@
 //     while the daily patch cron still sweeps, and seeds that keep failing
 //     before they create a run row. Measured from the last finish, a failed
 //     Thursday sweep shows up at the Friday sweep, and a failed Friday
-//     sweep can go unreported until Tuesday (Thursday to Monday is 3.6
-//     days). It cannot see total silence (every trigger gone, the account
+//     sweep can go unreported until Tuesday (Thursday 19 UTC to Monday 03
+//     UTC is 3.3 days). It cannot see total silence (every trigger gone, the account
 //     suspended, a Worker that throws at startup); only a monitor outside
 //     the Worker can;
 //   - low priority, once per finished run: California teams with two games

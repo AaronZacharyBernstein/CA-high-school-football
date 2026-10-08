@@ -8,8 +8,14 @@
     // ranking processing (they drift one hour earlier ET after DST ends,
     // which is acceptable):
     //   MON 3-4 UTC = Sun ~11pm ET, digests the weekend
-    //   THU 11-12 UTC = Thu ~7am ET, after MaxPreps' Thursday rankings
-    //     publish (with DST margin); schedule freshness before Thursday games
+    //   THU 19-20 UTC = Thu 12 PM PDT (11 AM PST, ~3pm ET), after MaxPreps'
+    //     Thursday rankings publish, whose lists are stamped about 9:10-9:30
+    //     AM Pacific (the stamps are Pacific: the old 11-12 UTC window read
+    //     the previous week's list on 2026-10-01 and 2026-10-08), with at
+    //     least 1.5 hours of margin on both sides of DST; schedule freshness
+    //     before Thursday-night games. It runs after that day's 14 UTC patch,
+    //     so Thursday's patch gets no 6-hour skip (moved from THU 11-12 UTC
+    //     on 2026-10-08)
     //   FRI 12-13 UTC = Fri 5-6 AM PDT (4-5 AM PST, ~8am ET): the Friday
     //     slate's schedules as of Friday morning, and a backstop for a late
     //     Thursday rankings publish (moved from FRI 3-4 UTC on 2026-09-26,
@@ -30,7 +36,7 @@
     // cron's 0=Sunday: numeric days here fired a day early until 2026-08-12.
     // Named days are unambiguous; keep them. Every tick within a window
     // drains one queue batch; the first tick seeds the run.
-    "crons": ["* 3-4 * * MON", "* 11-12 * * THU", "* 12-13 * * FRI", "* 14-15 * * *"]
+    "crons": ["* 3-4 * * MON", "* 19-20 * * THU", "* 12-13 * * FRI", "* 14-15 * * *"]
   },
   "durable_objects": {
     "bindings": [

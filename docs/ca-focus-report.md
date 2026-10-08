@@ -111,6 +111,7 @@ Answers to the questions asked during this discovery pass.
 | National rank shown | Keep the editorial MaxPreps Top 100. The schedule payloads' computer national rank was offered and declined; it appears only in 8-man payloads (`teamContext.rankingsData` rankingType 0, "National", MaxPreps' 8-man national list, e.g. Florin #1612 in fixtures/schedule-ca-florin.json, and Delta #1696 in its live payload during discovery), never in 11-man payloads |
 | California list layout (asked 2026-09-26 with mockups of the real 2026-10-30 slate) | Top 10 by average as full cards, then compact two-line rows; one flat list sorted by average (section chips filter, no section headers); every row rendered with off-screen rows lazily painted (content-visibility), no "show more" |
 | Friday sweep window (approved 2026-09-26) | FRI 12-13 UTC (Friday 5-6 AM PDT, 4-5 AM PST), moved from FRI 3-4 UTC per the G Phase 3 cron review; ships with the Phase 7 deploy |
+| Thursday sweep window (approved 2026-10-08) | THU 19-20 UTC (Thursday 12 PM PDT, 11 AM PST), moved from THU 11-12 UTC: MaxPreps' rankings stamps are Pacific, and the 11 UTC sweep read the previous week's California list on 2026-10-01 and 2026-10-08 (E.7). Chosen over the first proposal, 18-19 UTC, for at least 1.5 hours of margin after the publish on both sides of DST |
 | Smaller F options (2026-09-26) | Yes: a local-kickoff hint on national cards, and a copy-game-line button for Instagram posts. No: stacked both-tab counts on date chips (counts follow the active tab), the national-tab explainer line |
 
 ## Headline numbers
@@ -119,17 +120,18 @@ Answers to the questions asked during this discovery pass.
 |---|---|---|---|
 | Tracked teams | 1,760 | 1,406 (1,556 from Nov 1) | -354 (-20%) |
 | Requests per full sweep | 1,872 | about 1,535 (about 1,690 from Nov 1) | about -337 (-18%) |
-| MaxPreps requests per in-season week | about 11,000 (measured 10,240 to 11,337) | about 6,200 to 6,900 (6,900 to 7,900 before the approved FRI 12 UTC sweep) | about -40% |
+| MaxPreps requests per in-season week | about 11,000 (measured 10,240 to 11,337) | about 7,000 to 7,900 since the THU sweep moved after the Thursday patch on 2026-10-08 (6,200 to 6,900 before that move; 6,900 to 7,900 before the approved FRI 12 UTC sweep) | about -32% (-40% before the THU move) |
 | Board games per regular season | 3,554 | about 5,600 (about 5,250 CA + 340 national) | about +57% |
 | Board games per in-season Friday (mean) | 254.9 | about 408 (388 CA + 20 national) | about +60% |
 | Peak Friday | 334 | about 455 | about +36% |
-| Largest daily patch | 1,608 | about 1,020 (Wednesday; Friday's 1,070 before the approved FRI 12 UTC sweep) | about -37% |
-| Thursday 14 UTC patch | median 693.5, max 862 | near zero (look-ahead set about 760 to 1,065 teams, nearly all fetched about 3 hours earlier by the THU 11 UTC sweep) | about -99% |
+| Largest daily patch | 1,608 | about 1,065 (Thursday, since 2026-10-08; Wednesday about 1,020; Friday's 1,070 before the approved FRI 12 UTC sweep) | about -34% |
+| Thursday 14 UTC patch | median 693.5, max 862 | about 760 to 1,065, its whole look-ahead set: since 2026-10-08 the THU sweep runs after it (near zero while the THU 11 UTC sweep fetched nearly all of it about 3 hours earlier) | about +10% to +54% (-99% before the THU move) |
 
 **The CA-first pivot needs fewer requests than today.** Pulling every
 California team (+955 schedules) costs less than the non-CA pool saves by
 shrinking from 1,659 teams to 350 (-1,309 schedules). Three patch decisions cut
-about another 2,000 to 2,500 requests a week.
+about another 2,000 to 2,500 requests a week (about 750 to 1,050 fewer since
+2026-10-08, when the THU sweep moved after the Thursday patch).
 
 **Friday national top 20.** A fixed top 350 by rating reproduces all 11
 in-season Friday lists exactly, and those lists are provably complete even
@@ -166,7 +168,7 @@ schools automatically from now on.
 | Ranking pages per sweep | 111 (107 state pages + 4 national) | src/scrape.ts |
 | Schedule fetches per sweep | 1,760 | runs.schedules_enqueued |
 | Requests per full sweep | 1,872 (1,871 queue items + 1 buildId HTML fetch), plus 2 extra attempts per failed item and a buildId re-resolve on 404 bursts | runs.pages |
-| Full sweeps per week | 3 (MON 3-4 UTC, THU 9-10 UTC, FRI 3-4 UTC); the THU window moved to 11-12 UTC in 868d569, after these measurements | wrangler.jsonc, runs |
+| Full sweeps per week | 3 (MON 3-4 UTC, THU 9-10 UTC, FRI 3-4 UTC); the THU window moved to 11-12 UTC in 868d569, after these measurements, and to 19-20 UTC on 2026-10-08 | wrangler.jsonc, runs |
 | Daily patches per week | 7 (14-15 UTC) | wrangler.jsonc, runs |
 | Full sweep drain time | mean 7.71 min, max 8.16 min (runs 15 to 67); 9 cron ticks (1 rankings tick + 7 x 250 + 10) | runs |
 
@@ -667,12 +669,12 @@ of both methods.
 | Full sweep drain | 9 ticks, 7.7 min | about 10 ticks (6.3 min of fetching plus added phases), about 9 to 10 min; the rehearsal took 11 (9 with nothing to enrich) | about +1 tick | about +5% to +30% |
 | Full sweeps per week | 3 | 3 | 0 | 0% |
 | Daily patches per week | 7 | 7 | 0 | 0% |
-| Median daily patch | 675 | about 80 to 90 (only Wed and Sat are large, at about 700 to 1,020; Friday is about 40 to 125 with the approved FRI 12 UTC sweep, about 760 to 1,070 before it) | about -590 | about -87% |
-| Peak daily patch | 1,608 | about 1,020 (Wednesday; Friday's 1,070 before the FRI 12 UTC sweep) | about -590 | about -37% |
-| Thursday 14 UTC patch | 693.5 median, 862 max | near zero with the freshness skip | about -690 | about -99% |
+| Median daily patch | 675 | about 100 (Wed, Thu and Sat are large, at about 700 to 1,065; Friday is about 40 to 125 with the approved FRI 12 UTC sweep, about 760 to 1,070 before it; 80 to 90 before the THU sweep moved after the Thursday patch on 2026-10-08) | about -575 | about -85% |
+| Peak daily patch | 1,608 | about 1,065 (Thursday, since 2026-10-08; Wednesday about 1,020; Friday's 1,070 before the FRI 12 UTC sweep) | about -545 | about -34% |
+| Thursday 14 UTC patch | 693.5 median, 862 max | about 760 to 1,065: no freshness skip since the THU sweep moved after it on 2026-10-08 (near zero with the skip before) | about +70 to +370 | about +10% to +54% |
 | Thursday look-ahead set (before the skip) | 693.5 median | about 760 to 1,065 teams | about +70 to +370 | about +10% to +54% |
-| Patch pages per week | 4,617 to 5,714 (mean 5,338) | about 1,650 to 2,260 (2,300 to 3,250 before the FRI 12 UTC sweep) | about -3,380 at the midpoint | about -63% |
-| Requests per week | 10,240 to 11,337 (mean 10,961) | about 6,200 to 6,900 (6,900 to 7,900 before the FRI 12 UTC sweep) | about -4,410 at the midpoint | about -40% |
+| Patch pages per week | 4,617 to 5,714 (mean 5,338) | about 2,400 to 3,300 since the THU move (1,650 to 2,260 before it; 2,300 to 3,250 before the FRI 12 UTC sweep) | about -2,490 at the midpoint | about -47% |
+| Requests per week | 10,240 to 11,337 (mean 10,961) | about 7,000 to 7,900 since the THU move (6,200 to 6,900 before it; 6,900 to 7,900 before the FRI 12 UTC sweep) | about -3,510 at the midpoint | about -32% |
 | Board games per regular season | 3,554 | about 5,600 (about 5,250 CA + 340 national) | about +2,040 | about +57% |
 | Board games, all Fridays | 2,910 over 16 dates (mean 181.9) | about 4,680 over 14 dates (mean 334) | about +1,770 | about +61% |
 | Board games, in-season Friday mean | 254.9 | about 408 | about +153 | about +60% |
@@ -706,17 +708,20 @@ already handle that overlap.
 | Window (UTC) | Current load | Proposed load | Ticks needed (proposed) | Ticks spare of about 120 |
 |---|---|---|---|---|
 | MON 3-4 (Sun night ET) | 1,872 | about 1,535 (1,690 in November) | about 10 (7 fetch ticks plus about 3 phase boundaries) | about 110 |
-| THU 11-12 (Thu about 7am ET, 4am PT; 9-10 before 868d569) | 1,872 | same | same | about 110 |
+| THU 19-20 (Thu 12 PM PDT, 11 AM PST; 11-12 from 868d569 to 2026-10-08, 9-10 before) | 1,872 | same | same | about 110 |
 | FRI 12-13 (Fri about 8am ET, 5am PT; 3-4 UTC, Thu 11pm ET, until the Phase 7 deploy) | 1,872 | same | same | about 110 |
-| Daily 14-15 | 21 to 1,608 | near 0 to about 1,020 (1,070 before the FRI 12 UTC sweep); worst case about 1,270 if the skip rules are ever disabled | at most 6 | about 114 |
+| Daily 14-15 | 21 to 1,608 | near 0 to about 1,065 (Thursday's whole look-ahead since the THU sweep moved after it on 2026-10-08; 1,070 before the FRI 12 UTC sweep); worst case about 1,270 if the skip rules are ever disabled | at most 6 | about 114 |
 
 Every window drains with more than 100 ticks to spare, and none needs a batch
 size change.
 
 The new run phases each cost a tick boundary: adaptive ranking pages,
 out-of-state enrichment, and rating pages for enriched opponents. So a full
-sweep takes about 10 ticks instead of 9. The THU 11-12 sweep finishes by about
-11:12, well before the 14 UTC patch.
+sweep takes about 10 ticks instead of 9. The THU 19-20 sweep finishes by about
+19:12, three hours after the daily window closes and about 7 hours before
+Thursday-night kickoffs in California (7 PM PDT is 02:00 UTC Friday). From
+2026-10-01 to 2026-10-08 it ran at 11-12 UTC and finished by about 11:12, before
+the 14 UTC patch.
 
 ### E.3 Daily patch look-ahead with all CA teams playing Friday
 
@@ -757,6 +762,16 @@ unlisted CA opponents no sweep refetches and enriched out-of-state opponents
 between their 6-day refreshes (1 to 8 teams in the rehearsal's dry run). If the Thursday sweep ever fails,
 the skip does not apply and the patch fetches the full 1,065. That drains in
 about 5 ticks, so the window has room for this fallback.
+
+**Changed 2026-10-08:** the THU sweep moved to 19-20 UTC (E.7), after this
+patch, so the fallback above is now every Thursday: the patch fetches its
+whole look-ahead set, about 760 (light week) to 1,065 (heavy week) pages in
+about 5 ticks. On 2026-10-08 that set was 1,024 teams (run 91 skipped 1,020
+of them, fetched by the 11 UTC sweep); the Wednesday patch before it, run 89,
+fetched 956 pages in 3.5 minutes. The Thursday column above becomes about 760
+and about 1,065, and the Week row about 2,400 (light) and about 3,300 (heavy)
+after the FRI 12 UTC sweep. The Thursday patch is not wasted: it refreshes
+Wednesday's records and hides ghosts about 5 hours before the sweep would.
 
 **Where the remaining patch volume sits.**
 
@@ -861,8 +876,35 @@ more than 100 spare.
 
 ### E.7 Ranking freshness on Thursdays
 
-**Resolved in 868d569:** the THU window now runs 11-12 UTC, after the
-Thursday publish with DST margin. The analysis below is kept as the reason.
+**Revised 2026-10-08: the THU window now runs 19-20 UTC.** 868d569's move to
+11-12 UTC rested on the stamps being UTC, and they are Pacific. Both THU
+11 UTC sweeps read the previous publish, and only the Friday sweep read
+Thursday's:
+
+| Run | Started (UTC) | CA list it read |
+|---|---|---|
+| 80 (THU) | 2026-10-01 11:00 | 2026-09-27T09:17:49 |
+| 82 (FRI) | 2026-10-02 12:01 | 2026-10-01T09:09:43 |
+| 90 (THU) | 2026-10-08 11:01 | 2026-10-04T09:31:42 |
+| 92 (manual) | 2026-10-08 17:09 | 2026-10-08T09:29:37 |
+
+Read as UTC, run 80 and run 90 would have seen the 09:09 and 09:29 stamps
+about 1.5 to 2 hours after they were written. Read as Pacific, both publishes
+landed at about 16:10 to 16:30 UTC, after those sweeps, and run 92 read
+the 2026-10-08 list about 40 minutes after its stamp. The five in-season
+stamps (Sundays 2026-09-27 and 2026-10-04, Thursdays 2026-09-24, 2026-10-01
+and 2026-10-08) fall between 09:09 and 09:32 Pacific. THU 19 UTC is 12:00
+PDT and, from November 1, 11:00 PST, so the sweep reads an on-time publish
+with about 2.5 hours of margin now and about 1.5 hours in the winter. 18-19
+UTC was proposed first and rejected: from November 1 its margin would be
+about 30 minutes, against an unmeasured delay between a stamp and the list
+being served (run 92's first look found it within about 40 minutes). A
+late publish, like the preseason 2026-08-06 one, is still read only by the
+FRI 12-13 UTC sweep. The sweep now runs after the day's 14 UTC patch (E.3)
+and still finishes about 7 hours before Thursday-night kickoffs.
+
+**Resolved in 868d569 (superseded above):** the THU window ran 11-12 UTC
+from then until 2026-10-08. The analysis below is kept as the reason.
 
 The THU 9-10 UTC sweep reads rankings before MaxPreps' Thursday publish. The
 live CA list's lastUpdated reads 2026-09-24T09:16. Run 65 (Thursday 09:01
@@ -1283,6 +1325,13 @@ Findings:
   after November 1, still before 11. The other 48 lists were not sampled.
   Publishes also vary: the preseason Thursday 2026-08-06 published at 15:26
   to 15:31 UTC (the PA, TX and WI fixtures), after the THU window.
+- **Corrected 2026-10-08: the rankings stamps are Pacific, not UTC.** The
+  schedule payloads' match above does not carry over to the rankings
+  lists' lastUpdated. Both THU 11 UTC sweeps observed since, runs 80
+  (2026-10-01) and 90 (2026-10-08), read the previous publish, so the THU
+  window moved to 19-20 UTC (E.7). The 2026-09-24 lists landed at about
+  16:16 to 16:29 UTC, and the preseason 2026-08-06 one (stamped 15:26 to
+  15:31) at about 22:30 UTC if its stamps are Pacific too.
 - **The Friday sweep's rankings role is now a backstop.** It used to catch
   "Thursday's rankings rerun" while the THU window ran before the publish
   (E.7). Since 868d569 the THU sweep should read an on-time publish; the
@@ -1593,6 +1642,9 @@ Phase 5 as built (2026-09-26), per the layout decisions above:
    2026-09-26) and daily 14-15 UTC windows. For the first
    THU 11-12 UTC run, confirm its notes read "CA list updated" with that
    Thursday's date; an earlier date means it read the previous publish.
+   (Run 80, the first, read 2026-09-27T09:17:49, the previous publish, and
+   run 90 did the same on 2026-10-08; the THU window moved to 19-20 UTC
+   that day, E.7. The check still applies to the first THU 19-20 UTC run.)
 
 **Phase 7 rehearsal (2026-09-26, approved; local only).**
 

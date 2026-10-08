@@ -173,7 +173,7 @@ describe("deploy", () => {
   const LIVE_VERSION = "d5bd4f42-a7f9-41bd-a561-37f2252ad336";
   const SCAN = { logos: [{ file: "Mater Dei.png", url: "/logos/mater-dei.0123456789ab.png" }], warnings: ['"Palos Verdes.png" is 8.0 MB, over the 5 MB guideline'], errors: [] };
   const META = "https://hs-slate.aaronbernstein2005.workers.dev/api/meta";
-  // Thursday 17:16 UTC: past the daily window, safe until Friday's.
+  // Thursday 17:16 UTC: past the daily window, safe until the THU window's.
   const SAFE = "2026-10-01T17:16:00Z";
   const WRANGLER_TEXT = readFileSync(join(ROOT, "wrangler.jsonc"), "utf8");
   const UNKNOWN = "NOTE: the live version's wrangler.jsonc is unknown, so only this checkout's cron windows are checked";
@@ -295,7 +295,7 @@ describe("deploy", () => {
       "git status --porcelain --untracked-files=all",
       { wrangler: ["deploy", "--message", `commit ${SHA}`], opts: { stdin: "inherit" } },
     ]);
-    expect(io.lines[0]).toBe("PASS: outside every cron window (safe until Fri 2026-10-02 11:55 UTC); no run active");
+    expect(io.lines[0]).toBe("PASS: outside every cron window (safe until Thu 2026-10-01 18:55 UTC); no run active");
     expect(io.inits.map((init) => init?.headers?.["cache-control"])).toEqual(["no-cache"]);
     expect(io.lines).toContain('WARNING: "Palos Verdes.png" is 8.0 MB, over the 5 MB guideline');
     expect(io.lines).toContain(`deploy message: commit ${SHA}`);
@@ -306,10 +306,10 @@ describe("deploy", () => {
   const refusals = [
     [
       "inside a window",
-      { now: "2026-10-01T11:30:00Z" },
+      { now: "2026-10-01T19:30:00Z" },
       [
-        "REFUSED: Inside the * 11-12 * * THU window (11:00-13:00 UTC); it is Thu 2026-10-01 11:30 UTC.",
-        /^Next safe time: Thu 2026-10-01 13:00 UTC \([^)]+\), safe until Thu 2026-10-01 13:55 UTC\.$/,
+        "REFUSED: Inside the * 19-20 * * THU window (19:00-21:00 UTC); it is Thu 2026-10-01 19:30 UTC.",
+        /^Next safe time: Thu 2026-10-01 21:00 UTC \([^)]+\), safe until Fri 2026-10-02 11:55 UTC\.$/,
       ],
     ],
     [
@@ -317,7 +317,7 @@ describe("deploy", () => {
       { now: "2026-10-01T13:57:00Z" },
       [
         "REFUSED: Inside the 5 minutes before the * 14-15 * * * window (14:00-16:00 UTC); it is Thu 2026-10-01 13:57 UTC.",
-        /^Next safe time: Thu 2026-10-01 16:00 UTC \([^)]+\), safe until Fri 2026-10-02 11:55 UTC\.$/,
+        /^Next safe time: Thu 2026-10-01 16:00 UTC \([^)]+\), safe until Thu 2026-10-01 18:55 UTC\.$/,
       ],
     ],
     [
@@ -342,7 +342,7 @@ describe("deploy", () => {
   }
 
   it("does not ask /api/meta inside a window, and asks it past any cache otherwise", async () => {
-    const inside = fake({ now: "2026-10-01T11:30:00Z" });
+    const inside = fake({ now: "2026-10-01T19:30:00Z" });
     expect(await deploy([], inside)).toBe(2);
     expect(inside.calls).toEqual(liveReads(SHA));
     const run = fake({ runs: [{ run_id: 82, status: "seeding", started_at: "2026-10-01T17:10:00Z" }] });

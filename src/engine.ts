@@ -889,7 +889,8 @@ async function markScopes(db: D1Database, run: RunRow): Promise<Step> {
     .bind(run.run_id)
     .first<{ updated: string | null }>();
   // The California list's publish stamp shows which weekly publish the run
-  // read (the THU 11 UTC window assumes the Thursday one; report item 10).
+  // read (the THU 19 UTC window expects that day's, stamped about 09:30
+  // Pacific; report E.7).
   const scopeNote =
     `pool ${pool} of ${n} (cut rating ${counts?.cut == null ? "none" : counts.cut.toFixed(2)}); CA scope ${ca}; ` +
     `CA list updated ${published?.updated ?? "unknown"}`;

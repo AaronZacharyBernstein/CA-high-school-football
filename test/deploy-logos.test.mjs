@@ -49,10 +49,10 @@ const WEBP = (text) => {
 };
 
 describe("cronWindows", () => {
-  it("reads the real wrangler.jsonc: MON 03-05, THU 11-13, FRI 12-14 and daily 14-16 UTC", () => {
+  it("reads the real wrangler.jsonc: MON 03-05, THU 19-21, FRI 12-14 and daily 14-16 UTC", () => {
     expect(WINDOWS).toEqual([
       { cron: "* 3-4 * * MON", day: 1, start: 3, end: 5 },
-      { cron: "* 11-12 * * THU", day: 4, start: 11, end: 13 },
+      { cron: "* 19-20 * * THU", day: 4, start: 19, end: 21 },
       { cron: "* 12-13 * * FRI", day: 5, start: 12, end: 14 },
       { cron: "* 14-15 * * *", day: null, start: 14, end: 16 },
     ]);
@@ -94,15 +94,15 @@ describe("blockingWindow", () => {
       ["2026-09-28T03:00:00Z", MON],
       ["2026-09-28T04:59:59Z", MON],
       ["2026-09-28T05:00:00Z", null],
-      ["2026-10-01T10:54:59Z", null],
-      ["2026-10-01T10:55:00Z", THU],
-      ["2026-10-01T11:30:00Z", THU],
-      ["2026-10-01T12:59:59Z", THU],
-      ["2026-10-01T13:00:00Z", null],
       ["2026-10-01T13:54:59Z", null],
       ["2026-10-01T13:55:00Z", DAILY],
       ["2026-10-01T15:59:59Z", DAILY],
       ["2026-10-01T16:00:00Z", null],
+      ["2026-10-01T18:54:59Z", null],
+      ["2026-10-01T18:55:00Z", THU],
+      ["2026-10-01T19:30:00Z", THU],
+      ["2026-10-01T20:59:59Z", THU],
+      ["2026-10-01T21:00:00Z", null],
       ["2026-10-02T11:54:59Z", null],
       ["2026-10-02T11:55:00Z", FRI],
       // FRI runs and the daily window's margin has begun: FRI explains it.
@@ -112,16 +112,16 @@ describe("blockingWindow", () => {
       // Day windows apply only on their day.
       ["2026-09-29T03:30:00Z", null],
       ["2026-10-02T03:30:00Z", null],
-      ["2026-10-04T11:30:00Z", null],
+      ["2026-10-04T19:30:00Z", null],
       ["2026-10-04T14:30:00Z", DAILY],
     ];
     for (const [iso, w] of cases) expect(blocked(iso), iso).toBe(w);
   });
 
   it("honors a custom margin", () => {
-    expect(blocked("2026-10-01T10:50:00Z", WINDOWS, 15 * 60_000)).toBe(THU);
-    expect(blocked("2026-10-01T10:59:59Z", WINDOWS, 0)).toBeNull();
-    expect(blocked("2026-10-01T11:00:00Z", WINDOWS, 0)).toBe(THU);
+    expect(blocked("2026-10-01T18:50:00Z", WINDOWS, 15 * 60_000)).toBe(THU);
+    expect(blocked("2026-10-01T18:59:59Z", WINDOWS, 0)).toBeNull();
+    expect(blocked("2026-10-01T19:00:00Z", WINDOWS, 0)).toBe(THU);
   });
 
   it("is right across midnight and the Saturday to Sunday week boundary", () => {
@@ -158,18 +158,18 @@ describe("nextSafeTime", () => {
   });
 
   it("ends a window at its end, safe until the next margin", () => {
-    expect(next("2026-10-01T11:30:00Z")).toEqual(["2026-10-01T13:00:00.000Z", "2026-10-01T13:55:00.000Z"]);
+    expect(next("2026-10-01T19:30:00Z")).toEqual(["2026-10-01T21:00:00.000Z", "2026-10-02T11:55:00.000Z"]);
     expect(next("2026-09-28T03:00:00Z")).toEqual(["2026-09-28T05:00:00.000Z", "2026-09-28T13:55:00.000Z"]);
-    expect(next("2026-10-01T15:00:00Z")).toEqual(["2026-10-01T16:00:00.000Z", "2026-10-02T11:55:00.000Z"]);
+    expect(next("2026-10-01T15:00:00Z")).toEqual(["2026-10-01T16:00:00.000Z", "2026-10-01T18:55:00.000Z"]);
   });
 
   it("is now when now is safe, with until at the 5 minute margin", () => {
-    expect(next("2026-10-01T10:54:59Z")).toEqual(["2026-10-01T10:54:59.000Z", "2026-10-01T10:55:00.000Z"]);
-    expect(next("2026-10-01T10:55:00Z")).toEqual(["2026-10-01T13:00:00.000Z", "2026-10-01T13:55:00.000Z"]);
+    expect(next("2026-10-01T18:54:59Z")).toEqual(["2026-10-01T18:54:59.000Z", "2026-10-01T18:55:00.000Z"]);
+    expect(next("2026-10-01T18:55:00Z")).toEqual(["2026-10-01T21:00:00.000Z", "2026-10-02T11:55:00.000Z"]);
     // Sunday afternoon, before the daily window.
     expect(next("2026-10-04T12:30:00Z")).toEqual(["2026-10-04T12:30:00.000Z", "2026-10-04T13:55:00.000Z"]);
-    // Now-ish (Thursday 17:16 UTC): safe until the FRI window's margin.
-    expect(next("2026-10-01T17:16:00Z")).toEqual(["2026-10-01T17:16:00.000Z", "2026-10-02T11:55:00.000Z"]);
+    // Thursday 21:16 UTC, past the THU window: safe until the FRI window's margin.
+    expect(next("2026-10-01T21:16:00Z")).toEqual(["2026-10-01T21:16:00.000Z", "2026-10-02T11:55:00.000Z"]);
   });
 
   it("wraps the week: Saturday night to Sunday, Sunday night to Monday's sweep", () => {
@@ -825,8 +825,8 @@ describe("deployLogos refusals", () => {
     ["a dirty live deploy", { liveMessage: `commit ${HEAD} dirty` }, /was deployed with uncommitted changes \("dirty"\), so its commit is unknown/],
     ["a live commit missing locally", { knownCommits: [] }, /runs commit aaaaaaa, which is not in this clone/],
     ["what is live unreadable", { listExit: 1 }, /^REFUSED: could not tell what is live: wrangler deployments list exited 1/],
-    ["inside a window", { now: "2026-10-01T11:30:00Z" }, /Inside the \* 11-12 \* \* THU window \(11:00-13:00 UTC\); it is Thu 2026-10-01 11:30 UTC\./],
-    ["the 5 minutes before a window", { now: "2026-10-01T10:57:00Z" }, /Inside the 5 minutes before the \* 11-12 \* \* THU window/],
+    ["inside a window", { now: "2026-10-01T19:30:00Z" }, /Inside the \* 19-20 \* \* THU window \(19:00-21:00 UTC\); it is Thu 2026-10-01 19:30 UTC\./],
+    ["the 5 minutes before a window", { now: "2026-10-01T18:57:00Z" }, /Inside the 5 minutes before the \* 19-20 \* \* THU window/],
     ["a live run", { runs: [{ run_id: 81, status: "patch_active", started_at: "2026-10-01T14:00:03Z" }] }, /a run is active: run 81 patch_active started 2026-10-01T14:00:03Z/],
     ["/api/meta unreachable", { meta: "down" }, /could not read https:\/\/hs-slate\.aaronbernstein2005\.workers\.dev\/api\/meta \(fetch failed\)/],
     ["/api/meta failing", { meta: "500" }, /\/api\/meta \(HTTP 500\)/],
@@ -898,10 +898,10 @@ describe("deployLogos refusals", () => {
   });
 
   it("refuses inside a window with the next safe time, without asking /api/meta", async () => {
-    const io = fakeIo({ now: "2026-10-01T11:30:00Z" });
+    const io = fakeIo({ now: "2026-10-01T19:30:00Z" });
     expect(await deployLogos([], io)).toBe(2);
     // The part in parentheses is this machine's local time.
-    expect(io.lines.join("\n")).toMatch(/Next safe time: Thu 2026-10-01 13:00 UTC \([^)]+\), safe until Thu 2026-10-01 13:55 UTC\./);
+    expect(io.lines.join("\n")).toMatch(/Next safe time: Thu 2026-10-01 21:00 UTC \([^)]+\), safe until Fri 2026-10-02 11:55 UTC\./);
     expect(io.events).not.toContain("fetch /api/meta");
 
     const friday = fakeIo({ now: "2026-10-02T12:30:00Z" });
@@ -911,14 +911,14 @@ describe("deployLogos refusals", () => {
   });
 
   it("refuses inside a window, or with a run live, before the code gate: what to do first is wait", async () => {
-    // Thursday 11:30 UTC, the THU window: the first ship (no message on the
+    // Thursday 19:30 UTC, the THU window: the first ship (no message on the
     // live version), code that differs, a live commit not here, or what is
     // live unreadable all get the window and the next safe time, and only that.
     for (const overrides of [{ liveMessage: null }, { liveDiff: ["src/engine.ts"] }, { knownCommits: [] }, { listExit: 1 }]) {
-      const io = fakeIo({ ...overrides, now: "2026-10-01T11:30:00Z" });
+      const io = fakeIo({ ...overrides, now: "2026-10-01T19:30:00Z" });
       expect(await deployLogos([], io), JSON.stringify(overrides)).toBe(2);
-      expect(refusal(io)).toBe("REFUSED: Inside the * 11-12 * * THU window (11:00-13:00 UTC); it is Thu 2026-10-01 11:30 UTC.");
-      expect(io.lines.at(-2)).toMatch(/^Next safe time: Thu 2026-10-01 13:00 UTC \([^)]+\), safe until Thu 2026-10-01 13:55 UTC\.$/);
+      expect(refusal(io)).toBe("REFUSED: Inside the * 19-20 * * THU window (19:00-21:00 UTC); it is Thu 2026-10-01 19:30 UTC.");
+      expect(io.lines.at(-2)).toMatch(/^Next safe time: Thu 2026-10-01 21:00 UTC \([^)]+\), safe until Fri 2026-10-02 11:55 UTC\.$/);
       expect(io.lines.join("\n")).not.toMatch(/code differs|commit is unknown|not in this clone|could not tell|npm run deploy/);
       expect(io.events).not.toContain("fetch /api/meta");
       expect(sideEffects(io)).toEqual([]);
@@ -947,7 +947,7 @@ describe("deployLogos refusals", () => {
       const io = fakeIo({ ...cause, status: "" });
       expect(await deployLogos([], io), JSON.stringify(cause)).toBe(2);
       // The clock and runs passed first.
-      expect(io.lines).toContain("PASS: outside every cron window (safe until Fri 2026-10-02 11:55 UTC); no run active");
+      expect(io.lines).toContain("PASS: outside every cron window (safe until Thu 2026-10-01 18:55 UTC); no run active");
       expect(io.lines.at(-2)).toBe(both);
       expect(io.events).not.toContain("build");
     }
@@ -1224,13 +1224,13 @@ describe("deployLogos", () => {
   });
 
   it("refuses after the push when a cron window opens during the build", async () => {
-    // 10:40 is safe until 10:55; the build takes 20 minutes.
-    const io = fakeIo({ now: "2026-10-01T10:40:00Z", onBuild: (fake) => fake.advance(20 * 60_000) });
+    // 18:40 is safe until 18:55; the build takes 20 minutes.
+    const io = fakeIo({ now: "2026-10-01T18:40:00Z", onBuild: (fake) => fake.advance(20 * 60_000) });
     expect(await deployLogos([], io)).toBe(2);
     expectInOrder(io.events, ["git commit -q -F -", "git push origin master"]);
     expect(io.events.some((e) => e.startsWith("wrangler deploy "))).toBe(false);
-    expect(refusal(io)).toContain("Inside the * 11-12 * * THU window (11:00-13:00 UTC)");
-    expect(io.lines.join("\n")).toContain("Next safe time: Thu 2026-10-01 13:00 UTC");
+    expect(refusal(io)).toContain("Inside the * 19-20 * * THU window (19:00-21:00 UTC)");
+    expect(io.lines.join("\n")).toContain("Next safe time: Thu 2026-10-01 21:00 UTC");
     expect(io.lines.at(-1)).toBe("bbbbbbb is committed and pushed, not deployed; run npm run deploy:logos again at the next safe time.");
   });
 
