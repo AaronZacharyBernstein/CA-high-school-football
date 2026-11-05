@@ -567,8 +567,11 @@ export const LIMITS: {
   poolSize: number | null;
   schedFailShare: number;
 } = {
-  // The California list holds about 1,056 schools (1,052 plus the NIAA four).
-  caFloor: 1000,
+  // The California scope held 1,056 schools (1,052 plus the NIAA four) in
+  // September and 1,032 from mid-October as MaxPreps pruned the list. A trip
+  // keeps the old board, so bracket games would stop appearing, and alerts
+  // are log-only without a webhook: 1,000 was too close (2026-11-05).
+  caFloor: 900,
   // Share of N the national pool must reach.
   poolFloorShare: 0.9,
   // null: natlPoolSize() of the run's ET start date (350, or 500 Nov-Jan).

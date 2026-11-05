@@ -32,7 +32,7 @@ import {
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const WRANGLER_TEXT = readFileSync(join(ROOT, "wrangler.jsonc"), "utf8");
 const WINDOWS = cronWindows(WRANGLER_TEXT);
-const [MON, THU, FRI, DAILY] = WINDOWS;
+const [MON, THU, FRI, TUE, SAT, DAILY] = WINDOWS;
 const EN_DASH = String.fromCharCode(0x2013);
 const EM_DASH = String.fromCharCode(0x2014);
 const Z = (...entries) => entries.map((e) => `${e}\0`).join("");
@@ -49,13 +49,21 @@ const WEBP = (text) => {
 };
 
 describe("cronWindows", () => {
-  it("reads the real wrangler.jsonc: MON 03-05, THU 19-21, FRI 12-14 and daily 14-16 UTC", () => {
+  it("reads the real wrangler.jsonc: MON 03-05, THU 19-21, FRI 12-14, Nov-Dec TUE and SAT 16-18, and daily 14-16 UTC", () => {
     expect(WINDOWS).toEqual([
       { cron: "* 3-4 * * MON", day: 1, start: 3, end: 5 },
       { cron: "* 19-20 * * THU", day: 4, start: 19, end: 21 },
       { cron: "* 12-13 * * FRI", day: 5, start: 12, end: 14 },
+      { cron: "* 16-17 * 11-12 TUE", day: 2, start: 16, end: 18, months: [11, 12] },
+      { cron: "* 16-17 * 11-12 SAT", day: 6, start: 16, end: 18, months: [11, 12] },
       { cron: "* 14-15 * * *", day: null, start: 14, end: 16 },
     ]);
+  });
+
+  it("reads a single month and a month range", () => {
+    const [one, range] = cronWindows(JSON.stringify({ triggers: { crons: ["* 3 * 10 *", "* 3 * 1-2 SAT"] } }));
+    expect(one).toEqual({ cron: "* 3 * 10 *", day: null, start: 3, end: 4, months: [10, 10] });
+    expect(range).toEqual({ cron: "* 3 * 1-2 SAT", day: 6, start: 3, end: 4, months: [1, 2] });
   });
 
   it("drops comments outside strings only, and tolerates trailing commas", () => {
@@ -76,7 +84,7 @@ describe("cronWindows", () => {
     expect(() => cronWindows('{ "a": 1 } /* open')).toThrow(/unterminated/);
     expect(() => cronWindows(JSON.stringify({ triggers: {} }))).toThrow(/no triggers\.crons/);
     expect(() => cronWindows(JSON.stringify({ name: "x" }))).toThrow(/no triggers\.crons/);
-    const bad = ["0 3 * * MON", "*/5 3 * * MON", "* 3 * * 1", "* 3 * * MON-FRI", "* 3 1 * *", "* 3 * 10 *", "* 3,5 * * *", "* */2 * * *", "* 24 * * *", "* 5-3 * * *", "* 3 * * FOO", "* 3 * *", "", 42, null];
+    const bad = ["0 3 * * MON", "*/5 3 * * MON", "* 3 * * 1", "* 3 * * MON-FRI", "* 3 1 * *", "* 3 * 0 SAT", "* 3 * 13 SAT", "* 3 * 12-11 SAT", "* 3 * 11-13 SAT", "* 3 * NOV SAT", "* 3 * 11,12 SAT", "* 3,5 * * *", "* */2 * * *", "* 24 * * *", "* 5-3 * * *", "* 3 * * FOO", "* 3 * *", "", 42, null];
     for (const cron of bad) {
       expect(() => cronWindows(JSON.stringify({ triggers: { crons: [cron] } })), String(cron)).toThrow(/unsupported cron/);
     }
@@ -114,6 +122,9 @@ describe("blockingWindow", () => {
       ["2026-10-02T03:30:00Z", null],
       ["2026-10-04T19:30:00Z", null],
       ["2026-10-04T14:30:00Z", DAILY],
+      ["2026-11-10T16:30:00Z", TUE],
+      ["2026-11-07T16:30:00Z", SAT],
+      ["2026-10-06T16:30:00Z", null],
     ];
     for (const [iso, w] of cases) expect(blocked(iso), iso).toBe(w);
   });
@@ -141,8 +152,41 @@ describe("blockingWindow", () => {
     expect(blocked("2026-10-03T23:54:59Z", sunday)).toBeNull();
   });
 
+  it("blocks a month-limited window only in its months, by the occurrence's UTC day", () => {
+    const windows = cronWindows(JSON.stringify({ triggers: { crons: ["* 16-17 * 11-12 SAT"] } }));
+    // Saturdays: Oct 31 is out, Nov 7 and Dec 26 are in, Jan 2 is out.
+    expect(blocked("2026-10-31T16:30:00Z", windows)).toBeNull();
+    expect(blocked("2026-11-07T15:54:59Z", windows)).toBeNull();
+    expect(blocked("2026-11-07T15:55:00Z", windows)).toBe(windows[0]);
+    expect(blocked("2026-11-07T17:59:59Z", windows)).toBe(windows[0]);
+    expect(blocked("2026-11-07T18:00:00Z", windows)).toBeNull();
+    expect(blocked("2026-12-26T16:30:00Z", windows)).toBe(windows[0]);
+    expect(blocked("2027-01-02T16:30:00Z", windows)).toBeNull();
+    // A margin reaching back over a month boundary still counts the
+    // occurrence's own month.
+    const firstOfNov = cronWindows(JSON.stringify({ triggers: { crons: ["* 0 * 11 *"] } }));
+    expect(blocked("2026-10-31T23:55:00Z", firstOfNov)).toBe(firstOfNov[0]);
+    expect(blocked("2026-10-31T23:54:59Z", firstOfNov)).toBeNull();
+  });
+
   it("blocks nothing without crons", () => {
     expect(blocked("2026-10-01T11:30:00Z", [])).toBeNull();
+  });
+});
+
+describe("nextSafeTime with month-limited windows", () => {
+  const windows = cronWindows(JSON.stringify({ triggers: { crons: ["* 16-17 * 11-12 SAT"] } }));
+
+  it("walks past a window in its months and reports the next one that fires", () => {
+    const { at, until } = nextSafeTime(new Date("2026-11-07T16:30:00Z"), windows);
+    expect(at.toISOString()).toBe("2026-11-07T18:00:00.000Z");
+    expect(until.toISOString()).toBe("2026-11-14T15:55:00.000Z");
+  });
+
+  it("does not report an until from outside its months", () => {
+    const { at, until } = nextSafeTime(new Date("2026-02-07T16:30:00Z"), windows);
+    expect(at.toISOString()).toBe("2026-02-07T16:30:00.000Z");
+    expect(until).toBeNull();
   });
 });
 

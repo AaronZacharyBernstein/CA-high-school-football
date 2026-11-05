@@ -84,10 +84,11 @@ export default {
   },
 
   async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    // Four cron windows share this handler; event.cron carries the exact
+    // Six cron windows share this handler; event.cron carries the exact
     // expression that fired (the documented way to tell triggers apart).
     // The daily PATCH_CRON window runs the record patch, the three weekly
-    // windows run full scrapes. Every tick ends with the alert sweep, after
+    // and two November-December windows run full scrapes. Every tick ends
+    // with the alert sweep, after
     // the tick settled (it never throws; src/alerts.ts).
     const isPatch = event.cron === PATCH_CRON;
     const label = isPatch ? "patch tick" : "cron tick";

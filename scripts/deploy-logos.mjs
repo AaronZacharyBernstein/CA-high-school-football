@@ -119,11 +119,12 @@ function jsoncToJson(text) {
 }
 
 // The deploy-blocking windows from wrangler.jsonc's triggers.crons. Only
-// "* H * * D" and "* H1-H2 * * D" (D a named day or *) are understood;
-// anything else throws, so a new kind of cron stops deploys instead of
-// being misread. Cloudflare numbers weekdays 1=Sunday, so a numeric day
-// is refused rather than guessed. end is exclusive: "* 14-15 * * *" fires
-// every minute 14:00-15:59, a 14:00-16:00 window.
+// "* H * M D" and "* H1-H2 * M D" (M a month, a month range or *; D a named
+// day or *) are understood; anything else throws, so a new kind of cron stops
+// deploys instead of being misread. Cloudflare numbers weekdays 1=Sunday, so
+// a numeric day is refused rather than guessed. end is exclusive: "* 14-15 *
+// * *" fires every minute 14:00-15:59, a 14:00-16:00 window. months is
+// [first, last] (1-12), absent when the cron runs every month.
 export function cronWindows(wranglerText) {
   let text = String(wranglerText);
   if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
@@ -136,15 +137,29 @@ export function cronWindows(wranglerText) {
   const crons = config?.triggers?.crons;
   if (!Array.isArray(crons)) throw new Error("wrangler.jsonc has no triggers.crons array");
   return crons.map((cron) => {
-    const m = /^\*\s+(\d{1,2})(?:-(\d{1,2}))?\s+\*\s+\*\s+(\*|[A-Za-z]{3})$/.exec(typeof cron === "string" ? cron.trim() : "");
-    if (!m) throw new Error(`unsupported cron ${JSON.stringify(cron)}: expected "* H * * DAY" or "* H1-H2 * * DAY"`);
+    const m = /^\*\s+(\d{1,2})(?:-(\d{1,2}))?\s+\*\s+(?:\*|(\d{1,2})(?:-(\d{1,2}))?)\s+(\*|[A-Za-z]{3})$/.exec(typeof cron === "string" ? cron.trim() : "");
+    if (!m) throw new Error(`unsupported cron ${JSON.stringify(cron)}: expected "* H * M DAY" or "* H1-H2 * M DAY"`);
     const start = Number(m[1]);
     const last = m[2] === undefined ? start : Number(m[2]);
     if (start > 23 || last > 23 || last < start) throw new Error(`unsupported cron ${JSON.stringify(cron)}: bad hours`);
-    const day = m[3] === "*" ? null : DAY_NAMES.indexOf(m[3].toUpperCase());
-    if (day === -1) throw new Error(`unsupported cron ${JSON.stringify(cron)}: unknown day ${m[3]}`);
-    return { cron, day, start, end: last + 1 };
+    const firstMonth = m[3] === undefined ? null : Number(m[3]);
+    const lastMonth = m[4] === undefined ? firstMonth : Number(m[4]);
+    if (firstMonth !== null && (firstMonth < 1 || lastMonth > 12 || lastMonth < firstMonth)) {
+      throw new Error(`unsupported cron ${JSON.stringify(cron)}: bad months`);
+    }
+    const day = m[5] === "*" ? null : DAY_NAMES.indexOf(m[5].toUpperCase());
+    if (day === -1) throw new Error(`unsupported cron ${JSON.stringify(cron)}: unknown day ${m[5]}`);
+    return { cron, day, start, end: last + 1, ...(firstMonth === null ? {} : { months: [firstMonth, lastMonth] }) };
   });
+}
+
+// Whether window w has an occurrence starting on the UTC day at dayMs.
+function firesOn(w, dayMs) {
+  const d = new Date(dayMs);
+  if (w.day !== null && d.getUTCDay() !== w.day) return false;
+  if (!w.months) return true;
+  const month = d.getUTCMonth() + 1;
+  return month >= w.months[0] && month <= w.months[1];
 }
 
 // Every occurrence of a window that blocks instant t (ms): start - margin
@@ -155,7 +170,7 @@ function blocksAt(t, windows, marginMs) {
   const hits = [];
   for (const w of windows) {
     for (const day of [today - DAY_MS, today, today + DAY_MS]) {
-      if (w.day !== null && new Date(day).getUTCDay() !== w.day) continue;
+      if (!firesOn(w, day)) continue;
       const start = day + w.start * HOUR_MS;
       const end = day + w.end * HOUR_MS;
       if (t >= start - marginMs && t < end) hits.push({ window: w, start, end });
@@ -182,7 +197,7 @@ export function nextSafeTime(now, windows, marginMs = CRON_MARGIN_MS) {
   const today = Math.floor(t / DAY_MS) * DAY_MS;
   for (const w of windows) {
     for (let day = today; day <= today + 8 * DAY_MS; day += DAY_MS) {
-      if (w.day !== null && new Date(day).getUTCDay() !== w.day) continue;
+      if (!firesOn(w, day)) continue;
       const opens = day + w.start * HOUR_MS - marginMs;
       if (opens > t && (until === null || opens < until)) until = opens;
     }

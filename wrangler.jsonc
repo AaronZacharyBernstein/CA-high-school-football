@@ -20,6 +20,17 @@
     //     slate's schedules as of Friday morning, and a backstop for a late
     //     Thursday rankings publish (moved from FRI 3-4 UTC on 2026-09-26,
     //     report G Phase 3 cron review)
+    // Two more full-scrape windows, in November and December only (added
+    // 2026-11-05 for the CIF playoffs). Patches never insert games, so a
+    // bracket game MaxPreps posts reaches the board only through a sweep:
+    //   SAT 16-17 UTC = Sat 8-9 AM PST, Friday's winners and the next round's
+    //     matchups (last season's next-round contests are stamped about 9:15
+    //     PM Pacific on Friday), about 35 hours before the MON sweep
+    //   TUE 16-17 UTC = Tue 8-9 AM PST, bracket games and date changes posted
+    //     after the MON sweep, which otherwise wait for THU 19 UTC
+    // Both start after the 14 UTC patch has finished, so its national ranks
+    // apply (a live full run would block them), and the 6-hour patch skip
+    // does not touch the next morning's patch.
     // plus one daily patch window (routed to patchTick by exact event.cron
     // match against PATCH_CRON in src/engine.ts; keep the two strings
     // identical):
@@ -36,7 +47,7 @@
     // cron's 0=Sunday: numeric days here fired a day early until 2026-08-12.
     // Named days are unambiguous; keep them. Every tick within a window
     // drains one queue batch; the first tick seeds the run.
-    "crons": ["* 3-4 * * MON", "* 19-20 * * THU", "* 12-13 * * FRI", "* 14-15 * * *"]
+    "crons": ["* 3-4 * * MON", "* 19-20 * * THU", "* 12-13 * * FRI", "* 16-17 * 11-12 TUE", "* 16-17 * 11-12 SAT", "* 14-15 * * *"]
   },
   "durable_objects": {
     "bindings": [

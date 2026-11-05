@@ -1965,6 +1965,24 @@ the regular season ends (B.3 dates it Aug 13 to Nov 7), when section
 brackets should be posted, and again as each round posts through the
 December state bowl games.
 
+Measured early on 2026-11-05, from live payloads and last season's
+(`.../football/25-26/schedule/.json`):
+
+- Bracket contests carry c[12] (bracket id), c[13] (tournament id), c[34]=1
+  and c[40]=true; `pageProps.tournaments` names the tournament and bracket.
+  The parser stores none of this. c[2] is a creation stamp in Pacific time.
+- An undecided slot is one real team, a tuple with a null id and name, a real
+  date and c[28] "Game has multi teams or invalid dual teams." The placeholder
+  filter hides it. A slot can also carry the 1900-01-01 TBA date. Whether a
+  slot fills in place under the same contest id is not yet observed.
+- 2025 next-round contests are stamped about 21:16 Pacific on Friday, in the
+  same minute across teams, and bowl pairings about 13:30 on Sunday.
+- Patches never insert games, so `* 16-17 * 11-12 TUE` and
+  `* 16-17 * 11-12 SAT` sweeps were added for November and December.
+- Both teams with T_IS_AWAY=2 means no home side is set, which is common on
+  hosted bracket games, so the Neutral tag is unreliable there. Aaron chose to
+  leave it as is.
+
 - **Volume.** Re-measure playoff games from the CA scoreboard calendar
   (`data-contest-count` per date, one request per date) against B.3's rough
   450 to 750 estimate. Check that full sweeps and the Wednesday, Friday and

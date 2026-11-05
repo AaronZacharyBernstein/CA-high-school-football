@@ -69,7 +69,11 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   the Friday slate's schedules as of Friday morning, and a backstop for a late
   Thursday publish; moved from FRI 3-4 UTC on 2026-09-26 per the report's
   Phase 3 cron review, and the daily patch 2 hours later skips what it
-  fetched). Cloudflare cron weekdays are 1=Sunday..7=Saturday,
+  fetched). In November and December two more sweeps run for the CIF playoffs,
+  `* 16-17 * 11-12 TUE` and `* 16-17 * 11-12 SAT` (8-9 AM PST): patches never
+  insert games, so a posted bracket game reaches the board only through a
+  sweep, and Saturday's gets Friday's winners on about 35 hours before the MON
+  sweep. Cloudflare cron weekdays are 1=Sunday..7=Saturday,
   not standard cron's 0=Sunday; the original numeric days fired a day early,
   so the days are spelled as names. Every minute-tick inside a window drains
   one batch; the first tick of a window seeds a run (guarded so a finished
