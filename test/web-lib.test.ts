@@ -7,7 +7,13 @@ import {
   featuredHeading,
   filterGames,
   filtersActive,
+  finalInfo,
+  finalNote,
+  finalText,
+  forfeitTeam,
+  gameFinal,
   gameLine,
+  hasStarted,
   kickoffPt,
   localHint,
   maxprepsUrl,
@@ -18,8 +24,10 @@ import {
   sectionKey,
   sectionSlug,
   slugLabel,
+  startsAtMs,
   todayPt,
   weakerRating,
+  type FinalInfo,
   type Game,
   type TeamInfo,
 } from "../web/src/lib";
@@ -162,6 +170,143 @@ describe("the Instagram copy line", () => {
     expect(gameLine({ ...plain, made: true })).toBe(line);
     expect(gameLine({ ...plain, made: false })).toBe(line);
     expect(line).not.toMatch(/made|preview/i);
+  });
+
+  it("never carries the Final made mark, its score changed flag or the final", () => {
+    const plain = game("g7", bosco, materDei);
+    const line = gameLine(plain);
+    const f: FinalInfo = { away: 51, home: 14, winner: "away", forfeit: null, at: "2026-10-31T06:00:00.000Z" };
+    expect(gameLine({ ...plain, final: f, finalMade: true, finalChanged: true, startsAt: "2026-10-31T02:00:00.000Z" })).toBe(line);
+    expect(line).not.toMatch(/made|final|changed|51/i);
+  });
+});
+
+describe("finals", () => {
+  const f = (away: number, home: number, over: Partial<FinalInfo> = {}): FinalInfo => ({
+    away,
+    home,
+    winner: away > home ? "away" : away < home ? "home" : null,
+    forfeit: null,
+    at: "2026-10-31T06:12:00.000Z",
+    ...over,
+  });
+
+  it("writes the final away first, as the board lists the teams, with F, or FFT for a forfeit", () => {
+    expect(finalText(f(51, 14))).toBe("51-14 F");
+    expect(finalText(f(7, 28))).toBe("7-28 F");
+    expect(finalText(f(0, 0))).toBe("0-0 F");
+    expect(finalText(f(35, 35))).toBe("35-35 F");
+    expect(finalText(f(2, 0, { winner: "away", forfeit: "home" }))).toBe("2-0 FFT");
+    expect(finalText(f(0, 1, { winner: "home", forfeit: "away" }))).toBe("0-1 FFT");
+  });
+
+  it("names the team MaxPreps marks as the forfeit", () => {
+    const g = game("ff", bosco, materDei);
+    expect(forfeitTeam(g, f(2, 0, { winner: "away", forfeit: "home" }))).toBe(materDei);
+    expect(forfeitTeam(g, f(0, 2, { winner: "home", forfeit: "away" }))).toBe(bosco);
+    expect(forfeitTeam(g, f(51, 14))).toBeNull();
+    expect(forfeitTeam(g, null)).toBeNull();
+  });
+
+  it("notes a forfeit with its posted points, and a tie, and nothing else", () => {
+    const g = game("n", bosco, materDei);
+    // The winner never comes from the points: an overturned on-field score
+    // can leave the winner with fewer.
+    expect(finalNote(g, f(14, 21, { winner: "away", forfeit: "home" }))).toBe(
+      "MaxPreps lists this game as a forfeit by Mater Dei (posted 14-21).",
+    );
+    expect(finalNote(g, f(0, 1, { winner: "home", forfeit: "away" }))).toBe(
+      "MaxPreps lists this game as a forfeit by St. John Bosco (posted 0-1).",
+    );
+    // A 0-0 forfeit is a forfeit, not a tie.
+    expect(finalNote(g, f(0, 0, { winner: "away", forfeit: "home" }))).toBe(
+      "MaxPreps lists this game as a forfeit by Mater Dei (posted 0-0).",
+    );
+    expect(finalNote(g, f(35, 35))).toBe("MaxPreps lists this game as a 35-35 tie.");
+    expect(finalNote(g, f(51, 14))).toBeNull();
+    // Even points with a W given are not a tie.
+    expect(finalNote(g, f(21, 21, { winner: "home" }))).toBeNull();
+    expect(finalNote(g, null)).toBeNull();
+    // By default, the game's own final.
+    expect(finalNote({ ...g, final: f(17, 17) })).toBe("MaxPreps lists this game as a 17-17 tie.");
+    expect(finalNote({ ...g, final: null })).toBeNull();
+    expect(finalNote(g)).toBeNull();
+  });
+
+  it("reads a game's final only when it is well formed, keeping the same object", () => {
+    const ok = f(51, 14);
+    expect(gameFinal({ final: ok })).toBe(ok);
+    expect(finalInfo(ok)).toBe(ok);
+    expect(gameFinal({ final: null })).toBeNull();
+    expect(gameFinal({})).toBeNull();
+    // winner and forfeit left out of the JSON read as none.
+    const bare = { away: 3, home: 3, at: ok.at };
+    expect(finalInfo(bare)).toBe(bare);
+    expect(finalNote(game("b", bosco, materDei), finalInfo(bare))).toBe("MaxPreps lists this game as a 3-3 tie.");
+    for (const bad of [
+      "51-14",
+      [51, 14],
+      { ...ok, away: "51" },
+      { ...ok, home: -3 },
+      { ...ok, away: 1.5 },
+      { ...ok, away: Number.NaN },
+      { ...ok, winner: "visitor" },
+      { ...ok, forfeit: true },
+      { away: 51, home: 14, winner: "away", forfeit: null },
+    ]) {
+      expect(finalInfo(bad), JSON.stringify(bad)).toBeNull();
+    }
+  });
+
+  it("starts a game at startsAt, the worker's effective kickoff", () => {
+    const g = game("s", bosco, materDei, { startsAt: "2026-10-31T02:00:00.000Z" });
+    const at = Date.parse("2026-10-31T02:00:00.000Z");
+    expect(startsAtMs(g)).toBe(at);
+    expect(hasStarted(g, at - 1)).toBe(false);
+    expect(hasStarted(g, at)).toBe(true);
+    expect(hasStarted(g, at + 60_000)).toBe(true);
+  });
+
+  it("falls back to the stored ET kickoff from a worker that sends no startsAt", () => {
+    // 7:00 PM PDT is 10:00 PM EDT.
+    const g = game("e", bosco, materDei);
+    const at = Date.parse("2026-10-30T22:00:00-04:00");
+    expect(startsAtMs(g)).toBe(at);
+    expect(hasStarted(g, at - 1)).toBe(false);
+    expect(hasStarted(g, at)).toBe(true);
+  });
+
+  it("starts a game whose time is not set at the startsAt the worker gives (7:00 PM at the venue), not at its placeholder midnight", () => {
+    // Pacific venue, Friday October 30 TBA: midnight is 3:00 AM ET; the
+    // worker's startsAt is 7:00 PM PDT.
+    const tba = game("t", bosco, materDei, {
+      kickoffLocal: "2026-10-30T00:00:00",
+      kickoffEt: "2026-10-30T03:00:00-04:00",
+      startsAt: "2026-10-31T02:00:00.000Z",
+    });
+    const noon = Date.parse("2026-10-30T19:00:00.000Z");
+    expect(kickoffPt(tba)).toBe("Fri TBA");
+    expect(hasStarted(tba, noon)).toBe(false);
+    expect(hasStarted(tba, Date.parse("2026-10-31T01:59:59.999Z"))).toBe(false);
+    expect(hasStarted(tba, Date.parse("2026-10-31T02:00:00.000Z"))).toBe(true);
+    // An Eastern venue's 7:00 PM EDT.
+    const east = game("te", bosco, materDei, {
+      kickoffLocal: "2026-10-30T00:00:00",
+      kickoffEt: "2026-10-30T00:00:00-04:00",
+      venueTz: "America/New_York",
+      startsAt: "2026-10-30T23:00:00.000Z",
+    });
+    expect(hasStarted(east, Date.parse("2026-10-30T22:59:00.000Z"))).toBe(false);
+    expect(hasStarted(east, Date.parse("2026-10-30T23:00:00.000Z"))).toBe(true);
+    // Without startsAt (a worker from before the finals) the placeholder
+    // midnight is all there is.
+    const { startsAt: _drop, ...old } = tba;
+    expect(hasStarted(old, noon)).toBe(true);
+  });
+
+  it("never starts a game whose kickoff does not parse", () => {
+    expect(hasStarted(game("x", bosco, materDei, { kickoffEt: "", startsAt: undefined }), Date.now())).toBe(false);
+    expect(hasStarted(game("y", bosco, materDei, { startsAt: "soon" }), Date.now())).toBe(false);
   });
 });
 

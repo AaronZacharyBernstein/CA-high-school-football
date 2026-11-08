@@ -3,23 +3,28 @@
 // record, the state and national ranks (blank where the board shows a
 // dash) and the Pacific kickoff. Team 1 (LEFT) is the team the board lists
 // first, the away team; Team 2 (RIGHT) the second, the home team. A
-// neutral-site game lists the same way ("A vs B"), so the rule holds. Pure,
-// so the root test suite covers it (test/game-preview.test.ts).
+// neutral-site game lists the same way ("A vs B"), so the rule holds. The
+// Final Score prompt fills the same way from the game's final (spec
+// 2026-11-07, see finalValues). Pure, so the root test suite covers it
+// (test/game-preview.test.ts, test/final-prefill.test.ts).
 
 import {
   addDays,
+  isRealDate,
   kickoffPt,
   nameHit,
   rankTag,
   timeTbd,
   todayPt,
   type DatesResponse,
+  type FinalInfo,
   type Game,
   type GamesResponse,
   type Scope,
   type TeamInfo,
 } from "./lib";
 import type { Values } from "./promptKit";
+import { FINAL_TEAM_KEYS } from "./prompts/final-score";
 
 // The prompt's per-team fields, keyed team1Name ... team2NatlRank (shared
 // with prompts/game-preview.ts).
@@ -195,3 +200,96 @@ export function pickerStartDate(today: string, counts: Pick<DatesResponse, "ca" 
 // How far ahead the picker looks for its first date with games.
 export const PICKER_LOOKAHEAD_DAYS = 120;
 export const pickerRange = (today: string) => ({ from: today, to: addDays(today, PICKER_LOOKAHEAD_DAYS) });
+
+// ---------------------------------------------------------------------------
+// Final Score (spec 2026-11-07)
+
+// Every Final Score field for the game: Team 1 (LEFT) is the away team, the
+// one the board lists first, with its points; Team 2 (RIGHT) the home team
+// with its own. A neutral-site game lists the same way ("A vs B"), so the
+// rule holds there too. The names are the board's, the scores the posted
+// ones whatever they say: a forfeit's nominal 2-0, or the points of a
+// forfeit won with fewer (the card's note tells which, see finalNote in
+// lib.ts). With no final yet the scores stay blank.
+export function finalValues(g: Pick<Game, "away" | "home">, final: Pick<FinalInfo, "away" | "home"> | null): Values {
+  return {
+    [FINAL_TEAM_KEYS[1].name]: g.away.name ?? "",
+    [FINAL_TEAM_KEYS[1].score]: final ? String(final.away) : "",
+    [FINAL_TEAM_KEYS[2].name]: g.home.name ?? "",
+    [FINAL_TEAM_KEYS[2].score]: final ? String(final.home) : "",
+  };
+}
+
+// The status line after a pick fills the Final Score form.
+export function finalFillNote(g: Pick<Game, "away" | "home" | "neutral">, final: FinalInfo | null): string {
+  const filled = `Filled from ${matchupName(g)}.`;
+  return final ? filled : `${filled} No final yet, so the scores are blank.`;
+}
+
+// The status line after the picked game's final came in and refilled the
+// form (a Fetch final press, or a correction in a list fetched later).
+export const finalRefillNote = (final: Pick<FinalInfo, "away" | "home">): string =>
+  `Filled in the final, ${final.away}-${final.home}.`;
+
+// Where the Final Score picker opens: the latest date with a final on the
+// board, as GET /api/finals/latest answers ({date: "YYYY-MM-DD" | null}),
+// else today (no final yet, or a failed or malformed answer).
+export function finalsStartDate(today: string, body: unknown): string {
+  const date = typeof body === "object" && body !== null ? (body as { date?: unknown }).date : undefined;
+  return typeof date === "string" && isRealDate(date) ? date : today;
+}
+
+// ---------------------------------------------------------------------------
+// Filling a card's form from outside (PromptsPage.tsx)
+
+// A form filled from a picked game. A new nonce (a new pick, a deep link,
+// Back or Forward) fills the form over whatever it held. refillNote (Final
+// Score only): the same pick's values can change after it filled the form,
+// when the game's final comes in or MaxPreps corrects it. Such a change
+// fills the form again, with this note, but only while the form still holds
+// that last fill untouched: what the user edited, cleared or swapped since
+// stays as it is.
+export interface Prefill {
+  nonce: number;
+  values: Values;
+  note: string;
+  refillNote?: string;
+}
+
+// The last fill a card applied: its pick's nonce and the whole form it set.
+export interface Fill {
+  nonce: number;
+  values: Values;
+}
+
+// Final Score's prefill for a pick of game g, from the game's final as the
+// finals store has it (null while it has none). It refills only toward a
+// final: one that goes away (a list that no longer carries it) never
+// empties the scores.
+export function finalPrefill(nonce: number, g: Pick<Game, "away" | "home" | "neutral">, final: FinalInfo | null): Prefill {
+  return {
+    nonce,
+    values: finalValues(g, final),
+    note: finalFillNote(g, final),
+    refillNote: final ? finalRefillNote(final) : undefined,
+  };
+}
+
+const sameForm = (a: Values, b: Values): boolean =>
+  [...new Set([...Object.keys(a), ...Object.keys(b)])].every((k) => (a[k] ?? "") === (b[k] ?? ""));
+
+// What a card does with its prefill: the whole form to set and the status
+// note, or null when there is nothing to do (the pick already applied, and
+// no refill due). last: the card's last fill; form: the form as it stands;
+// blank: the card's blank form, which the prefill's values go over.
+export function nextFill(
+  prefill: Prefill,
+  last: Fill | null,
+  form: Values,
+  blank: Values,
+): { values: Values; note: string } | null {
+  const values = { ...blank, ...prefill.values };
+  if (last?.nonce !== prefill.nonce) return { values, note: prefill.note };
+  if (prefill.refillNote === undefined || sameForm(values, last.values) || !sameForm(form, last.values)) return null;
+  return { values, note: prefill.refillNote };
+}

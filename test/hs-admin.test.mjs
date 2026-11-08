@@ -96,12 +96,21 @@ describe("rollback", () => {
     };
   };
 
+  // Cloudflare keeps the cron triggers through a rollback (they are not part
+  // of a version), and code from before the finals check sends "30 * * * *"
+  // to the full sweep.
+  const CRON_NOTE =
+    `NOTE: a rollback keeps the cron triggers, "30 * * * *" included. If ${BEFORE} runs code from before the hourly ` +
+    "finals check (commit f45f601 or earlier), that code sends minute 30 of every hour to the full sweep: right " +
+    "after rolling back, run npx wrangler triggers deploy from a checkout of the commit it runs (README, Rollback and crons).";
+
   it("without a version, prints the live version and the target and rolls nothing back", async () => {
     const fake = io();
     expect(await rollback(undefined, fake)).toBe(2);
     expect(fake.calls).toEqual([]);
     expect(fake.lines.join("\n")).toContain(`live version:    ${LIVE}`);
     expect(fake.lines.join("\n")).toContain(`rollback target: ${BEFORE}`);
+    expect(fake.lines).toContain(CRON_NOTE);
     expect(fake.lines.at(-1)).toBe(`NOT ROLLED BACK: to roll back to it, run: node scripts/hs-admin.mjs rollback ${BEFORE}`);
   });
 
@@ -114,10 +123,11 @@ describe("rollback", () => {
     }
   });
 
-  it("rolls back to the named target and confirms it is active", async () => {
+  it("rolls back to the named target and confirms it is active, saying the crons stay as they are", async () => {
     const fake = io();
     expect(await rollback(BEFORE, fake)).toBe(0);
     expect(fake.calls).toEqual([{ version: BEFORE, message: `hs-admin rollback from ${LIVE}` }]);
+    expect(fake.lines).toContain(CRON_NOTE);
     expect(fake.lines.at(-1)).toBe(`PASS: production is back on ${BEFORE}`);
   });
 
@@ -190,6 +200,9 @@ describe("deploy", () => {
     liveWrangler = WRANGLER_TEXT,
     listExit = 0,
     runs = [{ run_id: 80, status: "patch_done", started_at: "2026-10-01T14:00:03Z" }, { run_id: 79, status: "done" }],
+    // /api/meta's finals list; undefined leaves the field out, as a worker
+    // from before the finals check does.
+    finals,
     meta = "ok",
     heads = [SHA],
     status = "",
@@ -219,7 +232,7 @@ describe("deploy", () => {
         if (url !== META) throw new Error(`unexpected fetch ${url}`);
         if (meta === "down") throw new TypeError("fetch failed");
         if (meta === "500") return new Response('{"error":"boom"}', { status: 500 });
-        return new Response(JSON.stringify({ runs }), { headers: { "content-type": "application/json" } });
+        return new Response(JSON.stringify({ runs, ...(finals === undefined ? {} : { finals }) }), { headers: { "content-type": "application/json" } });
       },
       readFile(path) {
         if (!path.endsWith("wrangler.jsonc")) throw new Error(`unexpected read ${path}`);
@@ -295,7 +308,7 @@ describe("deploy", () => {
       "git status --porcelain --untracked-files=all",
       { wrangler: ["deploy", "--message", `commit ${SHA}`], opts: { stdin: "inherit" } },
     ]);
-    expect(io.lines[0]).toBe("PASS: outside every cron window (safe until Thu 2026-10-01 18:55 UTC); no run active");
+    expect(io.lines[0]).toBe("PASS: outside every cron window (safe until Thu 2026-10-01 18:55 UTC); no run or finals check active");
     expect(io.inits.map((init) => init?.headers?.["cache-control"])).toEqual(["no-cache"]);
     expect(io.lines).toContain('WARNING: "Palos Verdes.png" is 8.0 MB, over the 5 MB guideline');
     expect(io.lines).toContain(`deploy message: commit ${SHA}`);
@@ -327,8 +340,21 @@ describe("deploy", () => {
     ],
     ["/api/meta unreachable", { meta: "down" }, [`REFUSED: could not read ${META} (fetch failed), so whether a run is active is unknown.`]],
     ["/api/meta failing", { meta: "500" }, [`REFUSED: could not read ${META} (HTTP 500), so whether a run is active is unknown.`]],
+    [
+      "a finals check running",
+      { finals: [{ id: 7, kind: "check", contest_id: null, status: "running", started_at: "2026-10-01T17:14:00Z", finished_at: null, pages: 0, finals: 0, notes: null }] },
+      ["REFUSED: a finals check is running: check 7 started 2026-10-01T17:14:00Z.", "Run again once it finishes; checks take a minute or two."],
+    ],
+    [
+      // A press running beside it is not named: presses never refuse.
+      "a finals check running beside a Fetch final press",
+      { finals: [{ id: 9, kind: "fetch", contest_id: "a1b2", status: "running", started_at: "2026-10-01T17:15:58Z" }, { id: 8, kind: "check", status: "running", started_at: "2026-10-01T17:15:30Z" }] },
+      ["REFUSED: a finals check is running: check 8 started 2026-10-01T17:15:30Z.", "Run again once it finishes; checks take a minute or two."],
+    ],
+    ["a finals field that is not a list", { finals: null }, [`REFUSED: could not read the finals checks in ${META} (the finals field is not a list), so whether one is running is unknown.`]],
     ["no wrangler.jsonc", { wranglerText: null }, [/^REFUSED: could not read the cron windows: ENOENT/]],
     ["a cron it does not understand", { wranglerText: '{ "triggers": { "crons": ["*/5 * * * *"] } }' }, [/^REFUSED: could not read the cron windows: unsupported cron/]],
+    ["an hourly cron other than the finals check", { wranglerText: '{ "triggers": { "crons": ["30 * * * *", "15 * * * *"] } }' }, [/^REFUSED: could not read the cron windows: unsupported cron "15 \* \* \* \*"/]],
   ];
   for (const [name, options, expected] of refusals) {
     it(`refuses (exit 2) on ${name}, before the build or wrangler deploy`, async () => {
@@ -353,6 +379,23 @@ describe("deploy", () => {
     const edge = fake({ now: "2026-10-01T13:54:59Z" });
     expect(await deploy([], edge)).toBe(0);
     expect(wranglerCalls(edge)).toHaveLength(1);
+  });
+
+  it("deploys at minute 30, when the hourly finals check fires, unless /api/meta lists one running", async () => {
+    // Wednesday 10:30 UTC, with the real wrangler.jsonc's seven crons.
+    const now = "2026-11-04T10:30:00Z";
+    const row = { id: 40, kind: "check", contest_id: null, status: "running", started_at: "2026-11-04T10:30:01Z", finished_at: null, pages: 0, finals: 0, notes: null };
+    for (const finals of [undefined, [], [{ ...row, status: "done", finished_at: "2026-11-04T10:31:10Z" }], [{ ...row, started_at: "2026-11-04T10:19:00Z" }]]) {
+      const io = fake({ now, finals });
+      expect(await deploy([], io), JSON.stringify(finals)).toBe(0);
+      expect(io.lines[0]).toBe("PASS: outside every cron window (safe until Wed 2026-11-04 13:55 UTC); no run or finals check active");
+      expect(wranglerCalls(io)).toEqual([{ wrangler: ["deploy", "--message", `commit ${SHA}`], opts: { stdin: "inherit" } }]);
+    }
+    // A check that started a second ago (by the worker's clock, ahead of this one).
+    const busy = fake({ now, finals: [row] });
+    expect(await deploy([], busy)).toBe(2);
+    expect(busy.lines).toEqual(["REFUSED: a finals check is running: check 40 started 2026-11-04T10:30:01Z.", "Run again once it finishes; checks take a minute or two.", "Not deployed."]);
+    expect(beyondReads(busy)).toEqual([]);
   });
 
   // HEAD moves FRI 12-13 to 15-16; production still fires every minute
@@ -518,15 +561,21 @@ describe("deploy", () => {
       const record = join(dir, "record.txt");
       const append = (what) => `require("node:fs").appendFileSync(${JSON.stringify(record)}, ${what} + "\\n");`;
       // The real clock, against crons this test picks: one three days from
-      // now (never blocking), then the current and next hour (always).
+      // now and the hourly finals check (neither ever blocking), then the
+      // current and next hour (always).
       const crons = (list) => put("wrangler.jsonc", `{\n  // test crons\n  "triggers": { "crons": ${JSON.stringify(list)} }\n}\n`);
       const hour = new Date().getUTCHours();
-      const harmless = [`* 0 * * ${["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"][(new Date().getUTCDay() + 3) % 7]}`];
+      const harmless = [`* 0 * * ${["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"][(new Date().getUTCDay() + 3) % 7]}`, "30 * * * *"];
       crons(harmless);
-      // fetch: notes each request and answers /api/meta with no live run.
+      // fetch: notes each request and answers /api/meta with no live run,
+      // plus a finals check that started a minute ago when
+      // HS_ADMIN_TEST_FINALS is "running" (no finals field otherwise, as a
+      // worker from before the finals check answers).
       put(
         "preload.mjs",
-        `import { appendFileSync } from "node:fs";\nglobalThis.fetch = async (url, init) => {\n  appendFileSync(${JSON.stringify(record)}, "fetch " + url + " cache-control=" + init?.headers?.["cache-control"] + "\\n");\n  return new Response(JSON.stringify({ runs: [{ run_id: 80, status: "done" }] }), { headers: { "content-type": "application/json" } });\n};\n`,
+        `import { appendFileSync } from "node:fs";\nglobalThis.fetch = async (url, init) => {\n  appendFileSync(${JSON.stringify(record)}, "fetch " + url + " cache-control=" + init?.headers?.["cache-control"] + "\\n");\n` +
+          `  const finals = process.env.HS_ADMIN_TEST_FINALS === "running" ? { finals: [{ id: 3, kind: "check", contest_id: null, status: "running", started_at: new Date(Date.now() - 60000).toISOString() }] } : {};\n` +
+          `  return new Response(JSON.stringify({ runs: [{ run_id: 80, status: "done" }], ...finals }), { headers: { "content-type": "application/json" } });\n};\n`,
       );
       // vite: notes the logos override it saw and writes a page; wrangler:
       // notes its arguments and whatever reaches its stdin.
@@ -558,16 +607,16 @@ describe("deploy", () => {
       );
 
       const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^npm_config_dry_run$/i.test(k)));
-      const run = () =>
+      const run = (extra = {}) =>
         spawnSync(process.execPath, ["--import", pathToFileURL(join(dir, "preload.mjs")).href, join(dir, "scripts", "hs-admin.mjs"), "deploy"], {
           cwd: dir,
           encoding: "utf8",
           input: "typed answer\n",
-          env: { ...env, hs_slate_logos_dir: join(dir, "elsewhere") },
+          env: { ...env, hs_slate_logos_dir: join(dir, "elsewhere"), ...extra },
         });
       const r = run();
       expect(r.status, r.stdout + r.stderr).toBe(0);
-      expect(r.stdout).toMatch(/^PASS: outside every cron window \(safe until .* UTC\); no run active$/m);
+      expect(r.stdout).toMatch(/^PASS: outside every cron window \(safe until .* UTC\); no run or finals check active$/m);
       expect(r.stdout).toContain(`deploy message: commit ${sha}`);
       // Reading what is live never takes the typed answer meant for the deploy.
       const reads = [`wrangler ${JSON.stringify(["deployments", "list", "--json"])} stdin=`, `wrangler ${JSON.stringify(["versions", "view", "v1", "--json"])} stdin=`];
@@ -579,6 +628,16 @@ describe("deploy", () => {
       ];
       expect(readFileSync(record, "utf8").trim().split(/\r?\n/)).toEqual(recorded);
       expect(r.stdout).not.toContain("NOTE:");
+
+      // A finals check running: refused after /api/meta, before the build
+      // or wrangler deploy.
+      const checking = run({ HS_ADMIN_TEST_FINALS: "running" });
+      expect(checking.status, checking.stdout + checking.stderr).toBe(2);
+      expect(checking.stdout).toMatch(/^REFUSED: a finals check is running: check 3 started \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\.$/m);
+      expect(checking.stdout).toMatch(/^Run again once it finishes; checks take a minute or two\.$/m);
+      expect(checking.stdout.trim().split(/\r?\n/).at(-1)).toBe("Not deployed.");
+      recorded.push(...reads, "fetch https://hs-slate.aaronbernstein2005.workers.dev/api/meta cache-control=no-cache");
+      expect(readFileSync(record, "utf8").trim().split(/\r?\n/)).toEqual(recorded);
 
       // Inside a window (the checkout's, not yet committed): refused before
       // /api/meta, the build or wrangler deploy.

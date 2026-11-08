@@ -10,6 +10,7 @@ import {
   fillPrompt,
   forgetOldStorage,
   missingSummary,
+  numericInput,
   swapGroups,
   validatePrompt,
   type FieldDef,
@@ -284,6 +285,39 @@ describe("field values", () => {
     expect(fieldValue(rec, " 4-0 ")).toBe("4-0");
   });
 
+  it("keeps a numeric field's digits, but never just part of two numbers (a pasted score)", () => {
+    const score: FieldDef = { key: "s", label: "Score", required: true, numeric: true };
+    // One number: whatever surrounds it drops, keystroke by keystroke or
+    // pasted whole.
+    for (const [raw, kept] of [
+      ["51", "51"],
+      [" 51 ", "51"],
+      ["  51", "51"],
+      ["Final: 51", "51"],
+      ["-7", "7"],
+      ["5.", "5"],
+      ["abc", ""],
+      ["", ""],
+      ["0", "0"],
+      ["007", "007"],
+    ]) {
+      expect(numericInput(raw)).toBe(kept);
+    }
+    // Typing 5.5 drops the point as it comes, so the field reads 55 (one
+    // number at every step).
+    expect(numericInput(numericInput("5.") + "5")).toBe("55");
+    // Two numbers or more stay as they are, and the field reads as empty, so
+    // Copy stays off and the field is named missing: never 5 from W 51-14.
+    for (const raw of ["W 51-14", "51-14", "5.5", "5 1", "1,000", "51 to 14"]) {
+      expect(numericInput(raw)).toBe(raw);
+      expect(fieldValue(score, numericInput(raw))).toBe("");
+    }
+    // Nothing cuts a long number short: four digits stay, and read as empty.
+    expect(numericInput("1234")).toBe("1234");
+    expect(fieldValue(score, "1234")).toBe("");
+    expect(fieldValue(score, numericInput("Final: 51"))).toBe("51");
+  });
+
   it("swaps two groups' values field by field", () => {
     const def: PromptDef = {
       id: "s",
@@ -350,6 +384,19 @@ describe("prompt definitions", () => {
     expect(validatePrompt(def)).toEqual([]);
     expect(def.id).toBe(file.replace(/\.ts$/, ""));
     expect(existsSync(join(HERE, "..", "web", "public", ...def.image.src.split("/")))).toBe(true);
+  });
+
+  // The README's Prompts section gives every prompt a bullet naming its
+  // file and its reference image, as "Top 10 California
+  // (`top10-california.ts`, reference `/prompts/top10-reference.jpg`)".
+  it.each(files)("%s is described in the README's Prompts section", async (file) => {
+    const def = ((await import(pathToFileURL(join(dir, file)).href)) as { default: PromptDef }).default;
+    const readme = readFileSync(join(HERE, "..", "README.md"), "utf8").replace(/\r\n/g, "\n");
+    const start = readme.indexOf("\n## Prompts\n");
+    expect(start).toBeGreaterThan(0);
+    const end = readme.indexOf("\n## ", start + 1);
+    const section = readme.slice(start, end < 0 ? undefined : end).replace(/\s+/g, " ");
+    expect(section).toContain(`${def.title} (\`${file}\`, reference \`${def.image.src}\`)`);
   });
 
   it("keeps an optional placeholder alone on its line, so a drop never takes a filled value", () => {

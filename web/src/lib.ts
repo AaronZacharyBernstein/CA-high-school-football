@@ -21,6 +21,19 @@ export interface TeamInfo {
   mascotUrl: string | null;
 }
 
+// A game's final as /api/games and POST /api/finals/fetch give it (spec
+// 2026-11-07): the points of the board's own away and home teams. winner is
+// the side MaxPreps gives the W (null on a tie); forfeit the side it marks as
+// the forfeit, whose posted points are nominal, so the winner never comes
+// from comparing points. at: when the stored final was read from MaxPreps.
+export interface FinalInfo {
+  away: number;
+  home: number;
+  winner: "away" | "home" | null;
+  forfeit: "away" | "home" | null;
+  at: string;
+}
+
 export interface Game {
   contestId: string;
   dateLocal: string;
@@ -38,6 +51,18 @@ export interface Game {
   // that predates it). Read marks from the store (marks.ts), never from
   // here: this copy goes stale with the cached list.
   made?: boolean;
+  // The rest is absent from a worker that predates the finals (spec
+  // 2026-11-07), which reads as no final and no mark. startsAt: the
+  // effective kickoff as a UTC instant, 7:00 PM at the venue for a game
+  // whose time is not set (see hasStarted).
+  startsAt?: string;
+  // Read the final through the finals store (finals.ts), which also holds
+  // the ones a Fetch final press brought back.
+  final?: FinalInfo | null;
+  // The shared "Final made" mark, and whether the stored final changed after
+  // it was checked. Read them from the final marks store, like made.
+  finalMade?: boolean;
+  finalChanged?: boolean;
   home: TeamInfo;
   away: TeamInfo;
 }
@@ -115,6 +140,17 @@ export function kickoffPt(g: Pick<Game, "kickoffEt"> & Partial<Pick<Game, "kicko
   return `${formatter(PT, false).format(new Date(g.kickoffEt))} PT`;
 }
 
+// The kickoff as an instant: startsAt when the worker sends it, else the
+// stored ET kickoff (a worker from before the finals; for a game whose time
+// is not set that is the placeholder midnight). NaN when neither parses.
+export const startsAtMs = (g: Pick<Game, "kickoffEt"> & Partial<Pick<Game, "startsAt">>): number =>
+  Date.parse(g.startsAt ?? g.kickoffEt);
+
+// Whether the game has kicked off by nowMs: from then on, a game with no
+// final offers Fetch final. Never for a kickoff that does not parse.
+export const hasStarted = (g: Pick<Game, "kickoffEt"> & Partial<Pick<Game, "startsAt">>, nowMs: number): boolean =>
+  nowMs >= startsAtMs(g);
+
 // "7:00 PM CDT" at the venue, when its zone is not Pacific and the time is set.
 export function localHint(
   g: Pick<Game, "kickoffEt" | "venueTz"> & Partial<Pick<Game, "kickoffLocal">>,
@@ -191,6 +227,52 @@ export function maxprepsUrl(g: Pick<Game, "boxUrl">): string | null {
   } catch {
     return null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Finals
+
+const points = (n: unknown) => typeof n === "number" && Number.isInteger(n) && n >= 0;
+// A side, or none (null, or left out of the JSON).
+const sideOrNone = (s: unknown) => s === null || s === undefined || s === "away" || s === "home";
+
+// x itself when it is a well formed final, else null. Never a copy: the
+// stores hand it to React as a snapshot, which must keep its identity.
+export function finalInfo(x: unknown): FinalInfo | null {
+  if (typeof x !== "object" || x === null) return null;
+  const f = x as Record<string, unknown>;
+  return points(f.away) && points(f.home) && sideOrNone(f.winner) && sideOrNone(f.forfeit) && typeof f.at === "string"
+    ? (x as FinalInfo)
+    : null;
+}
+
+// The final a /api/games game carries, when it is well formed.
+export const gameFinal = (g: { final?: unknown }): FinalInfo | null => finalInfo(g.final);
+
+// "51-14 F", away first as the board lists the teams; a forfeit reads
+// "2-0 FFT" and a tie "35-35 F".
+export const finalText = (f: Pick<FinalInfo, "away" | "home" | "forfeit">): string =>
+  `${f.away}-${f.home} ${f.forfeit ? "FFT" : "F"}`;
+
+// The team MaxPreps marks as the forfeit, or null.
+export function forfeitTeam(g: Pick<Game, "away" | "home">, final: FinalInfo | null): TeamInfo | null {
+  if (!final?.forfeit) return null;
+  return final.forfeit === "away" ? g.away : g.home;
+}
+
+// The Final Score card's one-line note on a game whose points do not tell
+// the story by themselves: a forfeit (the posted points are nominal) or a
+// tie. final defaults to the game's own; pass the finals store's when a
+// Fetch final press may have brought one back.
+export function finalNote(
+  g: Pick<Game, "away" | "home"> & { final?: unknown },
+  final: FinalInfo | null = gameFinal(g),
+): string | null {
+  if (!final) return null;
+  const team = forfeitTeam(g, final);
+  if (team) return `MaxPreps lists this game as a forfeit by ${team.name} (posted ${final.away}-${final.home}).`;
+  if (!final.winner && final.away === final.home) return `MaxPreps lists this game as a ${final.away}-${final.home} tie.`;
+  return null;
 }
 
 export function scoreOf(g: Game, scope: Scope): number | null {

@@ -151,3 +151,108 @@ Live re-verification after ghost games surfaced on the production board:
   returns the skips separately from anomalies; the engine logs their count
   per tick. Rows adopted before deletion age off the board when the next run
   finalizes, because their last_seen_run stops advancing.
+
+## Addendum (2026-11-07): final scores and the dead check
+
+Validated against 57 MaxPreps game pages and about 1,850 distinct contests
+by the 2026-11-07 research pass, then checked against a capture of all
+1,532 tracked schedules (18:45:07 to 18:50:40 UTC, buildId
+6166ab4b-a899f4ec, which did not rotate): 11,016 distinct contests.
+
+Slot names come from a payload's featuredGameData block, a named copy of
+one contest:
+
+- c[15] contestState: 1 Deleted, 2 Pregame, 3 In progress, 4 Final, 5
+  kickoff passed with no score reported. The capture holds 1,032, 417, 9,
+  9,554 and 4 of them, and no other value. MaxPreps has no canceled or
+  postponed state: a canceled game becomes a deleted contest, a rescheduled
+  one a deleted contest plus a new contest id.
+- c[3] isDeleted: true on exactly the state 1 contests (all 1,032).
+- c[4] hasResult: true on every final, and on 70 dead contests that kept a
+  stale or junk result (Ayala 60 at St. John Bosco 59, which never
+  happened; 1584-0 on 07610490).
+- c[23] overtime periods, c[29] the description sentence: not read.
+- c[28] is reasonWhyCannotEnterScores, not a status. Finals and in-progress
+  games carry "", a state-restriction sentence (games hosted in AZ, UT, CO
+  or FL) or "Contest is bound to a tournament.", so games.status still
+  reads Unknown on them, as it always has.
+- Team tuples: t[5] result letter W, L or T; t[6] integer points (0 is a
+  real shutout; 96 is the capture's highest); t[8] isForfeit, on the
+  forfeiting team, always the L; t[11] homeAwayType, 2 on both teams at a
+  neutral site, where MaxPreps' own pages put c[0][0] at home.
+- Forfeits post nominal points (2-0, 1-0, 7-0, 21-0, even 0-0) or keep an
+  overturned on-field score where the winner has fewer points, so the
+  winner is the W, never the bigger number. Some forfeits carry no flag
+  anywhere, MaxPreps' game page included, and read as a plain 2-0: 7 of the
+  46 the research pass found, and 9 unflagged 2-0 or 1-0 finals in the
+  capture against 134 flagged forfeits.
+
+### Parser changes
+
+- Dead check: c[3] === true or c[15] === 1 first, the Phase 1 c[28] text
+  match kept as the fallback. A contest dead on one primary signal without
+  the other, or on the text alone, is still skipped but logged as "state"
+  drift; none in the capture is. On the capture this adds 24 dead
+  contests to the 1,008 the text match found, every one of them already
+  skipped for another reason: 19 deleted bye weeks and open slots whose
+  c[28] reads "Game has multi teams or invalid dual teams."
+  (placeholderSkips before, 18 of them with a null-identity opponent, one
+  with an all-zero id) and 5 deleted leftovers dated 1900-01-01 whose
+  c[28] reads "Date is TBA." (tbaSkips before, so they were recorded in
+  undated_contests). Stored games, team rows and the 9,950 board-visible
+  games are unchanged (test/dead-proof.test.ts). No live contest in the
+  capture is dated 1900-01-01, so tbaSkips is empty on current data.
+- ParsedSchedule.results: one entry per Game contest with its state and,
+  on a valid final (state 4, hasResult, letters W/L or T/T, integer points
+  0 to 199 on both teams), the two scores keyed by school id with the games
+  row's home and away, the winner and the forfeiting team. Anything else
+  with result data is logged as drift and yields no final. The capture
+  yields 9,554 finals and no drift.
+
+### Fixture inventory (2026-11-07, buildId 6166ab4b-a899f4ec)
+
+Copied byte for byte from the capture and the research pass, not
+refetched. Like every schedule fixture before them they are verbatim
+payloads, so they keep MaxPreps' own non-ASCII text (a U+2013 dash in a
+ticketing blurb).
+
+- schedule-ca-mater-dei.json (137,914 bytes, capture 18:46 UTC): the
+  one-point finals St. John Bosco 35 at Mater Dei 36 (465916c3, Oct 30) and
+  Centennial 9 at Mater Dei 10 (603cf5d1); Mater Dei 32 at Orem (UT) 26
+  (0812d6d2) under the state-restriction c[28] sentence; two deleted
+  Middlesboro rows; the Nov 13 playoff game, Pregame.
+- schedule-ca-st-john-bosco.json (134,091 bytes, capture 18:45 UTC): the
+  deleted 51091a64 with its phantom Ayala W 60, St. John Bosco L 59 and
+  hasResult true; its own copy of 465916c3, identical to Mater Dei's.
+- schedule-ca-pasadena.json (118,360 bytes): Pasadena is not a tracked
+  team, so this is the research copy fetched 17:16 UTC. Seven forfeits,
+  all flagged on Pasadena: Burroughs 2 at Pasadena 0 (92e945b5), the
+  neutral Muir 1 vs Pasadena 0 at the Rose Bowl (8bf6af58), and South
+  Pasadena 2 at Pasadena 0 (d6b02663) with the time TBA (T00:00:00). Its
+  deleted duplicate 147f5fca keeps W 2 / L 0 without the flag; 818f5b7a is
+  a deleted South Pasadena at Pasadena dated 1900-01-01 under "Date is
+  TBA.". Also the shutout Pasadena 0 at Kennedy 44 (e1ebe527).
+- schedule-ca-buchanan.json (126,452 bytes, capture 18:46 UTC): Golden
+  West W 27 at Buchanan L 63 (12acffc3), a forfeit by Buchanan applied
+  after play, so the winner has fewer points; the overtime one-pointer
+  Buchanan 35 at Sanger 34 (4c0ef4eb, c[23] 1); the shutout Clovis North 0
+  at Buchanan 52 (ab20d3e8); a deleted twin of the Clovis game.
+- schedule-ca-gahr.json (125,334 bytes, capture 18:49 UTC): the tie Valley
+  Christian (Cerritos) T 35 at Gahr T 35 (dfd05fc0); record 6-4-1.
+- schedule-ca-san-lorenzo.json (119,644 bytes, capture 18:49 UTC): Newark
+  Memorial at San Lorenzo (78e53868, Nov 6 15:30), state 5, still without a
+  score a day later; two deleted rows.
+- schedule-ca-james-lick.json (110,029 bytes, capture 18:50 UTC): 0-8, all
+  2-0 forfeit losses. Four are flagged (ff20e1b9, ad0eacc7, 0338b889,
+  ed201bce) and four carry no flag (595e9d5f, b953492b, 8adc28f3,
+  4fc1d7fa); four deleted rows, among them b953492b's twin 12735039.
+- schedule-ca-rancho-dominguez.json (124,979 bytes, capture 18:45 UTC): the
+  deleted bye week f22f9add (c[5] "Bye Week ", null-identity opponent,
+  t[11] 2 on both teams, c[28] "Game has multi teams or invalid dual
+  teams."); three deleted copies of a canceled Sep 3 Verbum Dei Jesuit game
+  with no live twin; the neutral final Westchester 18 vs Rancho Dominguez
+  12 (b649c3f6).
+- schedule-pa-william-penn-charter.json (119,251 bytes, research live watch
+  17:42 UTC): Malvern Prep at William Penn Charter (ac8e3b30), kicked off
+  12:00 ET and in progress (state 3): no letters, no points, hasResult
+  false, c[28] "".

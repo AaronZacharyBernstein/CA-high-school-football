@@ -7,9 +7,10 @@
 //   2. master is up to date with origin, unpushed commits touch only
 //      cahsfb-logos/, and nothing outside it is uncommitted
 //   3. not inside a cron window (this checkout's or the live commit's) or
-//      the 5 minutes before one, and no run active; a refusal prints the
-//      next safe time. It comes before step 4, so a refusal inside a window
-//      always says to wait, whatever else is wrong.
+//      the 5 minutes before one, and no run or finals check active (the
+//      hourly finals check has no window; see SHORT_CRONS); a refusal
+//      prints the next safe time. It comes before step 4, so a refusal
+//      inside a window always says to wait, whatever else is wrong.
 //   4. no code differs from what is live (the live version's --message
 //      names its commit), unless --with-code
 //   5. scan the folder (every changed file in it must be a logo that
@@ -43,6 +44,11 @@ const LOGOS_PREFIX = "cahsfb-logos/";
 export const PERSONAL_ACCOUNT = "53707670fa34619d593a16e116692aff";
 export const CRON_MARGIN_MS = 5 * 60_000;
 export const LIVE_STATUSES = ["seeding", "active", "patch_seeding", "patch_active"];
+// A finals check takes a minute or two at most, so a finals_log row still
+// 'running' after this long belongs to one that died without finishing (an
+// exception, or a deploy that cut it short), and must not refuse deploys
+// from then on (migrations/0006_finals.sql).
+export const FINALS_RUNNING_MS = 10 * 60_000;
 // New static assets took about a minute to be served after past deploys.
 export const LIVE_POLL_MS = 10_000;
 export const LIVE_DEADLINE_MS = 3 * 60_000;
@@ -118,13 +124,21 @@ function jsoncToJson(text) {
   return out;
 }
 
+// The crons that get no deploy-blocking window, each matched exactly: the
+// hourly finals check (src/finals.ts FINALS_CRON) runs a minute or two at
+// minute 30 and only for the games that are due, and a window around it
+// would refuse deploys all day. timeAndRunGates refuses while one is
+// running instead.
+export const SHORT_CRONS = ["30 * * * *"];
+
 // The deploy-blocking windows from wrangler.jsonc's triggers.crons. Only
 // "* H * M D" and "* H1-H2 * M D" (M a month, a month range or *; D a named
-// day or *) are understood; anything else throws, so a new kind of cron stops
-// deploys instead of being misread. Cloudflare numbers weekdays 1=Sunday, so
-// a numeric day is refused rather than guessed. end is exclusive: "* 14-15 *
-// * *" fires every minute 14:00-15:59, a 14:00-16:00 window. months is
-// [first, last] (1-12), absent when the cron runs every month.
+// day or *) are understood, plus the SHORT_CRONS, which give no window;
+// anything else throws, so a new kind of cron stops deploys instead of being
+// misread. Cloudflare numbers weekdays 1=Sunday, so a numeric day is refused
+// rather than guessed. end is exclusive: "* 14-15 * * *" fires every minute
+// 14:00-15:59, a 14:00-16:00 window. months is [first, last] (1-12), absent
+// when the cron runs every month.
 export function cronWindows(wranglerText) {
   let text = String(wranglerText);
   if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
@@ -136,7 +150,7 @@ export function cronWindows(wranglerText) {
   }
   const crons = config?.triggers?.crons;
   if (!Array.isArray(crons)) throw new Error("wrangler.jsonc has no triggers.crons array");
-  return crons.map((cron) => {
+  return crons.filter((cron) => !SHORT_CRONS.includes(cron)).map((cron) => {
     const m = /^\*\s+(\d{1,2})(?:-(\d{1,2}))?\s+\*\s+(?:\*|(\d{1,2})(?:-(\d{1,2}))?)\s+(\*|[A-Za-z]{3})$/.exec(typeof cron === "string" ? cron.trim() : "");
     if (!m) throw new Error(`unsupported cron ${JSON.stringify(cron)}: expected "* H * M DAY" or "* H1-H2 * M DAY"`);
     const start = Number(m[1]);
@@ -228,14 +242,33 @@ export function liveRuns(runs) {
   return runs.filter((r) => LIVE_STATUSES.includes(r?.status));
 }
 
+// The hourly finals checks still running at now, from /api/meta's finals
+// list (its newest finals_log rows): kind 'check', status 'running' and
+// started under FINALS_RUNNING_MS ago. A Fetch final press (kind 'fetch')
+// never counts: anyone can press, so a press whose invocation died before
+// closing its row (a dropped connection) would refuse deploys for 10
+// minutes, again at every press; a deploy also leaves an in-flight press to
+// finish on the old version. A worker from before the finals check has no
+// finals field, so nothing is running. A start time that does not parse
+// counts as recent (fail safe), as does one ahead of this clock.
+export function liveFinals(finals, now) {
+  if (finals === undefined) return [];
+  if (!Array.isArray(finals)) throw new Error("the finals field is not a list");
+  return finals.filter((r) => {
+    if (r?.status !== "running" || r?.kind !== "check") return false;
+    const started = Date.parse(r.started_at);
+    return Number.isNaN(started) || +now - started < FINALS_RUNNING_MS;
+  });
+}
+
 const noCache = (timeoutMs) => ({ headers: { "cache-control": "no-cache" }, signal: AbortSignal.timeout(timeoutMs) });
 
 // The clock and run gates, shared by deploy:logos and npm run deploy
 // (hs-admin deploy) so both refuse alike: not inside one of windows or the
-// CRON_MARGIN_MS before it, and no run seeding or active by /api/meta (read
-// past any cache; unreadable means a run may be live, so it refuses). io:
-// { now(), fetch(url, init), log(line) }. Returns the lines explaining a
-// refusal, or null after logging a PASS line.
+// CRON_MARGIN_MS before it, no run seeding or active, and no finals check
+// running by /api/meta (read past any cache; unreadable means a run may be
+// live, so it refuses). io: { now(), fetch(url, init), log(line) }.
+// Returns the lines explaining a refusal, or null after logging a PASS line.
 export async function timeAndRunGates(windows, io) {
   const now = io.now();
   const hit = blocksAt(+now, windows, CRON_MARGIN_MS)[0];
@@ -247,11 +280,13 @@ export async function timeAndRunGates(windows, io) {
       `Next safe time: ${fmtUtc(next.at)} (${fmtLocal(next.at)}), safe until ${next.until ? fmtUtc(next.until) : "no cron"}.`,
     ];
   }
+  let meta;
   let running;
   try {
     const res = await io.fetch(`${BASE}/api/meta`, noCache(30_000));
     if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
-    running = liveRuns((await res.json())?.runs);
+    meta = await res.json();
+    running = liveRuns(meta?.runs);
   } catch (err) {
     return [`could not read ${BASE}/api/meta (${err?.message ?? err}), so whether a run is active is unknown.`];
   }
@@ -261,8 +296,22 @@ export async function timeAndRunGates(windows, io) {
       "Run again once /api/meta shows it finished.",
     ];
   }
+  // The hourly finals check has no window (SHORT_CRONS), so this is what
+  // keeps a deploy from landing in the middle of one.
+  let checking;
+  try {
+    checking = liveFinals(meta.finals, now);
+  } catch (err) {
+    return [`could not read the finals checks in ${BASE}/api/meta (${err.message}), so whether one is running is unknown.`];
+  }
+  if (checking.length > 0) {
+    return [
+      `a finals check is running: ${checking.map((r) => `${r.kind} ${r.id} started ${r.started_at ?? "?"}`).join("; ")}.`,
+      "Run again once it finishes; checks take a minute or two.",
+    ];
+  }
   const until = nextSafeTime(now, windows).until;
-  io.log(`PASS: outside every cron window (safe until ${until ? fmtUtc(until) : "forever"}); no run active`);
+  io.log(`PASS: outside every cron window (safe until ${until ? fmtUtc(until) : "forever"}); no run or finals check active`);
   return null;
 }
 

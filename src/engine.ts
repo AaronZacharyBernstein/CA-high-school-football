@@ -42,6 +42,7 @@ import {
   type TeamContext,
 } from "./scrape";
 import { NATL_ORDER_SQL, natlCut } from "./board";
+import { finalsDrift, harvestItem, uncachedSince } from "./finals";
 import { addDays, todayEt } from "./util";
 
 export interface Env {
@@ -83,9 +84,11 @@ const RUN_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 // as 'tripped' ('patch_tripped' for patches), and cron ticks of BOTH run
 // types stay idle for the cooldown, which outlasts any two-hour cron
 // window. The board stays on the last done run, as with any failed run.
-// Admin ticks ignore the cooldown: a person asking for a run decides.
-const BREAKER_THRESHOLD = 5;
-const BREAKER_COOLDOWN_MS = 2 * 60 * 60 * 1000;
+// Admin ticks ignore the cooldown: a person asking for a run decides. The
+// finals check and the Fetch final button (src/finals.ts) trip the same
+// breaker and wait out the same cooldown (see breakerCooldown).
+export const BREAKER_THRESHOLD = 5;
+export const BREAKER_COOLDOWN_MS = 2 * 60 * 60 * 1000;
 
 // Daily record patch runs: a second, lightweight run type. A patch fetches
 // the schedule pages of the teams in displayed games (both sides, every
@@ -97,19 +100,23 @@ const BREAKER_COOLDOWN_MS = 2 * 60 * 60 * 1000;
 // Monday sweep (see applyNatlStatements). It writes only teams.record,
 // teams.schedule_at and updated_at (recordWrite, shared with full runs),
 // natl_rank and natl_run of existing teams rows (all four pages or
-// nothing), plus the ghost sweep's hidden_at. Two invariants protect board
-// visibility, which keys on the latest run with status 'done' (api.ts
-// serving) and on last_seen_run >= joins:
+// nothing), the ghost sweep's hidden_at, and the final scores its payloads
+// carry (game_finals through finalsHarvest, src/finals.ts: score data only,
+// never games). Two invariants protect board visibility, which keys on the
+// latest run with status 'done' (api.ts serving) and on last_seen_run >=
+// joins:
 //   1. A patch run row must NEVER reach status 'done'. It would become the
 //      board's serving run and every game not re-seen by it would vanish.
 //   2. A patch must NEVER insert games rows or update their scrape-derived
 //      columns. Half-updated games under the previous run's visibility
 //      would serve mixed states. The single sanctioned exception is the
 //      ghost sweep: stamping games.hidden_at (and nothing else) on a
-//      contest whose fetched payload marks it Deleted or Canceled while its
-//      row is still board-visible. Hiding only ever REMOVES a confirmed-
-//      dead game from the board, and a patch never clears hidden_at, so a
-//      patch cannot add to or alter what the serving run displays.
+//      contest whose fetched payload marks it dead (deleted, see deadReason
+//      in src/scrape.ts) while its row is still board-visible. Hiding only
+//      ever REMOVES a confirmed-dead game from the board, and a patch never
+//      clears hidden_at, so a patch cannot add to or alter what the serving
+//      run displays. game_finals is not games: a stored final changes the
+//      score a game shows, never whether or where it shows.
 // Patch lifecycle: patch_seeding -> patch_active -> patch_done or
 // patch_failed. tick() and patchTick() each match their own status strings
 // exactly, so the two state machines never adopt each other's runs.
@@ -163,7 +170,7 @@ export interface TickReport {
   tbaSkips?: number;
   tbdSkips?: number;
   // Ghost sweep, patch ticks only: board-visible contests this tick hid
-  // because their payload marked them Deleted or Canceled.
+  // because their payload marked them dead (deleted).
   hidden?: number;
   queue?: Record<string, number>;
   note?: string;
@@ -173,10 +180,11 @@ export interface TickReport {
 // fetcher.ts): cron invocations run in colos whose egress MaxPreps 403s,
 // so nothing here may call fetch() against MaxPreps directly. The name
 // encodes the location hint; changing hints must use a fresh name so a new
-// object is placed accordingly (hints only apply on first creation).
+// object is placed accordingly (hints only apply on first creation). The
+// finals check and the Fetch final button (src/finals.ts) use it too.
 const FETCHER_NAME = "maxpreps-enam-1";
 
-function proxied(env: Env, url: string, headers?: Record<string, string>): Promise<Response> {
+export function proxied(env: Env, url: string, headers?: Record<string, string>): Promise<Response> {
   const stub = env.FETCHER.get(env.FETCHER.idFromName(FETCHER_NAME), { locationHint: "enam" });
   // The DO bounds its upstream fetch at 20s; this outer bound covers the DO
   // hop itself so no tick can stall on a single page indefinitely.
@@ -192,19 +200,31 @@ async function fetchText(env: Env, url: string, headers?: Record<string, string>
   return res.text();
 }
 
-// Every buildId lookup (full and patch seeds, cron or admin, and the
-// mid-run recovery in maybeRecoverBuildId) goes through here, so all of
-// them bypass stale CDN edges; see buildIdSourceUrl.
-async function resolveBuildId(env: Env): Promise<string> {
+// Every buildId lookup (full and patch seeds, cron or admin, the mid-run
+// recovery in maybeRecoverBuildId, and the finals fetches' re-resolve on a
+// 404) goes through here, so all of them bypass stale CDN edges; see
+// buildIdSourceUrl.
+export async function resolveBuildId(env: Env): Promise<string> {
   const html = await fetchText(env, buildIdSourceUrl(Date.now()), NO_CACHE_HEADERS);
   const bid = extractBuildId(html);
   if (!bid) throw new Error("buildId not found in source page");
   return bid;
 }
 
-async function runBatch(db: D1Database, statements: D1PreparedStatement[]): Promise<void> {
+// A statement for runBatch, or a function that builds one (or null, nothing
+// to run) just before its chunk is sent: the finals harvest stamps a stored
+// final with the time it is written, not the time its tick started (see
+// finalsHarvest in src/finals.ts).
+export type BatchItem = D1PreparedStatement | (() => D1PreparedStatement | null);
+
+export async function runBatch(db: D1Database, statements: readonly BatchItem[]): Promise<void> {
   for (let i = 0; i < statements.length; i += SQL_CHUNK) {
-    await db.batch(statements.slice(i, i + SQL_CHUNK));
+    const chunk: D1PreparedStatement[] = [];
+    for (const s of statements.slice(i, i + SQL_CHUNK)) {
+      const built = typeof s === "function" ? s() : s;
+      if (built) chunk.push(built);
+    }
+    if (chunk.length > 0) await db.batch(chunk);
   }
 }
 
@@ -513,17 +533,100 @@ async function tripRun(
   return { state: "failed", runId: run.run_id, note };
 }
 
-// Cron seeding of either run type waits out the cooldown after any trip.
-async function breakerCooldownNote(db: D1Database, nowMs: number): Promise<string | null> {
+// A finals check or Fetch final press finishes within a few minutes of its
+// start (src/finals.ts), so a trip still cooling down started no earlier
+// than this before now; the bound lets the lookup seek
+// idx_finals_log_started instead of reading the whole log.
+const FINALS_TRIP_LOOKBACK_MS = BREAKER_COOLDOWN_MS + 10 * 60 * 1000;
+
+// The cooldown after the latest trip, if one is still on: of a full or
+// patch run (runs status tripped or patch_tripped), or of a finals check or
+// press (finals_log status 'tripped'), each counted from when it finished.
+// Cron seeding of either run type, the hourly finals check and the Fetch
+// final button all wait it out. A database without migration 0006 has no
+// finals_log, which is no finals trip.
+export async function breakerCooldown(
+  db: D1Database,
+  nowMs: number,
+): Promise<{ note: string; untilMs: number } | null> {
+  const trips: { what: string; at: string }[] = [];
   const last = await db
     .prepare(
       "SELECT run_id, finished_at FROM runs WHERE status IN ('tripped','patch_tripped') ORDER BY run_id DESC LIMIT 1",
     )
-    .first<{ run_id: number; finished_at: string }>();
-  if (last && nowMs - Date.parse(last.finished_at) < BREAKER_COOLDOWN_MS) {
-    return `circuit breaker tripped by run ${last.run_id} at ${last.finished_at}; cooling down`;
+    .first<{ run_id: number; finished_at: string | null }>();
+  if (last?.finished_at) trips.push({ what: `run ${last.run_id}`, at: last.finished_at });
+  try {
+    const fin = await db
+      .prepare(
+        `SELECT id, kind, finished_at FROM finals_log
+         WHERE kind IN ('check', 'fetch') AND started_at >= ?1 AND status = 'tripped' AND finished_at IS NOT NULL
+         ORDER BY finished_at DESC LIMIT 1`,
+      )
+      .bind(new Date(nowMs - FINALS_TRIP_LOOKBACK_MS).toISOString())
+      .first<{ id: number; kind: string; finished_at: string }>();
+    if (fin) trips.push({ what: `finals ${fin.kind === "check" ? "check" : "fetch"} ${fin.id}`, at: fin.finished_at });
+  } catch (err) {
+    if (!/no such table: finals_log/.test(String(err))) throw err;
   }
-  return null;
+  let cooling: { note: string; untilMs: number } | null = null;
+  for (const t of trips) {
+    const at = Date.parse(t.at);
+    if (!(nowMs - at < BREAKER_COOLDOWN_MS)) continue;
+    if (cooling === null || at + BREAKER_COOLDOWN_MS > cooling.untilMs) {
+      cooling = { note: `circuit breaker tripped by ${t.what} at ${t.at}; cooling down`, untilMs: at + BREAKER_COOLDOWN_MS };
+    }
+  }
+  return cooling;
+}
+
+// Cron seeding of either run type waits out the cooldown after any trip.
+async function breakerCooldownNote(db: D1Database, nowMs: number): Promise<string | null> {
+  return (await breakerCooldown(db, nowMs))?.note ?? null;
+}
+
+// An active or patch_active run counts as live only while its ticks work
+// it: one of them claimed a queue row (claimBatch stamps $.ts) this
+// recently. Inside a window a tick claims a batch every minute; a run left
+// active when its window closed (seeded late, say after a breaker
+// cooldown) is not worked until its next window, days away.
+const WORKED_MS = 10 * 60 * 1000;
+
+// The live full or patch run, if any: seeding, active, patch_seeding or
+// patch_active, newer than the latest done run and inside its timeout, and
+// an active one only while it is being worked (WORKED_MS). The health
+// sweeps of tick() and patchTick() fail a run past its timeout at their
+// next tick, which for a wedged full run can be days away (the next
+// full-run window), so a run they will fail does not count as live. The
+// hourly finals check (src/finals.ts) idles while one is live, since those
+// runs store the finals they parse themselves; a run nothing ticks stores
+// none, so it does not hold the check.
+export async function liveRun(db: D1Database, nowMs: number): Promise<{ run_id: number; status: string } | null> {
+  const before = (ms: number) => new Date(nowMs - ms).toISOString();
+  return db
+    .prepare(
+      `SELECT run_id, status FROM runs
+       WHERE ((status IN ('seeding', 'patch_seeding') AND started_at >= ?1)
+           OR (status = 'active' AND started_at >= ?2)
+           OR (status = 'patch_active' AND started_at >= ?3))
+         AND run_id > (SELECT COALESCE(MAX(run_id), 0) FROM runs WHERE status = 'done')
+         AND (status IN ('seeding', 'patch_seeding')
+              OR EXISTS (SELECT 1 FROM scrape_queue q
+                         WHERE q.run_id = runs.run_id AND json_extract(q.payload, '$.ts') >= ?4))
+       ORDER BY run_id DESC LIMIT 1`,
+    )
+    .bind(before(SEED_TIMEOUT_MS), before(RUN_TIMEOUT_MS), before(PATCH_TIMEOUT_MS), before(WORKED_MS))
+    .first<{ run_id: number; status: string }>();
+}
+
+// Whether a table exists, for code that must keep working when it runs
+// ahead of the migration that adds the table.
+export async function hasTable(db: D1Database, name: string): Promise<boolean> {
+  const row = await db
+    .prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?1")
+    .bind(name)
+    .first<{ x: number }>();
+  return row !== null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1231,7 +1334,7 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
   const pool =
     items.length > 0 ? await fetchPool(env, items, run.build_id, nowMs + FETCH_BUDGET_MS) : EMPTY_POOL;
   const outcomes = pool.outcomes;
-  const statements: D1PreparedStatement[] = releaseUnstarted(db, items, pool, nowIso);
+  const statements: BatchItem[] = releaseUnstarted(db, items, pool, nowIso);
   const anomalies: string[] = [];
   const audit: string[] = [];
   let processed = 0;
@@ -1244,6 +1347,12 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
   // Keyed on the run's start so every tick of a run filters identically.
   const season = seasonWindow(todayEt(Date.parse(run.started_at)));
   const payloadWinsIso = new Date(nowMs - PAYLOAD_RECORD_WINS_MS).toISOString();
+  // Final scores are stored only once migration 0006 is in: checked once per
+  // tick, so a deploy that ran ahead of the migration cannot fail a tick.
+  const finalsReady = outcomes.some((o) => o.kind === "ok") && (await hasTable(db, "game_finals"));
+  // What this tick's pages can tell about a final: as of the tick's start,
+  // less the edge cache's age, since a sweep reads without a cache buster.
+  const finalsSince = uncachedSince(nowMs);
 
   for (const o of outcomes) {
     if (o.kind !== "ok") {
@@ -1305,7 +1414,8 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
 
         if (o.item.kind === "enrich") {
           // An opponent in neither scope: rank, record, league and the 8-man
-          // verdict only. Its games and opponents are not this board's.
+          // verdict only. Its games and opponents are not this board's (its
+          // finals below still land on games this board stored).
           if (owner && ctx) statements.push(enrichWrite(db, owner, ctx, nowIso));
           if (ctx?.homeState === "CA" && !isEightManProgram(ctx)) {
             audit.push(
@@ -1313,6 +1423,7 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
                 `${ctx.league ?? "no league"})`,
             );
           }
+          anomalies.push(...finalsDrift(parsed.anomalies));
         } else {
           anomalies.push(...parsed.anomalies);
           deadSkips += parsed.deadSkips.length;
@@ -1388,6 +1499,13 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
             }
           }
         }
+        // The finals this payload carries (src/finals.ts), after its games
+        // and teams writes so a game it just stored takes its final in the
+        // same batch: one statement, writing game_finals only and only for
+        // contests in games, built when its chunk is sent so a final is
+        // stamped when it is written. It never writes for a game without a
+        // final.
+        if (finalsReady) statements.push(harvestItem(db, parsed.results, finalsSince));
       }
       statements.push(settleDone(db, o.item, nowIso));
       processed++;
@@ -1413,7 +1531,15 @@ export async function tick(env: Env, trigger: "cron" | "admin"): Promise<TickRep
   // The continuous missing-program audit (report B.5): an unlisted
   // California school whose own payload shows no 8-man league or division.
   if (audit.length > 0) console.log(`run ${run.run_id} unlisted CA schools not 8-man:`, audit.slice(0, 20));
-  if (anomalies.length > 0) console.log(`run ${run.run_id} anomalies:`, anomalies.slice(0, 20));
+  // Drift (finalsDrift: the parser's result lines and dead signals that
+  // disagree) gets its own line ahead of the rest: a tick of 250 pages also
+  // carries a routine "neutral ..." line for every neutral-site game, which
+  // would otherwise fill the 20-line window and hide it.
+  const drift = finalsDrift(anomalies);
+  const driftSet = new Set(drift);
+  const routine = anomalies.filter((a) => !driftSet.has(a));
+  if (drift.length > 0) console.log(`run ${run.run_id} drift:`, drift.slice(0, 20));
+  if (routine.length > 0) console.log(`run ${run.run_id} anomalies:`, routine.slice(0, 20));
 
   if (breakerTripped(pool)) return tripRun(db, run, pool, "active");
 
@@ -1888,14 +2014,19 @@ export async function patchTick(
   const pool =
     items.length > 0 ? await fetchPool(env, items, run.build_id, nowMs + FETCH_BUDGET_MS) : EMPTY_POOL;
   const outcomes = pool.outcomes;
-  const statements: D1PreparedStatement[] = releaseUnstarted(db, items, pool, nowIso);
+  const statements: BatchItem[] = releaseUnstarted(db, items, pool, nowIso);
   const anomalies: string[] = [];
   let processed = 0;
   let notFound = 0;
   let deadCandidates = 0;
-  // Only the record and the dead skips are read here, and dead skips are
-  // collected before the season filter, so the window cannot hide a ghost.
+  // Only the record, the dead skips and the finals are read here; dead skips
+  // and finals are collected before the season filter, so the window cannot
+  // hide a ghost or a final.
   const season = seasonWindow(todayEt(Date.parse(run.started_at)));
+  // As in tick(): finals are stored only once migration 0006 is in, and a
+  // patch reads without a cache buster too.
+  const finalsReady = outcomes.some((o) => o.kind === "ok") && (await hasTable(db, "game_finals"));
+  const finalsSince = uncachedSince(nowMs);
 
   // The ghost sweep keys board visibility off the latest done full run.
   // The hide guard below uses last_seen_run >= serving because that is the
@@ -1923,12 +2054,12 @@ export async function patchTick(
         continue;
       }
       const parsed = parseSchedule(o.payload, season);
-      // Beyond the ghost sweep below and the national ranks at finalize,
-      // the patch path writes exactly one thing: the owning team's record,
-      // with its schedule_at and a monotonic updated_at (recordWrite,
-      // shared with the full path). games upserts, teamsSeen identity
-      // fills, and every other full-path side effect are intentionally
-      // absent; see the PATCH_CRON block comment.
+      // Beyond the ghost sweep and the finals below and the national ranks
+      // at finalize, the patch path writes exactly one thing: the owning
+      // team's record, with its schedule_at and a monotonic updated_at
+      // (recordWrite, shared with the full path). games upserts, teamsSeen
+      // identity fills, and every other full-path side effect are
+      // intentionally absent; see the PATCH_CRON block comment.
       const owner = JSON.parse(o.item.payload ?? "{}").schoolId as string | undefined;
       // As on the full path, a payload whose teamContext names another
       // school writes nothing for the queued team: recordWrite stamps
@@ -1941,12 +2072,13 @@ export async function patchTick(
       } else {
         anomalies.push(`no record harvested from ${o.item.url}`);
       }
-      // Ghost sweep: hide contests this payload marks Deleted or Canceled
-      // while their games row is still board-visible. Rows that are absent
-      // from games or already off the board fall through the WHERE and stay
-      // untouched, and hidden_at IS NULL keeps the first hide timestamp.
-      // Nothing in the patch path ever clears hidden_at; the next full
-      // sweep's finalize un-hides contests it re-saw alive.
+      // Ghost sweep: hide contests this payload marks dead (deleted, see
+      // deadReason in src/scrape.ts) while their games row is still
+      // board-visible. Rows that are absent from games or already off the
+      // board fall through the WHERE and stay untouched, and hidden_at IS
+      // NULL keeps the first hide timestamp. Nothing in the patch path ever
+      // clears hidden_at; the next full sweep's finalize un-hides contests
+      // it re-saw alive.
       if (serving) {
         for (const dead of parsed.deadSkips) {
           deadCandidates++;
@@ -1960,6 +2092,12 @@ export async function patchTick(
           );
         }
       }
+      // The finals this payload carries, exactly as on the full path
+      // (src/finals.ts): game_finals only, score data only, never games.
+      // The patch logs no other parser drift, so the finals' drift is
+      // logged here or it would go unseen.
+      if (finalsReady) statements.push(harvestItem(db, parsed.results, finalsSince));
+      anomalies.push(...finalsDrift(parsed.anomalies));
       statements.push(settleDone(db, o.item, nowIso));
       processed++;
     } catch (err) {

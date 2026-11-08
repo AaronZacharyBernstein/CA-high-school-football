@@ -264,17 +264,40 @@ export function parseNatlPage(payload: unknown): { rows: NatlRankRow[]; lastUpda
 // ---------------------------------------------------------------------------
 // Schedule parsing
 
-// Contest tuple indices (41-slot tuples).
+// Contest tuple indices (41-slot tuples). The slot names in these comments
+// are MaxPreps' own, read off a payload's featuredGameData block (a named
+// copy of one contest) on 2026-11-07.
 const C_TEAMS = 0;
 const C_ID = 1;
+// isDeleted: true on exactly the contests whose state code is 1.
+const C_IS_DELETED = 3;
+// hasResult: true on every final. Dead contests can carry it too, with a
+// stale or junk result, so it is only read once a contest is known live.
+const C_HAS_RESULT = 4;
 const C_KICKOFF = 11;
+// contestState, one of CONTEST_STATE.
+const C_CONTEST_STATE = 15;
 const C_BOX = 18;
 const C_TYPE = 21;
-const C_STATE = 28;
+// reasonWhyCannotEnterScores. Pregame and deleted contests read
+// "ContestState is Pregame." or "ContestState is Deleted." here, which is
+// why the parser has taken it as a status since Phase 1, but it is not one:
+// finals and in-progress games carry "", a state-restriction sentence (on
+// games hosted in AZ, UT, CO or FL) or "Contest is bound to a tournament.".
+// It still feeds games.status and the dead check's fallback match.
+const C_REASON = 28;
 
 // Team tuple indices (32-slot tuples). t[4] looks like a home/away flag but
-// is actually the listing position; t[11] is the reliable isAway flag.
+// is actually the listing position; t[11] is the reliable isAway flag
+// (MaxPreps' homeAwayType: 0 home, 1 away, 2 on both teams at a neutral
+// site).
 const T_SCHOOL_ID = 1;
+// result: "W", "L" or "T" once the game is final, null before.
+const T_RESULT = 5;
+// score: integer points once the game is final (0 is a real shutout).
+const T_SCORE = 6;
+// isForfeit: true on the team that forfeited, which is always the loser.
+const T_IS_FORFEIT = 8;
 const T_IS_AWAY = 11;
 const T_LINK = 13;
 const T_NAME = 14;
@@ -284,6 +307,23 @@ const T_ZIP = 18;
 const T_MASCOT = 20;
 
 type Tuple = unknown[];
+
+// contestState codes (c[15]), checked against MaxPreps' own game pages on
+// 2026-11-07. MaxPreps has no canceled or postponed state: a canceled game
+// becomes a deleted contest, and a rescheduled one becomes a deleted
+// contest plus a new contest id. Any other value is payload drift.
+export const CONTEST_STATE = {
+  deleted: 1,
+  pregame: 2,
+  // Live. None of the 9 live contests seen on 2026-11-07 carried a partial
+  // score, or any result field at all.
+  inProgress: 3,
+  final: 4,
+  // Kickoff has passed but nobody has reported a score yet.
+  noResult: 5,
+} as const;
+
+const KNOWN_STATES = new Set<unknown>(Object.values(CONTEST_STATE));
 
 export interface ParsedGame {
   contestId: string;
@@ -310,10 +350,41 @@ export interface TeamSeen {
   mascotUrl: string | null;
 }
 
-// A contest whose c[28] marks it soft-removed, with the raw state string.
+// A soft-removed contest (see deadReason). state is the raw c[28] text when
+// it has any, else the signal that caught it: "state code 1" or "deleted
+// flag".
 export interface DeadContest {
   contestId: string;
   state: string;
+}
+
+// A final score with the school ids it belongs to. Home and away come from
+// assignRoles, the same assignment games rows use, so homeId and awayId
+// always equal the games row's home_id and away_id. winnerId is the team
+// MaxPreps gives the W, null on a tie. It never comes from comparing
+// points: a forfeit posts nominal points (2-0, 1-0, 7-0, even 0-0) or keeps
+// an overturned on-field score where the winner has fewer (Golden West W 27
+// at Buchanan L 63). forfeitId is the team MaxPreps marks isForfeit. Some
+// forfeits carry no flag at all (7 of the 46 the 2026-11-07 research pass
+// found) and post a plain 2-0, which is also how MaxPreps' own pages show
+// them.
+export interface FinalScore {
+  awayId: string;
+  awayScore: number;
+  homeId: string;
+  homeScore: number;
+  winnerId: string | null;
+  forfeitId: string | null;
+}
+
+// What one contest says about its result. state is the raw contestState
+// code (see CONTEST_STATE), null when it is not an integer. final is set
+// only on a valid final (see finalOf), never on a dead contest.
+export interface ContestResult {
+  contestId: string;
+  state: number | null;
+  dead: boolean;
+  final: FinalScore | null;
 }
 
 // Venue-local date bounds (YYYY-MM-DD, inclusive) of the season a sweep
@@ -344,12 +415,17 @@ export interface ParsedSchedule {
   // rankings-harvested record with this one. Null when absent or malformed.
   ownerRecord: string | null;
   anomalies: string[];
-  // One entry per soft-removed (Deleted or Canceled) contest. Kept separate
-  // from anomalies because these are routine (most schedules carry at least
-  // one) and would flood the engine's bounded anomaly log window; the engine
+  // One entry per soft-removed contest (see deadReason). Kept separate from
+  // anomalies because these are routine (most schedules carry at least one)
+  // and would flood the engine's bounded anomaly log window; the engine
   // logs their count as a single line instead. Patch runs also use the ids
   // to hide board-visible ghosts (the engine's ghost sweep).
   deadSkips: DeadContest[];
+  // One entry per contest of type "Game" with a contest id, whatever its
+  // date or teams: the season window, undated and placeholder filters decide
+  // what the board stores, not whether a played game has a final. Dead
+  // contests are listed with final null, and their results are never read.
+  results: ContestResult[];
   // Contest ids dropped for a kickoff outside the season window, and for a
   // placeholder or empty team (see isPlaceholderTeam). Routine like
   // deadSkips, so they are counted rather than logged as anomalies.
@@ -358,11 +434,14 @@ export interface ParsedSchedule {
   // Contest ids MaxPreps has not dated yet, skipped because they cannot be
   // bucketed on a day; counting them keeps newly posted games (playoff
   // brackets especially) visible until a date is set. tbaSkips is the form
-  // actually observed: kickoff 1900-01-01 with c[28] "Date is TBA." (some
-  // are stale leftovers of a game dated in a separate contest, as in the
-  // Vista del Lago fixture). tbdSkips is a null c[11], which the parser has
-  // always tolerated but no payload has shown yet. A non-null kickoff that
-  // fails the format check is payload drift and stays an anomaly.
+  // actually observed: kickoff 1900-01-01 with c[28] "Date is TBA.". The
+  // stale leftovers of a game dated in a separate contest (as in the Vista
+  // del Lago fixture) are deleted contests, so since 2026-11-07 they count
+  // as deadSkips instead; all 5 date-TBA contests in that day's capture of
+  // the 1,532 tracked schedules were such leftovers. tbdSkips is a null
+  // c[11], which the parser has always tolerated but no payload has shown
+  // yet. A non-null kickoff that fails the format check is payload drift
+  // and stays an anomaly.
   tbaSkips: string[];
   tbdSkips: string[];
   // Division, league, size and state rank of the team whose schedule page
@@ -477,11 +556,126 @@ export function isEightManProgram(ctx: TeamContext): boolean {
 }
 
 // Soft-removed contests are not dropped from schedule payloads: they linger
-// with full team data and a plausible kickoff, but c[28] says Deleted, the
-// box URL is null, and their game pages 404. Canceled games are equally dead.
-// Match the raw c[28] string case-insensitively so casing or sentence drift
-// cannot leak one through; every skip is recorded in deadSkips.
+// with full team data, a plausible kickoff and sometimes a stale or junk
+// result (Ayala 60 at St. John Bosco 59, a game that never happened), but
+// the box URL is null and their game pages 404 or redirect to another
+// contest of one of the teams. Canceled and rescheduled games end up the
+// same way (see CONTEST_STATE). The primary signal is the state code 1 or
+// the isDeleted flag, which agreed on all 1,032 dead contests of the
+// 2026-11-07 capture of the 1,532 tracked schedules. Matching c[28] stays
+// as a fallback in case those slots drift: it is the original Phase 1 rule
+// (case-insensitive, raw string, Canceled included though never seen), and
+// it misses dead contests whose c[28] reads "Date is TBA." (a deleted game
+// whose date was cleared) or "Game has multi teams or invalid dual teams."
+// (deleted bye weeks and open slots with a null-identity opponent). Every
+// skip is recorded in deadSkips.
 const DEAD_STATE_RE = /deleted|cancell?ed/i;
+
+// Why a contest is dead, or null when it is live. Called before anything
+// else reads the contest, whose teams can be null-identity stand-ins and
+// whose results can be junk. Any one of the three signals makes a contest
+// dead, but a dead contest carries both primary ones: one of them alone,
+// or the c[28] match alone, is payload drift. It still counts as dead, and
+// that takes the game off the board (the patch's ghost sweep hides it) and
+// stops its finals checks, so it is logged as a "state" anomaly, which the
+// sweep, the patch and the finals fetches all keep (finalsDrift in
+// src/finals.ts). None of the 11,016 contests of the 2026-11-07 capture
+// raised it.
+function deadReason(c: Tuple, contestId: string, anomalies: string[]): string | null {
+  const reason = String(c[C_REASON] ?? "");
+  const code = c[C_CONTEST_STATE] === CONTEST_STATE.deleted;
+  const flag = c[C_IS_DELETED] === true;
+  if (!code && !flag && !DEAD_STATE_RE.test(reason)) return null;
+  if (!code || !flag) {
+    anomalies.push(
+      `state ${contestId}: dead signals disagree (contest state ${JSON.stringify(c[C_CONTEST_STATE])}, ` +
+        `isDeleted ${JSON.stringify(c[C_IS_DELETED])}, c[28] ${JSON.stringify(reason)}), skipped as dead`,
+    );
+  }
+  if (reason.trim() !== "") return reason;
+  return code ? "state code 1" : "deleted flag";
+}
+
+// Home and away from t[11]. Equal values on both teams (2 and 2 in every
+// payload seen) mean a neutral site with no home team, so the first-listed
+// team takes the home slot and supplies the venue for the timezone, as
+// MaxPreps' game pages do. Games rows and finals both use this, so a final's
+// home and away ids are always the games row's.
+function assignRoles(first: Tuple, second: Tuple): { home: Tuple; away: Tuple; neutral: boolean } {
+  if (first[T_IS_AWAY] === second[T_IS_AWAY]) return { home: first, away: second, neutral: true };
+  if (first[T_IS_AWAY] === 1) return { home: second, away: first, neutral: false };
+  return { home: first, away: second, neutral: false };
+}
+
+// The most points a final may carry. Real finals stay far below it (96 was
+// the highest of the 9,554 finals in the 2026-11-07 capture), while a dead
+// row there carried 1584-0, so anything outside 0..199 is drift.
+const MAX_POINTS = 199;
+
+const isPoints = (v: unknown): v is number =>
+  Number.isInteger(v) && (v as number) >= 0 && (v as number) <= MAX_POINTS;
+
+// One W and one L, or T on both teams for a tie (Valley Christian 35 at
+// Gahr 35 on 2026-08-21).
+function lettersAgree(a: unknown, b: unknown): boolean {
+  return (a === "W" && b === "L") || (a === "L" && b === "W") || (a === "T" && b === "T");
+}
+
+// MaxPreps leaves an unset result field null.
+const present = (v: unknown): boolean => v !== null && v !== undefined && v !== "";
+
+const schoolIdOf = (t: Tuple): string => String(t[T_SCHOOL_ID] ?? "");
+
+// The final of a live contest: state 4 with hasResult set, the letters W
+// and L (or T and T), and integer points within MAX_POINTS on both teams,
+// each kept with its team's school id. A state 4 contest that fails any of
+// it is payload drift: it is logged and yields no final. So is result data
+// on a contest in any other state, which is ignored.
+function finalOf(c: Tuple, contestId: string, anomalies: string[]): FinalScore | null {
+  const state = c[C_CONTEST_STATE];
+  const teams = c[C_TEAMS];
+  const pair =
+    Array.isArray(teams) && teams.length === 2 && teams.every(Array.isArray) ? (teams as [Tuple, Tuple]) : null;
+  if (state !== CONTEST_STATE.final) {
+    const resultData =
+      c[C_HAS_RESULT] === true || (pair ?? []).some((t) => present(t[T_RESULT]) || present(t[T_SCORE]));
+    if (resultData) anomalies.push(`result ${contestId}: state ${JSON.stringify(state)} with result data, ignored`);
+    return null;
+  }
+  const drift = (why: string): null => {
+    anomalies.push(`final ${contestId}: ${why}, no final read`);
+    return null;
+  };
+  if (c[C_HAS_RESULT] !== true) return drift(`state 4 with hasResult ${JSON.stringify(c[C_HAS_RESULT])}`);
+  if (!pair) return drift("expected 2 team tuples");
+  const { home, away } = assignRoles(pair[0], pair[1]);
+  if (!lettersAgree(home[T_RESULT], away[T_RESULT])) {
+    return drift(`result letters ${JSON.stringify([home[T_RESULT], away[T_RESULT]])}`);
+  }
+  if (!isPoints(home[T_SCORE]) || !isPoints(away[T_SCORE])) {
+    return drift(`points ${JSON.stringify([home[T_SCORE], away[T_SCORE]])}`);
+  }
+  const homeId = schoolIdOf(home);
+  const awayId = schoolIdOf(away);
+  if (/^[0-]*$/.test(homeId) || /^[0-]*$/.test(awayId) || homeId === awayId) {
+    return drift(`school ids ${JSON.stringify([homeId, awayId])}`);
+  }
+  // The flag has only ever been seen on the L team, alone.
+  const flagged = [home, away].filter((t) => t[T_IS_FORFEIT] === true);
+  if (flagged.length === 2 || flagged.some((t) => t[T_RESULT] !== "L")) {
+    anomalies.push(`forfeit ${contestId}: isForfeit on ${flagged.length === 2 ? "both teams" : "a team without the L"}`);
+  }
+  const winner = [home, away].find((t) => t[T_RESULT] === "W");
+  return {
+    awayId,
+    awayScore: away[T_SCORE] as number,
+    homeId,
+    homeScore: home[T_SCORE] as number,
+    winnerId: winner ? schoolIdOf(winner) : null,
+    forfeitId: flagged.length === 1 ? schoolIdOf(flagged[0]) : null,
+  };
+}
+
 const KICKOFF_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/;
 // The kickoff date MaxPreps gives a contest whose date is not set yet
 // ("Date is TBA."). Keyed on the date alone, so drift in the c[28] wording
@@ -526,6 +720,7 @@ export function parseSchedule(payload: unknown, season: SeasonWindow): ParsedSch
   const placeholderSkips: string[] = [];
   const tbaSkips: string[] = [];
   const tbdSkips: string[] = [];
+  const results: ContestResult[] = [];
 
   for (const c of contests) {
     const contestId = String(c[C_ID] ?? "");
@@ -534,12 +729,18 @@ export function parseSchedule(payload: unknown, season: SeasonWindow): ParsedSch
       anomalies.push(`skip ${contestId}: contest type ${JSON.stringify(type)}`);
       continue;
     }
-    const stateRaw = String(c[C_STATE] ?? "");
-    if (DEAD_STATE_RE.test(stateRaw)) {
-      deadSkips.push({ contestId, state: stateRaw });
+    const code = c[C_CONTEST_STATE];
+    if (!KNOWN_STATES.has(code)) anomalies.push(`state ${contestId}: unknown contest state ${JSON.stringify(code)}`);
+    const state = Number.isInteger(code) ? (code as number) : null;
+    const dead = deadReason(c, contestId, anomalies);
+    if (dead !== null) {
+      deadSkips.push({ contestId, state: dead });
+      if (contestId) results.push({ contestId, state, dead: true, final: null });
       continue;
     }
-    const status = CONTEST_STATE_RE.exec(stateRaw)?.[1] ?? "Unknown";
+    // Before the board's filters, so a final is read off every live game.
+    if (contestId) results.push({ contestId, state, dead: false, final: finalOf(c, contestId, anomalies) });
+    const status = CONTEST_STATE_RE.exec(String(c[C_REASON] ?? ""))?.[1] ?? "Unknown";
 
     const kickoff = c[C_KICKOFF];
     if (kickoff == null) {
@@ -586,22 +787,9 @@ export function parseSchedule(payload: unknown, season: SeasonWindow): ParsedSch
       }
     }
 
-    let home: Tuple;
-    let away: Tuple;
-    let neutral = false;
-    if (first[T_IS_AWAY] === second[T_IS_AWAY]) {
-      // Neutral site: no home team designated. Use the first-listed team's
-      // location for the timezone and flag the game.
-      neutral = true;
-      home = first;
-      away = second;
+    const { home, away, neutral } = assignRoles(first, second);
+    if (neutral) {
       anomalies.push(`neutral ${contestId}: both teams have isAway=${JSON.stringify(first[T_IS_AWAY])}`);
-    } else if (first[T_IS_AWAY] === 1) {
-      away = first;
-      home = second;
-    } else {
-      home = first;
-      away = second;
     }
 
     const venueState = (home[T_STATE] as string | null) ?? null;
@@ -635,6 +823,7 @@ export function parseSchedule(payload: unknown, season: SeasonWindow): ParsedSch
     ownerRecord: ownerRecordFrom(payload),
     anomalies,
     deadSkips,
+    results,
     dateSkips,
     placeholderSkips,
     tbaSkips,

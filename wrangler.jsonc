@@ -47,7 +47,22 @@
     // cron's 0=Sunday: numeric days here fired a day early until 2026-08-12.
     // Named days are unambiguous; keep them. Every tick within a window
     // drains one queue batch; the first tick seeds the run.
-    "crons": ["* 3-4 * * MON", "* 19-20 * * THU", "* 12-13 * * FRI", "* 16-17 * 11-12 TUE", "* 16-17 * 11-12 SAT", "* 14-15 * * *"]
+    // Last, the hourly finals check, a short job and not a window (added
+    // 2026-11-07; routed to finalsTick in src/finals.ts by exact event.cron
+    // match against FINALS_CRON; keep the two strings identical):
+    //   30 * * * * = minute 30 of every hour, a single tick of a minute or
+    //   two. It looks up only the board games whose final check is due (12
+    //   hours after kickoff, then every 6 hours, 9 checks at most), through
+    //   the Fetcher DO, and writes only score data (game_finals and
+    //   finals_log), never games visibility. It idles while a sweep or
+    //   patch run is live and worked (seeding, patch_seeding, or active
+    //   and patch_active with a batch claimed in the last 10 minutes;
+    //   those runs store the finals they parse themselves) and during the
+    //   circuit breaker's cooldown. The deploy gates (npm run deploy and
+    //   deploy:logos, SHORT_CRONS in scripts/deploy-logos.mjs) give it no
+    //   window, which would refuse deploys all day; they refuse only while
+    //   /api/meta lists a finals check as running.
+    "crons": ["* 3-4 * * MON", "* 19-20 * * THU", "* 12-13 * * FRI", "* 16-17 * 11-12 TUE", "* 16-17 * 11-12 SAT", "* 14-15 * * *", "30 * * * *"]
   },
   "durable_objects": {
     "bindings": [

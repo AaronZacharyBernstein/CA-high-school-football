@@ -1,10 +1,13 @@
-// Shared "Preview made" marks (spec 2026-10-01): one flag per game, seen by
-// everyone who uses the site and changed by anyone (GET and PUT /api/marks,
-// src/api.ts). This store is the frontend's single source for them: the
-// Games tab, the Game Preview picker and the Game Preview card all read it,
-// so a tick shows everywhere at once. No React or DOM here (the browser
-// hooks it needs are passed in), so the root test suite drives it
-// (test/marks.test.ts); MarkBox.tsx holds the page's instance.
+// Shared per-game marks: "Preview made" (spec 2026-10-01; GET and PUT
+// /api/marks, src/api.ts) and "Final made" (spec 2026-11-07; GET and PUT
+// /api/final-marks), one flag per game, seen by everyone who uses the site
+// and changed by anyone. Both work the same way, so one class serves both,
+// set up per mark by a MarksConfig. Each store is the frontend's single
+// source for its mark: the Games tab, the prompt pickers and the prompt
+// cards all read it, so a tick shows everywhere at once. No React or DOM here
+// (the browser hooks it needs are passed in), so the root test suite drives
+// it (test/marks.test.ts, the whole suite for both marks); MarkBox.tsx holds
+// the page's two instances.
 //
 // Writes are optimistic: the box flips at once, and a failed write reverts
 // it and reports the failure. Each write sets an explicit state, never a
@@ -17,6 +20,17 @@
 // from before), and never while it is hidden. A poll reports the date's
 // checked and cleared games; a game it does not mention keeps its state
 // (never marked, or moved to another date since its list was fetched).
+//
+// "Final made" also carries a changed flag: the game's stored final changed
+// after the box was checked (a correction read from MaxPreps), so the
+// graphic made from it is out of date. The server clears it only when the
+// box is unchecked and checked again; a click here clears it at once, since
+// a click always does one or the other, and the write's answer then says
+// what the server holds. A poll or a write's answer carries the flag but not
+// the corrected score, so the store tells onChanged's listeners when a
+// game's flag turns on there (App then loads the lists that show the game
+// again, and the new score arrives with the badge); a list that turns it on
+// brings the score itself.
 //
 // Ordering: each read takes a number from one counter when it starts, and
 // each write when it lands; a game's value is replaced only by a newer
@@ -40,12 +54,33 @@ export interface MarksEnv {
   win: Listenable;
 }
 
-// What a /api/games game carries for the store. made is absent from a
-// worker that predates the marks.
+// What a /api/games game carries for the stores. Each field is absent from
+// a worker that predates its mark.
 export interface GameMark {
   contestId: string;
   made?: boolean;
+  finalMade?: boolean;
+  finalChanged?: boolean;
 }
+
+// Which mark a store holds.
+export interface MarksConfig {
+  // GET <endpoint>?date=YYYY-MM-DD polls a date, PUT <endpoint> writes.
+  endpoint: string;
+  // The /api/games field that carries the mark.
+  field: "made" | "finalMade";
+  // Final marks only: the /api/games field with the changed flag. The polls
+  // then also list the date's changed games (changed, a subset of made), and
+  // a write's answer says whether its game is changed.
+  changedField?: "finalChanged";
+}
+
+export const PREVIEW_MARKS: MarksConfig = { endpoint: "/api/marks", field: "made" };
+export const FINAL_MARKS: MarksConfig = {
+  endpoint: "/api/final-marks",
+  field: "finalMade",
+  changedField: "finalChanged",
+};
 
 // The latest write that failed (and was reverted); seq grows with each.
 export interface MarkFailure {
@@ -56,9 +91,13 @@ export interface MarkFailure {
 
 interface Known {
   made: boolean;
+  // Only ever true on a checked game.
+  changed: boolean;
   // The counter value of the read or write it came from.
   at: number;
 }
+
+const ids = (x: unknown): x is string[] => Array.isArray(x) && x.every((id) => typeof id === "string");
 
 export class Marks {
   private clock = 0;
@@ -71,11 +110,15 @@ export class Marks {
   private polling = new Map<string, AbortController>();
   private timer: unknown = null;
   private listeners = new Set<() => void>();
+  private changeListeners = new Set<(ids: string[], date: string | null) => void>();
   private failed: MarkFailure | null = null;
   private failures = 0;
   private disposed = false;
 
-  constructor(private env: MarksEnv) {
+  constructor(
+    private env: MarksEnv,
+    private config: MarksConfig = PREVIEW_MARKS,
+  ) {
     env.doc.addEventListener("visibilitychange", this.onShow);
     env.win.addEventListener("focus", this.onShow);
   }
@@ -93,7 +136,22 @@ export class Marks {
   // newest state read or written.
   isMade = (id: string): boolean => this.want.get(id) ?? this.known.get(id)?.made ?? false;
 
+  // Whether the game's final changed after its box was checked (final marks
+  // only; always false for Preview made): false while a click's write is
+  // out, else the newest state read or written.
+  isChanged = (id: string): boolean => !this.want.has(id) && (this.known.get(id)?.changed ?? false);
+
   failure = (): MarkFailure | null => this.failed;
+
+  // Final marks only: fn hears the games whose changed flag a poll (date:
+  // the polled date) or a write's answer (date: null) turned on, once per
+  // turn. Returns the unsubscribe function.
+  onChanged = (fn: (ids: string[], date: string | null) => void): (() => void) => {
+    this.changeListeners.add(fn);
+    return () => {
+      this.changeListeners.delete(fn);
+    };
+  };
 
   clearFailure = (seq: number): void => {
     if (this.failed?.seq !== seq) return;
@@ -107,11 +165,15 @@ export class Marks {
   readStamp = (): number => ++this.clock;
 
   ingest = (games: readonly GameMark[], stamp: number): void => {
-    let changed = false;
+    const { field, changedField } = this.config;
+    let dirty = false;
     for (const g of games) {
-      if (typeof g.made === "boolean") changed = this.learn(g.contestId, g.made, stamp) || changed;
+      const made = g[field];
+      if (typeof made !== "boolean") continue;
+      const changed = changedField !== undefined && g[changedField] === true;
+      dirty = this.learn(g.contestId, made, changed, stamp) || dirty;
     }
-    if (changed) this.emit();
+    if (dirty) this.emit();
   };
 
   // Polls the date while anything watches it (the page showing it is on
@@ -151,6 +213,7 @@ export class Marks {
     this.env.doc.removeEventListener("visibilitychange", this.onShow);
     this.env.win.removeEventListener("focus", this.onShow);
     this.listeners.clear();
+    this.changeListeners.clear();
   }
 
   // --- internals -----------------------------------------------------------
@@ -163,13 +226,30 @@ export class Marks {
     return this.env.doc.visibilityState === "visible";
   }
 
-  // Keeps a value only over an older one. True when the shown state changed.
-  private learn(id: string, made: boolean, at: number): boolean {
+  // What a game's box and badge show, as one comparable value.
+  private shown(id: string): number {
+    return (this.isMade(id) ? 1 : 0) + (this.isChanged(id) ? 2 : 0);
+  }
+
+  // The changed flag as last read or written (a click's write still out
+  // aside).
+  private knownChanged(id: string): boolean {
+    return this.known.get(id)?.changed ?? false;
+  }
+
+  private tellChanged(ids: string[], date: string | null): void {
+    if (ids.length === 0) return;
+    for (const fn of [...this.changeListeners]) fn(ids, date);
+  }
+
+  // Keeps a value only over an older one. True when what the game shows
+  // changed.
+  private learn(id: string, made: boolean, changed: boolean, at: number): boolean {
     const k = this.known.get(id);
     if (k && k.at > at) return false;
-    const before = this.isMade(id);
-    this.known.set(id, { made, at });
-    return this.isMade(id) !== before;
+    const before = this.shown(id);
+    this.known.set(id, { made, changed: made && changed, at });
+    return this.shown(id) !== before;
   }
 
   // A JSON request that settles within REQUEST_TIMEOUT_MS whatever the
@@ -213,14 +293,22 @@ export class Marks {
     this.polling.set(date, ctl);
     const stamp = ++this.clock;
     try {
-      const { ok, body } = await this.request(`/api/marks?date=${date}`, { cache: "no-store" }, ctl);
-      const b = body as { date?: unknown; made?: unknown; unmade?: unknown } | null;
-      const ids = (x: unknown): x is string[] => Array.isArray(x) && x.every((id) => typeof id === "string");
+      const { ok, body } = await this.request(`${this.config.endpoint}?date=${date}`, { cache: "no-store" }, ctl);
+      const b = body as { date?: unknown; made?: unknown; unmade?: unknown; changed?: unknown } | null;
       if (!ok || !b || b.date !== date || !ids(b.made) || !ids(b.unmade) || this.disposed) return;
-      let changed = false;
-      for (const id of b.made) changed = this.learn(id, true, stamp) || changed;
-      for (const id of b.unmade) changed = this.learn(id, false, stamp) || changed;
-      if (changed) this.emit();
+      // A final marks poll without its changed list is malformed too.
+      if (this.config.changedField !== undefined && !ids(b.changed)) return;
+      const changed = new Set(this.config.changedField !== undefined ? (b.changed as string[]) : []);
+      let dirty = false;
+      const turned: string[] = [];
+      for (const id of b.made) {
+        const was = this.knownChanged(id);
+        dirty = this.learn(id, true, changed.has(id), stamp) || dirty;
+        if (!was && this.knownChanged(id)) turned.push(id);
+      }
+      for (const id of b.unmade) dirty = this.learn(id, false, false, stamp) || dirty;
+      if (dirty) this.emit();
+      this.tellChanged(turned, date);
     } catch {
       // Offline, timed out or replaced: the next poll tries again.
     } finally {
@@ -264,15 +352,21 @@ export class Marks {
     if (made === undefined) return;
     this.sending.add(id);
     let ok = false;
+    let turned = false;
     try {
-      const r = await this.request("/api/marks", {
+      const r = await this.request(this.config.endpoint, {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ contestId: id, made }),
       });
-      const b = r.body as { contestId?: unknown; made?: unknown } | null;
+      const b = r.body as { contestId?: unknown; made?: unknown; changed?: unknown } | null;
       if (r.ok && b && b.contestId === id && typeof b.made === "boolean") {
-        this.learn(id, b.made, ++this.clock);
+        // A missing changed reads as false, what a click leaves. A true one
+        // means the server already held the box checked (another session
+        // checked it) over a final corrected since.
+        const was = this.knownChanged(id);
+        this.learn(id, b.made, this.config.changedField !== undefined && b.changed === true, ++this.clock);
+        turned = !was && this.knownChanged(id);
         ok = true;
       }
     } catch {
@@ -280,6 +374,7 @@ export class Marks {
     }
     this.sending.delete(id);
     if (this.disposed) return;
+    if (turned) this.tellChanged([id], null);
     const latest = this.want.get(id);
     if (latest !== undefined && latest !== made) {
       // Clicked again while this write was out: send the newest state.

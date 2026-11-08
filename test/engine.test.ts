@@ -1359,12 +1359,17 @@ describe("full sweep junk filters and the natl_rank reset", () => {
     const report = await tick(env, "admin");
     expect(report.state).toBe("done");
     expect(report.processed).toBe(3);
-    expect(report.deadSkips).toBe(2);
-    // Vista del Lago's 1900-01-01 "Date is TBA" contest is undated, not junk.
+    // Florin's two Deleted contests, plus two contests that only the state
+    // code and isDeleted flag mark dead (the dead check reads them first
+    // since 2026-11-07): Vista del Lago's 1900-01-01 leftover, whose c[28]
+    // reads "Date is TBA." and which used to count as tbaSkips, and Florin's
+    // null-identity contest, which used to count as placeholderSkips.
+    expect(report.deadSkips).toBe(4);
     expect(report.dateSkips).toBe(0);
-    expect(report.tbaSkips).toBe(1);
+    expect(report.tbaSkips).toBe(0);
     expect(report.tbdSkips).toBe(0);
-    expect(report.placeholderSkips).toBe(2);
+    // Central West's "Varsity Opponent" contest, a live one.
+    expect(report.placeholderSkips).toBe(1);
 
     const stamped = f.db
       .prepare("SELECT contest_id FROM games WHERE last_seen_run=2")
@@ -2847,6 +2852,91 @@ describe("California-first full run", () => {
       .filter((file) => readFileSync(join(srcDir, file), "utf8").includes("preview_marks"))
       .sort();
     expect(naming).toEqual(["api.ts"]);
+  });
+
+  // --- Final scores and "Final made" marks survive every run (spec 2026-11-07)
+
+  // ca1's schedule with g-ca as a final, Truckee's with g-nv deleted.
+  const finalCa = (routes: Record<string, RouteResult>, points: [number, number] = [28, 7]) => {
+    const payload = JSON.parse(routes[sched("ca1", "CA")].body);
+    const c = payload.pageProps.contests.find((x: unknown[]) => x[1] === "g-ca") as unknown[];
+    const [home, away] = c[0] as unknown[][];
+    [c[15], c[4], c[28]] = [4, true, ""];
+    [home[5], home[6], away[5], away[6]] = [points[0] > points[1] ? "W" : "L", points[0], points[0] > points[1] ? "L" : "W", points[1]];
+    routes[sched("ca1", "CA")] = { status: 200, body: JSON.stringify(payload) };
+  };
+  const finalRowsOf = (db: DatabaseSync) => db.prepare("SELECT * FROM game_finals ORDER BY contest_id").all();
+  const finalMarkRows = (db: DatabaseSync) => db.prepare("SELECT * FROM final_marks ORDER BY contest_id").all();
+  const putFinalMark = (env: Env, contestId: string, made: boolean) =>
+    worker.fetch(
+      new Request("https://hs-slate.test/api/final-marks", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ contestId, made }),
+      }),
+      env,
+    );
+
+  it("a full sweep stores a final; a patch that hides the game and another sweep never delete or rewrite it, or a Final made mark", async () => {
+    let routes: Record<string, RouteResult> = {};
+    const { f, env } = world((r) => {
+      routes = r;
+      finalCa(r);
+    });
+    await drive(env);
+    expect(f.db.prepare("SELECT final, away_id, away_score, home_id, home_score, winner_id FROM game_finals WHERE contest_id = 'g-ca'").get()).toEqual({
+      final: 1, away_id: "ca2", away_score: 7, home_id: "ca1", home_score: 28, winner_id: "ca1",
+    });
+    expect((await putFinalMark(env, "g-ca", true)).status).toBe(200);
+    expect((await putFinalMark(env, "g-nv", true)).status).toBe(200);
+    const before = { finals: finalRowsOf(f.db), marks: finalMarkRows(f.db) };
+    f.db.exec(`
+      CREATE TEMP TABLE final_writes (op TEXT, tbl TEXT, contest_id TEXT);
+      CREATE TEMP TRIGGER gf_upd AFTER UPDATE ON game_finals BEGIN INSERT INTO final_writes VALUES ('update', 'game_finals', old.contest_id); END;
+      CREATE TEMP TRIGGER gf_del AFTER DELETE ON game_finals BEGIN INSERT INTO final_writes VALUES ('delete', 'game_finals', old.contest_id); END;
+      CREATE TEMP TRIGGER fm_ins AFTER INSERT ON final_marks BEGIN INSERT INTO final_writes VALUES ('insert', 'final_marks', new.contest_id); END;
+      CREATE TEMP TRIGGER fm_upd AFTER UPDATE ON final_marks BEGIN INSERT INTO final_writes VALUES ('update', 'final_marks', old.contest_id); END;
+      CREATE TEMP TRIGGER fm_del AFTER DELETE ON final_marks BEGIN INSERT INTO final_writes VALUES ('delete', 'final_marks', old.contest_id); END;
+    `);
+    // The patch hides marked g-nv; ca1's final is read again by both runs.
+    deadNv(routes);
+    await drivePatch(env, ["2026-08-14", "2026-08-21"]);
+    expect(run(f.db, 3)!.status).toBe("patch_done");
+    await drive(env);
+    expect(run(f.db, 4)!.status).toBe("done");
+    expect(f.db.prepare("SELECT * FROM final_writes").all()).toEqual([]);
+    expect(finalRowsOf(f.db)).toEqual(before.finals);
+    expect(finalMarkRows(f.db)).toEqual(before.marks);
+  });
+
+  it("the engine never reads final_marks, and runs ahead of migration 0006 store no finals but finish", async () => {
+    let routes: Record<string, RouteResult> = {};
+    const { f, env } = world((r) => {
+      routes = r;
+      finalCa(r);
+    });
+    await drive(env);
+    expect((await putFinalMark(env, "g-ca", true)).status).toBe(200);
+    const marks = finalMarkRows(f.db);
+    f.db.exec("ALTER TABLE final_marks RENAME TO final_marks_away");
+    f.db.exec("ALTER TABLE game_finals RENAME TO game_finals_away");
+    deadNv(routes);
+    await drivePatch(env, ["2026-08-14", "2026-08-21"]);
+    expect(run(f.db, 3)!.status).toBe("patch_done");
+    await drive(env);
+    expect(run(f.db, 4)!.status).toBe("done");
+    expect(
+      f.db.prepare("SELECT run_id, status, COUNT(*) AS n FROM scrape_queue WHERE run_id IN (3, 4) AND status <> 'done' GROUP BY run_id, status").all(),
+    ).toEqual([]);
+    f.db.exec("ALTER TABLE final_marks_away RENAME TO final_marks");
+    expect(finalMarkRows(f.db)).toEqual(marks);
+  });
+
+  it("no engine module names final_marks (only the read API does), and nothing deletes from game_finals", () => {
+    const srcDir = join(HERE, "..", "src");
+    const files = readdirSync(srcDir).map((file) => ({ file, text: readFileSync(join(srcDir, file), "utf8") }));
+    expect(files.filter((x) => x.text.includes("final_marks")).map((x) => x.file)).toEqual(["api.ts"]);
+    expect(files.filter((x) => /DELETE\s+FROM\s+game_finals/i.test(x.text)).map((x) => x.file)).toEqual([]);
   });
 
   describe("Phase 4 mutation killers", () => {

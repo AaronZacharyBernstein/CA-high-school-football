@@ -11,7 +11,8 @@ export interface FieldDef {
   // The visible label, in a group that shows labels (FieldGroup.labels).
   short?: string;
   required?: boolean;
-  // A whole number (the week): numeric keypad, digits only.
+  // A whole number (the week, a score): numeric keypad, digits only (see
+  // numericInput).
   numeric?: boolean;
   // A ranking whose "#" the template already prints: every "#" typed is
   // dropped ("#2" reads 2), and phones get the numeric keypad.
@@ -56,6 +57,9 @@ export interface PromptDef {
   // The file's name without .ts.
   id: string;
   title: string;
+  // The Prompts page selector's label, for a title too long to fit there
+  // ("Top 10"); the selector shows the title otherwise.
+  tab?: string;
   // The reference image, served from web/public.
   image: { src: string; fileName: string; alt: string };
   groups: FieldGroup[];
@@ -71,9 +75,10 @@ export interface PromptDef {
   // inTemplate is set, the template lists the same labels, one per line,
   // under "TITLE:" (validatePrompt checks it word for word).
   checklist: { title: string; items: CheckItem[]; inTemplate: boolean };
-  // "game": the card offers the board's Select a game picker, which fills
-  // the form from a game on the board (web/src/gamePrefill.ts).
-  prefill?: "game";
+  // The card offers the board's Select a game picker, which fills the form
+  // from a game on the board (web/src/gamePrefill.ts): "game" with its
+  // preview values (Game Preview), "final" with its final (Final Score).
+  prefill?: "game" | "final";
 }
 
 export type Values = Record<string, string>;
@@ -115,6 +120,15 @@ export function fieldValue(f: FieldDef, raw: string | undefined): string {
   v = v.replace(/\s+/g, " ").trim();
   if (f.numeric) v = WHOLE.test(v) ? String(Number(v)) : "";
   return v === "" && f.fallback !== undefined ? f.fallback : v;
+}
+
+// What a numeric field keeps of an edit: its digits, so a letter or symbol
+// typed, or pasted around the number (" 51", "Final: 51"), drops. Text that
+// holds two numbers or more ("W 51-14", "5.5") stays as it is, so the field
+// shows it as wrong (fieldValue reads it as empty) instead of quietly
+// keeping part of its digits.
+export function numericInput(raw: string): string {
+  return (raw.match(/\d+/g) ?? []).length > 1 ? raw : raw.replace(/\D/g, "");
 }
 
 // The values after trading two groups' fields, position by position.

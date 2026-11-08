@@ -1,2 +1,6 @@
 # Logos must stay byte for byte (they feed ChatGPT prompts): binary stops core.autocrlf from rewriting SVG line endings.
 cahsfb-logos/** binary
+# The Final Score prompt's source text must stay byte for byte (test/final-score.test.ts checks the template against it): -text stops core.autocrlf from rewriting its line endings.
+fixtures/final-score-prompt.txt -text
+# The Prompts tab's reference images must stay byte for byte (they feed ChatGPT prompts): binary stops core.autocrlf from ever rewriting them.
+web/public/prompts/* binary

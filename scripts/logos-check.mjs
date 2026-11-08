@@ -1542,8 +1542,10 @@ async function realChecks(k0, fresh, site) {
   const gs = await k.ev(`({ tab: [...document.querySelectorAll('[aria-label="Page"] button')].find((b) => b.getAttribute("aria-pressed") === "true")?.textContent, search: location.search, logos: document.getElementById("logos-page")?.hidden, title: document.title })`);
   check(T("the Games tab shows the board, hides Logos, and its URL has no page or logo"), games && gs.tab === "Games" && gs.logos === true && !/(^|[?&])(page|logo)=/.test(gs.search) && gs.title === "hs-slate", gs);
   await k.press(`[aria-label="Page"] button:nth-child(2)`);
-  const prompts = await k.waitFor(`["game-preview-card", "top10-california-card"].every((id) => { const el = document.getElementById(id); return !!el && el.getClientRects().length > 0; })`, 15000);
-  check(T("the Prompts tab shows both prompt cards"), prompts && (await k.pageTab()) === "Prompts");
+  // One prompt card shows at a time (the selector, spec 2026-11-07): Game
+  // Preview, since this page has shown no other.
+  const prompts = await k.waitFor(`(() => { const shown = [...document.querySelectorAll('article[id$="-card"]')].filter((el) => el.getClientRects().length > 0).map((el) => el.id); return shown.length === 1 && shown[0] === "game-preview-card"; })()`, 15000);
+  check(T("the Prompts tab shows the selected prompt's card (Game Preview), and only that one"), prompts && (await k.pageTab()) === "Prompts");
   await k.press(`[aria-label="Page"] button:nth-child(3)`);
   await sleep(400);
   const kept = await k.ev(`({ q: document.querySelector(${JSON.stringify(SEARCH)}).value, url: location.search, hidden: document.getElementById("logos-page").hidden })`);

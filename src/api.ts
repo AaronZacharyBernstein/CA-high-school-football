@@ -20,10 +20,18 @@
 //               on Fridays and the top 10 on other days.
 // The daily patch fetches exactly these games' teams, so the cut and the
 // national order live in board.ts, shared with engine.ts.
+//
+// Final scores (spec 2026-11-07, migrations/0006): each game carries its
+// stored final (game_finals, written by src/finals.ts) mapped onto the
+// board's own away and home teams, its effective kickoff (startsAt), and
+// the shared "Final made" mark (final_marks, written only by PUT
+// /api/final-marks here). src/finals.ts uses the mapping and the kickoff
+// below for the Fetch final button, so the button answers exactly what the
+// board would show; this module imports nothing from it.
 
 import { NATL_ORDER_SQL, natlCut } from "./board";
 import { ENGINE, type Env } from "./engine";
-import { addDays, knownZone, todayPt, tzOffsetMs } from "./util";
+import { addDays, knownZone, todayPt, tzOffsetMs, wallTimeToUtcMs } from "./util";
 
 const JSON_HEADERS = { "content-type": "application/json" };
 
@@ -122,7 +130,8 @@ type GameJoinRow = {
   contest_id: string; date_local: string; kickoff_local: string; kickoff_est: string; neutral: number;
   venue_city: string | null; venue_state: string | null; box_url: string | null; status: string;
   matchup_score: number | null; avg_score: number | null; made: number | null;
-} & { [K in `h_${keyof TeamSide}` | `a_${keyof TeamSide}`]: unknown };
+  final_made: number | null; final_marked_at: string | null;
+} & { [K in `h_${keyof TeamSide}` | `a_${keyof TeamSide}`]: unknown } & StoredFinalCols;
 
 function side(r: GameJoinRow, p: "h" | "a") {
   const v = (k: keyof TeamSide) => r[`${p}_${k}` as keyof GameJoinRow] as never;
@@ -172,43 +181,159 @@ export function venueTzOf(state: string | null, local: string, et: string): stri
   return [guess, ...VENUE_ZONES].find((z) => z != null && tzOffsetMs(z, at) === off) ?? null;
 }
 
-// One list's query. With marks, each game's "Preview made" mark comes
-// LEFT JOINed from preview_marks (most games have none); without, made is
-// NULL (see listRows).
-function listSql(scope: Scope, marks: boolean): string {
+// The venue-local kickoff assumed for a game whose time is not set: MaxPreps
+// stores a time-TBA kickoff as midnight (kickoff_local ending T00:00:00).
+export const TBA_KICKOFF_TIME = "19:00:00";
+
+// What the effective kickoff is computed from: a games row's own columns.
+export interface KickoffCols {
+  date_local: string;
+  kickoff_local: string;
+  kickoff_est: string;
+  venue_state: string | null;
+}
+
+// A game's effective kickoff as a UTC instant in ms (startsAt, and the
+// finals check's and the Fetch final button's idea of when it started): the
+// stored ET kickoff, or for a time-TBA game 7:00 PM at the venue on its
+// date, in the venue's zone (so a date on which DST changes gets that day's
+// offset at 7:00 PM, not midnight's). A venue whose zone cannot be
+// recovered gets the stored midnight plus 19 hours. Null for an undated
+// game (1900-01-01, which games never stores) or a kickoff that does not
+// parse.
+export function effectiveKickoffMs(g: KickoffCols): number | null {
+  if (!DATE_RE.test(g.date_local ?? "") || g.date_local === "1900-01-01") return null;
+  const stored = Date.parse(g.kickoff_est);
+  if (typeof g.kickoff_local === "string" && g.kickoff_local.endsWith("T00:00:00")) {
+    const zone = venueTzOf(g.venue_state, g.kickoff_local, g.kickoff_est);
+    if (zone) {
+      try {
+        return wallTimeToUtcMs(`${g.date_local}T${TBA_KICKOFF_TIME}`, zone);
+      } catch {
+        return null;
+      }
+    }
+    return Number.isFinite(stored) ? stored + 19 * 3600 * 1000 : null;
+  }
+  return Number.isFinite(stored) ? stored : null;
+}
+
+// game_finals' columns as the list query and src/finals.ts read them.
+export interface StoredFinalCols {
+  f_final: number | null;
+  f_away_id: string | null;
+  f_away_score: number | null;
+  f_home_id: string | null;
+  f_home_score: number | null;
+  f_winner_id: string | null;
+  f_forfeit_id: string | null;
+  f_fetched_at: string | null;
+}
+
+// A table alias's game_finals columns under the names above.
+export const storedFinalSql = (f: string): string =>
+  `${f}.final AS f_final, ${f}.away_id AS f_away_id, ${f}.away_score AS f_away_score,
+   ${f}.home_id AS f_home_id, ${f}.home_score AS f_home_score, ${f}.winner_id AS f_winner_id,
+   ${f}.forfeit_id AS f_forfeit_id, ${f}.fetched_at AS f_fetched_at`;
+
+const NO_FINAL_SQL = `NULL AS f_final, NULL AS f_away_id, NULL AS f_away_score, NULL AS f_home_id,
+   NULL AS f_home_score, NULL AS f_winner_id, NULL AS f_forfeit_id, NULL AS f_fetched_at`;
+
+// A game's final as /api/games and POST /api/finals/fetch give it: the
+// points of the board's away and home teams, matched by school id in either
+// order (game_finals keeps the ids the payload's isAway gave when it was
+// read, and MaxPreps can turn home and away around later). winner is the
+// side with the W (null on a tie), forfeit the side MaxPreps marks
+// isForfeit, at when the stored final was read. Null without a stored
+// final, and when its two ids are not exactly the game's two teams.
+export interface FinalJson {
+  away: number;
+  home: number;
+  winner: "away" | "home" | null;
+  forfeit: "away" | "home" | null;
+  at: string;
+}
+
+export function finalJson(awayId: string, homeId: string, f: StoredFinalCols): FinalJson | null {
+  if (f.f_final !== 1 || !f.f_fetched_at || awayId === homeId) return null;
+  let away: number | null;
+  let home: number | null;
+  if (f.f_away_id === awayId && f.f_home_id === homeId) {
+    [away, home] = [f.f_away_score, f.f_home_score];
+  } else if (f.f_away_id === homeId && f.f_home_id === awayId) {
+    [away, home] = [f.f_home_score, f.f_away_score];
+  } else {
+    return null;
+  }
+  if (!Number.isInteger(away) || !Number.isInteger(home)) return null;
+  const sideOf = (id: string | null) => (id === awayId ? "away" : id === homeId ? "home" : null);
+  return { away: away as number, home: home as number, winner: sideOf(f.f_winner_id), forfeit: sideOf(f.f_forfeit_id), at: f.f_fetched_at };
+}
+
+// The optional joins of a list query, each dropped when its table is missing
+// (see listRows): the "Preview made" marks (migration 0005), and the stored
+// finals and the "Final made" marks (0006).
+interface ListJoins {
+  marks: boolean;
+  finals: boolean;
+  finalMarks: boolean;
+}
+
+const OPTIONAL_TABLES: Record<string, keyof ListJoins> = {
+  preview_marks: "marks",
+  game_finals: "finals",
+  final_marks: "finalMarks",
+};
+
+// One list's query. Each game's "Preview made" mark, stored final and
+// "Final made" mark come LEFT JOINed (most games have none); a join that is
+// off reads as NULL (see listRows).
+function listSql(scope: Scope, j: ListJoins): string {
   const cols = `g.contest_id, g.date_local, g.kickoff_local, g.kickoff_est, g.neutral,
     g.venue_city, g.venue_state, g.box_url, g.status, g.matchup_score, g.avg_score,
-    ${marks ? "pm.made" : "NULL AS made"}, ${teamCols("h", "th")}, ${teamCols("a", "ta")}`;
-  const markJoin = marks ? "LEFT JOIN preview_marks pm ON pm.contest_id = g.contest_id" : "";
+    ${j.marks ? "pm.made" : "NULL AS made"},
+    ${j.finals ? storedFinalSql("gf") : NO_FINAL_SQL},
+    ${j.finalMarks ? "fm.made AS final_made, fm.updated_at AS final_marked_at" : "NULL AS final_made, NULL AS final_marked_at"},
+    ${teamCols("h", "th")}, ${teamCols("a", "ta")}`;
+  const joins = [
+    j.marks ? "LEFT JOIN preview_marks pm ON pm.contest_id = g.contest_id" : "",
+    j.finals ? "LEFT JOIN game_finals gf ON gf.contest_id = g.contest_id" : "",
+    j.finalMarks ? "LEFT JOIN final_marks fm ON fm.contest_id = g.contest_id" : "",
+  ].join("\n       ");
   return scope === "ca"
     ? `SELECT ${cols}
        FROM games g
        JOIN teams th ON th.school_id = g.home_id
        JOIN teams ta ON ta.school_id = g.away_id
-       ${markJoin}
+       ${joins}
        WHERE g.is_ca = 1 AND g.date_local = ?1 AND g.last_seen_run >= ?2 AND g.hidden_at IS NULL
        ORDER BY (g.avg_score IS NULL) ASC, g.avg_score DESC, g.kickoff_est ASC, g.contest_id ASC`
     : `SELECT ${cols}
        FROM games g
        JOIN teams th ON th.school_id = g.home_id AND th.natl_pool_run >= ?2
        JOIN teams ta ON ta.school_id = g.away_id AND ta.natl_pool_run >= ?2
-       ${markJoin}
+       ${joins}
        WHERE g.is_ca = 0 AND g.date_local = ?1 AND g.last_seen_run >= ?2 AND g.hidden_at IS NULL
        ORDER BY ${NATL_ORDER_SQL}
        LIMIT ?5`;
 }
 
-// The board must answer even without migration 0005 (a deploy that ran ahead
-// of it, as the admin status page tolerates a missing 0004): the list then
-// comes without marks, every game unmarked, and only the marks endpoints fail.
+// The board must answer even without migrations 0005 and 0006 (a deploy that
+// ran ahead of them, as the admin status page tolerates a missing 0004): the
+// list then comes without what the missing table holds (every game
+// unmarked, or without finals), and only the endpoints of that table fail.
+// Only a missing optional table drops its join; any other error surfaces.
 async function listRows(db: D1Database, scope: Scope, params: unknown[]): Promise<GameJoinRow[]> {
-  const run = (marks: boolean) =>
-    db.prepare(listSql(scope, marks)).bind(...params).all<GameJoinRow>().then((r) => r.results);
-  try {
-    return await run(true);
-  } catch (err) {
-    if (!/no such table: preview_marks/.test(String(err))) throw err;
-    return run(false);
+  const joins: ListJoins = { marks: true, finals: true, finalMarks: true };
+  for (;;) {
+    try {
+      return await db.prepare(listSql(scope, joins)).bind(...params).all<GameJoinRow>().then((r) => r.results);
+    } catch (err) {
+      const table = /no such table: (preview_marks|game_finals|final_marks)\b/.exec(String(err))?.[1];
+      const join = table === undefined ? undefined : OPTIONAL_TABLES[table];
+      if (join === undefined || !joins[join]) throw err;
+      joins[join] = false;
+    }
   }
 }
 
@@ -256,10 +381,31 @@ export async function apiGames(
       avgScore: r.avg_score,
       // The shared "Preview made" mark (GET and PUT /api/marks).
       made: r.made === 1,
+      ...finalFields(r),
       home: side(r, "h"),
       away: side(r, "a"),
     })),
   });
+}
+
+// A list game's finals fields. startsAt: the effective kickoff as a UTC
+// instant (the stored kickoff string itself when it does not parse, which
+// the site reads as not started). final: the stored final on the board's
+// teams (finalJson). finalMade: the shared "Final made" mark (GET and PUT
+// /api/final-marks). finalChanged: the stored final was read after the box
+// was last checked, so the graphic made from it may be out of date; only
+// unchecking and checking the box again clears it, since a PUT that repeats
+// the state keeps final_marks.updated_at.
+function finalFields(r: GameJoinRow) {
+  const starts = effectiveKickoffMs(r);
+  const finalMade = r.final_made === 1;
+  return {
+    startsAt: starts === null ? r.kickoff_est : new Date(starts).toISOString(),
+    final: finalJson(r.a_id as string, r.h_id as string, r),
+    finalMade,
+    finalChanged:
+      finalMade && r.f_final === 1 && !!r.f_fetched_at && !!r.final_marked_at && r.f_fetched_at > r.final_marked_at,
+  };
 }
 
 // Per-date counts for the date strip, one map per list. The national count
@@ -316,11 +462,12 @@ export async function apiDates(
 // the engine never names it, so marks survive every sweep, patch and
 // finalize.
 
-const NO_STORE = { "cache-control": "no-store" };
+export const NO_STORE = { "cache-control": "no-store" };
 
 // Only a cheap shape check (contest ids are MaxPreps UUIDs; the tests use
-// short ids): the real guard is that the game exists.
-const MARK_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
+// short ids): the real guard is that the game exists. The final marks and
+// the Fetch final button (src/finals.ts) check ids the same way.
+export const MARK_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 
 // A real body is about 70 bytes.
 export const MARK_BODY_MAX = 1024;
@@ -359,7 +506,7 @@ const SET_MARK_SQL = `INSERT INTO preview_marks (contest_id, made, updated_at)
 
 // The request body as text, or null past max bytes (reading stops there).
 // A declared length over the cap is refused before reading anything.
-async function readCapped(req: Request, max: number): Promise<string | null> {
+export async function readCapped(req: Request, max: number): Promise<string | null> {
   const declared = Number(req.headers.get("content-length") ?? 0);
   if (!Number.isFinite(declared) || declared > max) return null;
   if (!req.body) return "";
@@ -385,16 +532,22 @@ async function readCapped(req: Request, max: number): Promise<string | null> {
   return new TextDecoder().decode(bytes);
 }
 
-// PUT /api/marks with {"contestId": "...", "made": true | false}. The body
-// must be application/json, which also keeps other sites' pages from
-// writing through a visitor's browser: a cross-origin JSON request needs a
-// CORS preflight this worker never grants.
-export async function apiSetMark(env: Env, req: Request, nowMs: number = Date.now()): Promise<Response> {
+// A JSON object body of a small write, or the Response refusing it: 415
+// without content-type application/json, which also keeps other sites'
+// pages from writing through a visitor's browser (a cross-origin JSON
+// request needs a CORS preflight this worker never grants), 413 past max
+// bytes, 400 for anything but a JSON object. The marks, the final marks
+// and the Fetch final button (src/finals.ts) all read their bodies here.
+export async function readJsonObject(
+  req: Request,
+  max: number,
+  shape: string,
+): Promise<Record<string, unknown> | Response> {
   if (!/^application\/json\s*(;|$)/i.test(req.headers.get("content-type") ?? "")) {
     return json({ error: "expected content-type application/json" }, 415, NO_STORE);
   }
-  const text = await readCapped(req, MARK_BODY_MAX);
-  if (text === null) return json({ error: `body over ${MARK_BODY_MAX} bytes` }, 413, NO_STORE);
+  const text = await readCapped(req, max);
+  if (text === null) return json({ error: `body over ${max} bytes` }, 413, NO_STORE);
   let body: unknown;
   try {
     body = JSON.parse(text);
@@ -402,27 +555,179 @@ export async function apiSetMark(env: Env, req: Request, nowMs: number = Date.no
     return json({ error: "bad JSON" }, 400, NO_STORE);
   }
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
-    return json({ error: 'expected {"contestId": "...", "made": true | false}' }, 400, NO_STORE);
+    return json({ error: `expected ${shape}` }, 400, NO_STORE);
   }
+  return body as Record<string, unknown>;
+}
+
+// {contestId, made} of a mark write, or the Response refusing it.
+async function readMarkBody(req: Request): Promise<{ contestId: string; made: boolean } | Response> {
+  const body = await readJsonObject(req, MARK_BODY_MAX, '{"contestId": "...", "made": true | false}');
+  if (body instanceof Response) return body;
   const { contestId, made } = body as { contestId?: unknown; made?: unknown };
   if (typeof contestId !== "string" || !MARK_ID_RE.test(contestId)) {
     return json({ error: "bad contestId" }, 400, NO_STORE);
   }
   if (typeof made !== "boolean") return json({ error: "made must be true or false" }, 400, NO_STORE);
+  return { contestId, made };
+}
+
+// PUT /api/marks with {"contestId": "...", "made": true | false}.
+export async function apiSetMark(env: Env, req: Request, nowMs: number = Date.now()): Promise<Response> {
+  const body = await readMarkBody(req);
+  if (body instanceof Response) return body;
   const row = await env.DB
     .prepare(SET_MARK_SQL)
-    .bind(contestId, made ? 1 : 0, new Date(nowMs).toISOString())
+    .bind(body.contestId, body.made ? 1 : 0, new Date(nowMs).toISOString())
     .first<{ contest_id: string; made: number; updated_at: string }>();
   if (!row) return json({ error: "unknown contestId" }, 404, NO_STORE);
   return json({ contestId: row.contest_id, made: row.made === 1, updatedAt: row.updated_at }, 200, NO_STORE);
 }
 
-export async function apiMeta(env: Env): Promise<Response> {
+// ---------------------------------------------------------------------------
+// "Final made" marks (spec 2026-11-07): the same shared flag as "Preview
+// made", on games with a final, in its own table (final_marks, migration
+// 0006) with the same rules: anyone sets an explicit state, nothing else
+// writes the table, and no sweep, patch, finalize or finals check names it.
+// One difference: updated_at moves only when made changes, never on a PUT
+// that repeats the state. A game is "changed" while its box is checked and
+// its stored final was read after updated_at (a correction landed after the
+// graphic was made), so only unchecking and checking again clears it.
+
+// "changed" of a mark row m against the game's stored final f.
+const FINAL_CHANGED_SQL = "COALESCE(m.made = 1 AND f.final = 1 AND f.fetched_at > m.updated_at, 0)";
+
+// Every final mark on a date with its changed flag, walking the marks as
+// MARKS_ON_DATE_SQL does.
+export const FINAL_MARKS_ON_DATE_SQL = `SELECT m.contest_id, m.made, ${FINAL_CHANGED_SQL} AS changed
+  FROM final_marks m
+  CROSS JOIN games g ON g.contest_id = m.contest_id
+  LEFT JOIN game_finals f ON f.contest_id = m.contest_id
+  WHERE g.date_local = ?1
+  ORDER BY m.contest_id`;
+
+// {date, made: [ids], unmade: [ids], changed: [ids]}; changed is a subset
+// of made.
+export async function apiFinalMarks(env: Env, dateParam: string | null): Promise<Response> {
+  if (dateParam === null || !DATE_RE.test(dateParam)) {
+    return json({ error: "bad date, expected YYYY-MM-DD" }, 400, NO_STORE);
+  }
+  const rows = await env.DB
+    .prepare(FINAL_MARKS_ON_DATE_SQL)
+    .bind(dateParam)
+    .all<{ contest_id: string; made: number; changed: number }>();
+  const ids = (keep: (r: { made: number; changed: number }) => boolean) =>
+    rows.results.filter(keep).map((r) => r.contest_id);
+  return json(
+    {
+      date: dateParam,
+      made: ids((r) => r.made === 1),
+      unmade: ids((r) => r.made === 0),
+      changed: ids((r) => r.made === 1 && r.changed === 1),
+    },
+    200,
+    NO_STORE,
+  );
+}
+
+// One statement, like SET_MARK_SQL, except that updated_at keeps its value
+// when made does not change (SET expressions read the row as it was before
+// the update), and RETURNING reports the changed flag of the stored row.
+const SET_FINAL_MARK_SQL = `INSERT INTO final_marks (contest_id, made, updated_at)
+  SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM games WHERE contest_id = ?1)
+  ON CONFLICT (contest_id) DO UPDATE SET
+    updated_at = CASE WHEN final_marks.made = excluded.made THEN final_marks.updated_at ELSE excluded.updated_at END,
+    made = excluded.made
+  RETURNING contest_id, made, updated_at,
+    COALESCE(made = 1 AND EXISTS (SELECT 1 FROM game_finals f
+                                  WHERE f.contest_id = final_marks.contest_id AND f.final = 1
+                                    AND f.fetched_at > final_marks.updated_at), 0) AS changed`;
+
+// PUT /api/final-marks with {"contestId": "...", "made": true | false},
+// answering {contestId, made, updatedAt, changed}.
+export async function apiSetFinalMark(env: Env, req: Request, nowMs: number = Date.now()): Promise<Response> {
+  const body = await readMarkBody(req);
+  if (body instanceof Response) return body;
+  const row = await env.DB
+    .prepare(SET_FINAL_MARK_SQL)
+    .bind(body.contestId, body.made ? 1 : 0, new Date(nowMs).toISOString())
+    .first<{ contest_id: string; made: number; updated_at: string; changed: number }>();
+  if (!row) return json({ error: "unknown contestId" }, 404, NO_STORE);
+  return json(
+    { contestId: row.contest_id, made: row.made === 1, updatedAt: row.updated_at, changed: row.changed === 1 },
+    200,
+    NO_STORE,
+  );
+}
+
+// The latest date on or before today (Pacific) of a board-visible game with
+// a stored final on its own two teams: a California list game of the
+// serving run, or a national game between two pool teams. The Final Score
+// picker opens on it.
+export const LATEST_FINAL_DATE_SQL = `SELECT MAX(g.date_local) AS date
+  FROM game_finals f
+  JOIN games g ON g.contest_id = f.contest_id
+  JOIN teams th ON th.school_id = g.home_id
+  JOIN teams ta ON ta.school_id = g.away_id
+  WHERE f.final = 1 AND g.date_local <= ?1 AND g.last_seen_run >= ?2 AND g.hidden_at IS NULL
+    AND ((f.away_id = g.away_id AND f.home_id = g.home_id) OR (f.away_id = g.home_id AND f.home_id = g.away_id))
+    AND (g.is_ca = 1 OR (g.is_ca = 0 AND th.natl_pool_run >= ?2 AND ta.natl_pool_run >= ?2))`;
+
+// GET /api/finals/latest -> {date: "YYYY-MM-DD" | null}. Null too while
+// nothing serves or migration 0006 is missing.
+export async function apiFinalsLatest(env: Env, nowMs: number = Date.now()): Promise<Response> {
+  const s = await serving(env.DB, nowMs);
+  if (!s || !s.pivotReady) return json({ date: null }, 200, NO_STORE);
+  try {
+    const row = await env.DB
+      .prepare(LATEST_FINAL_DATE_SQL)
+      .bind(todayPt(nowMs), s.runId)
+      .first<{ date: string | null }>();
+    return json({ date: row?.date ?? null }, 200, NO_STORE);
+  } catch (err) {
+    if (!/no such table: game_finals/.test(String(err))) throw err;
+    return json({ date: null }, 200, NO_STORE);
+  }
+}
+
+// /api/meta's finals list: the 10 newest finals_log rows, plus any started
+// in the last 10 minutes (?1) and still running beyond them (the deploy
+// gates refuse while a finals check is running, so a burst of presses must
+// not push a running check out of the list; they ignore a row running
+// longer, which belongs to one that died), newest first. The start bound
+// keeps the read on idx_finals_log_started (a bare status test read the
+// whole log on every board load), and the UNION keeps SQLite from trading
+// the two lookups for a scan of the log, as it does with an OR once the
+// table has statistics.
+export const FINALS_META_SQL = `SELECT id, kind, contest_id, status, started_at, finished_at, pages, finals, notes
+  FROM finals_log
+  WHERE id IN (SELECT id FROM (SELECT id FROM finals_log ORDER BY id DESC LIMIT 10)
+               UNION
+               SELECT id FROM finals_log WHERE kind IN ('check', 'fetch') AND started_at > ?1 AND status = 'running')
+  ORDER BY id DESC LIMIT 50`;
+
+// How far back /api/meta looks for running finals rows: the deploy gates'
+// FINALS_RUNNING_MS and the check's LEASE_MS (src/finals.ts).
+const FINALS_RUNNING_MS = 10 * 60 * 1000;
+
+export async function apiMeta(env: Env, nowMs: number = Date.now()): Promise<Response> {
   const rows = await env.DB
     .prepare(
       `SELECT run_id, started_at, finished_at, status, build_id, schedules_enqueued, pages, notes
        FROM runs ORDER BY run_id DESC LIMIT 10`,
     )
     .all();
-  return json({ runs: rows.results });
+  // [] while migration 0006 is missing.
+  const finals = await env.DB
+    .prepare(FINALS_META_SQL)
+    .bind(new Date(nowMs - FINALS_RUNNING_MS).toISOString())
+    .all()
+    .then(
+      (r) => r.results,
+      (err) => {
+        if (!/no such table: finals_log/.test(String(err))) throw err;
+        return [];
+      },
+    );
+  return json({ runs: rows.results, finals });
 }

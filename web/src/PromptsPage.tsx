@@ -6,15 +6,26 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type CSSProperties,
   type KeyboardEvent,
   type ReactNode,
 } from "react";
 import { copyText } from "./copy";
 import GamePicker, { type Board, type Selection } from "./GamePicker";
-import { SCOPES, findGame, listKey, matchupName, previewValues } from "./gamePrefill";
+import {
+  SCOPES,
+  finalPrefill,
+  findGame,
+  listKey,
+  matchupName,
+  nextFill,
+  previewValues,
+  type Fill,
+  type Prefill,
+} from "./gamePrefill";
 import { canCopyImage, onPhone, pngOf, useFlash } from "./imageActions";
-import { MarkBox, useWatchMarks } from "./MarkBox";
+import { MarkBox, ScoreChangedBadge, finals, useWatchMarks } from "./MarkBox";
 import {
   blankValues,
   copyPayload,
@@ -22,6 +33,7 @@ import {
   fillPrompt,
   isBlank,
   missingSummary,
+  numericInput,
   swapGroups,
   type FieldDef,
   type FieldGroup,
@@ -29,13 +41,15 @@ import {
   type Values,
 } from "./promptKit";
 import { PROMPTS } from "./promptRegistry";
-import type { Game } from "./lib";
+import { finalNote, type FinalInfo, type Game } from "./lib";
 
 // The Prompts tab (spec 2026-09-28, Game Preview 2026-09-30): a card per
 // prompt file in ./prompts/, each with its reference image, a form, a live
 // preview of the completed prompt and the actions that take it to ChatGPT.
+// The selector in App's header shows one card at a time (spec 2026-11-07).
 // Nothing is saved (decided 2026-09-30): every visit starts blank, and the
-// forms live in memory only, so a look at the Games tab keeps them.
+// forms live in memory only, so a look at the Games tab or at another
+// prompt keeps them.
 
 const HEADING = "text-[11px] font-extrabold uppercase tracking-wider text-zinc-500";
 // 16 px on touch screens: iOS zooms the page into any smaller focused field.
@@ -86,6 +100,9 @@ function Field({
           {group.prefix}
         </span>
       )}
+      {/* A numeric field has the same length cap as the rest: its old cap
+          of 3 cut a paste short before numericInput saw it ("W 51-14" read
+          5). fieldValue still takes three digits at most. */}
       <input
         type="text"
         data-field={f.key}
@@ -96,13 +113,13 @@ function Field({
         placeholder={f.placeholder}
         inputMode={f.numeric || f.rank ? "numeric" : undefined}
         pattern={f.numeric ? "[0-9]*" : undefined}
-        maxLength={f.numeric ? 3 : 100}
+        maxLength={100}
         autoComplete="off"
         autoCorrect="off"
         autoCapitalize={f.numeric || f.rank ? "off" : f.caps}
         spellCheck={false}
         enterKeyHint={last ? "done" : "next"}
-        onChange={(e) => onEdit(f.key, f.numeric ? e.target.value.replace(/\D/g, "") : e.target.value)}
+        onChange={(e) => onEdit(f.key, f.numeric ? numericInput(e.target.value) : e.target.value)}
         className={
           `${INPUT} ${f.numeric ? "max-w-24" : ""} ` +
           (invalid ? "border-red-500/70" : "border-zinc-800")
@@ -110,14 +127,6 @@ function Field({
       />
     </label>
   );
-}
-
-// A form filled from outside the card (a picked game). Applied once per
-// nonce, over whatever the form held.
-export interface Prefill {
-  nonce: number;
-  values: Values;
-  note: string;
 }
 
 // The selected game's shared "Preview made" box (Game Preview), named so
@@ -132,20 +141,49 @@ function SelectedMark({ g }: { g: Game }) {
   );
 }
 
+// Final Score's counterpart: the selected game's shared "Final made" box,
+// and after it, when the final changed since the box was checked, the score
+// changed badge. The badge stands beside the chip rather than in it, so on a
+// phone it wraps under it instead of cutting the name short. A game without
+// a final has no box (a Final made mark goes with a final), so the chip then
+// only names the game, at the same height.
+function SelectedFinal({ g, final }: { g: Game; final: FinalInfo | null }) {
+  const name = matchupName(g);
+  return (
+    <>
+      <div
+        className={
+          "flex min-w-0 items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950/50 pr-2.5 " +
+          (final ? "pl-1.5" : "pl-2.5")
+        }
+      >
+        {final && <MarkBox kind="final" id={g.contestId} name={name} className="shrink-0 py-1.5 pr-1 text-sm" />}
+        <span className={"min-w-0 truncate text-xs text-zinc-500 " + (final ? "" : "py-2")}>{name}</span>
+      </div>
+      {final && <ScoreChangedBadge id={g.contestId} className="py-0.5" />}
+    </>
+  );
+}
+
 function PromptCard({
   def,
   hidden,
   prefill,
   top,
   badge,
+  note,
 }: {
   def: PromptDef;
-  // The Prompts page is hidden (under Games): nothing has a size then.
+  // Another prompt is selected, or the Prompts page is hidden (under
+  // Games): nothing has a size then.
   hidden: boolean;
   prefill?: Prefill | null;
   top?: ReactNode;
-  // Under the Clear button (Game Preview: the selected game's mark).
+  // Under the Clear button (Game Preview and Final Score: the selected
+  // game's mark).
   badge?: ReactNode;
+  // Under the status line (Final Score: a forfeit's or a tie's note).
+  note?: string | null;
 }) {
   const [values, setValues] = useState<Values>(() => blankValues(def));
   // The last fill or clear, and the form before it while no edit has
@@ -196,20 +234,33 @@ function PromptCard({
     if (r.top < b.top || r.bottom > b.bottom) el.scrollTop += r.top - b.top - el.clientHeight / 3;
   }, [filled, hidden, slotsOf]);
 
-  const applied = useRef(0);
+  // A pick fills the form once per nonce (see Prefill); Final Score's can
+  // fill it again when the game's final comes in later (nextFill decides).
+  const applied = useRef<Fill | null>(null);
   useEffect(() => {
-    if (!prefill || prefill.nonce === applied.current) return;
-    applied.current = prefill.nonce;
+    if (!prefill) return;
     const before = current.current;
-    setStatus({ note: prefill.note, before: isBlank(before) ? null : before });
+    const step = nextFill(prefill, applied.current, before, blankValues(def));
+    if (!step) return;
+    applied.current = { nonce: prefill.nonce, values: step.values };
+    setStatus({ note: step.note, before: isBlank(before) ? null : before });
     reveal.current = "*";
-    setValues({ ...blankValues(def), ...prefill.values });
+    setValues(step.values);
   }, [def, prefill]);
 
-  // iOS opens the share sheet only straight from the tap, so the file is
-  // fetched up front and the button shows once it can be shared.
+  // Whether the card has shown yet: the share file below is fetched only
+  // then (the thumbnail is lazy for the same reason), since a reference
+  // image runs up to 2.3 MB and most visits use one prompt.
+  const [seen, setSeen] = useState(!hidden);
   useEffect(() => {
-    if (!phone || typeof navigator.canShare !== "function") return;
+    if (!hidden) setSeen(true);
+  }, [hidden]);
+
+  // iOS opens the share sheet only straight from the tap, so the file is
+  // fetched up front (once the card has shown) and the button shows once it
+  // can be shared.
+  useEffect(() => {
+    if (!seen || !phone || typeof navigator.canShare !== "function") return;
     let live = true;
     fetch(def.image.src)
       .then((r) => {
@@ -224,7 +275,7 @@ function PromptCard({
     return () => {
       live = false;
     };
-  }, [phone, def.image.src, def.image.fileName]);
+  }, [seen, phone, def.image.src, def.image.fileName]);
 
   const edit = useCallback((key: string, value: string) => {
     setStatus(null);
@@ -301,7 +352,12 @@ function PromptCard({
   const detailed = def.checklist.items.some((item) => item.detail);
 
   return (
-    <article id={id("card")} aria-labelledby={id("title")} className="rounded-xl border border-zinc-800 bg-zinc-900 p-3 sm:p-4">
+    <article
+      id={id("card")}
+      aria-labelledby={id("title")}
+      hidden={hidden}
+      className="rounded-xl border border-zinc-800 bg-zinc-900 p-3 sm:p-4"
+    >
       <div className="flex gap-3">
         <a
           href={def.image.src}
@@ -310,9 +366,11 @@ function PromptCard({
           title="Open the reference image"
           className="shrink-0 self-start"
         >
+          {/* Lazy: a hidden card's image is not fetched until it shows. */}
           <img
             src={def.image.src}
             alt={def.image.alt}
+            loading="lazy"
             className="aspect-[4/5] h-24 rounded-md border border-zinc-800 object-cover"
           />
         </a>
@@ -346,6 +404,7 @@ function PromptCard({
               </>
             )}
           </p>
+          {note && <p className="text-xs font-medium text-amber-200/90">{note}</p>}
         </div>
       </div>
 
@@ -500,39 +559,65 @@ function PromptCard({
 // page, whose props do not change with the board.
 export default memo(function PromptsPage({
   hidden,
+  prompt,
   board,
   today,
   selection,
   onPick,
+  finalSelection,
+  onPickFinal,
+  nowMs,
 }: {
   hidden: boolean;
+  // The prompt the selector shows (App keeps it in the URL: prompt=<id>).
+  prompt: string;
   board: Board;
   today: string;
   // The game the Game Preview form was last filled from (App keeps it in
   // the URL: ?page=prompts&prompt=game-preview&date=...&game=...).
   selection: Selection | null;
   onPick: (g: Game) => void;
+  // The same for Final Score (?page=prompts&prompt=final-score&date=...&game=...),
+  // and App's clock (Date.now(), read again every minute) for which games
+  // have started: its picker offers Fetch final on those without a final.
+  finalSelection: Selection | null;
+  onPickFinal: (g: Game) => void;
+  nowMs: number;
 }) {
   const { data, errors, load } = board;
 
-  // The selected game's "Preview made" mark stays polled while Prompts is up
-  // (the picker watches the date it lists, which can differ).
-  useWatchMarks(selection?.date ?? null, !hidden);
+  // Each selected game's mark stays polled while its card is up (the picker
+  // watches the date it lists, which can differ): "Preview made" on Game
+  // Preview, "Final made" on Final Score.
+  const shownCard = hidden ? undefined : PROMPTS.find((def) => def.id === prompt);
+  useWatchMarks(selection?.date ?? null, shownCard?.prefill === "game");
+  useWatchMarks(finalSelection?.date ?? null, shownCard?.prefill === "final", "final");
 
-  // The selection's lists (it may come from a link, before the board has
+  // The selections' lists (one may come from a link, before the board has
   // loaded that date).
   useEffect(() => {
-    if (!selection) return;
-    for (const s of SCOPES) {
-      const k = listKey(s, selection.date);
-      if (!data[k] && !errors[k]) void load(s, selection.date);
+    for (const sel of [selection, finalSelection]) {
+      if (!sel) continue;
+      for (const s of SCOPES) {
+        const k = listKey(s, sel.date);
+        if (!data[k] && !errors[k]) void load(s, sel.date);
+      }
     }
-  }, [selection, data, errors, load]);
+  }, [selection, finalSelection, data, errors, load]);
 
-  const found = selection ? findGame(data, selection.date, selection.game) : undefined;
-  const settled =
-    !!selection && SCOPES.every((s) => data[listKey(s, selection.date)] || errors[listKey(s, selection.date)]);
-  const failed = !!selection && SCOPES.some((s) => errors[listKey(s, selection.date)]);
+  // A selection's game on its date's lists, and whether those lists say it
+  // is gone (both answered, neither failed, the game on neither).
+  const lookUp = (sel: Selection | null) => {
+    if (!sel) return { found: undefined, missing: false };
+    const keys = SCOPES.map((s) => listKey(s, sel.date));
+    const found = findGame(data, sel.date, sel.game);
+    const settled = keys.every((k) => data[k] || errors[k]);
+    const failed = keys.some((k) => errors[k]);
+    return { found, missing: settled && !failed && !found };
+  };
+
+  const preview = lookUp(selection);
+  const found = preview.found;
   const prefill = useMemo<Prefill | null>(
     () =>
       selection && found
@@ -541,29 +626,65 @@ export default memo(function PromptsPage({
     [selection, found],
   );
 
+  // Final Score fills from the game's final as the finals store has it, so
+  // one a Fetch final press brought back fills the form at once, and one
+  // that comes in after the pick (or a correction) fills it in then, while
+  // the form is as the pick left it (see Prefill).
+  const finalPick = lookUp(finalSelection);
+  const finalGame = finalPick.found;
+  const final = useSyncExternalStore(finals.subscribe, () => (finalGame ? finals.finalOf(finalGame) : null));
+  const finalFill = useMemo<Prefill | null>(
+    () => (finalSelection && finalGame ? finalPrefill(finalSelection.nonce, finalGame, final) : null),
+    [finalSelection, finalGame, final],
+  );
+
   return (
     <main className="mx-auto flex max-w-5xl flex-col gap-4 px-4 py-4" hidden={hidden}>
-      {PROMPTS.map((def) => (
-        <PromptCard
-          key={def.id}
-          def={def}
-          hidden={hidden}
-          prefill={def.prefill === "game" ? prefill : null}
-          badge={def.prefill === "game" && found ? <SelectedMark g={found} /> : undefined}
-          top={
-            def.prefill === "game" ? (
-              <GamePicker
-                board={board}
-                today={today}
-                selection={selection}
-                missing={settled && !failed && !found}
-                hidden={hidden}
-                onPick={onPick}
-              />
-            ) : undefined
-          }
-        />
-      ))}
+      {PROMPTS.map((def) => {
+        // Every card stays mounted, the ones not selected hidden, so their
+        // forms, Undo and checklist ticks survive a look at another prompt.
+        const off = hidden || def.id !== prompt;
+        const isFinal = def.prefill === "final";
+        return (
+          <PromptCard
+            key={def.id}
+            def={def}
+            hidden={off}
+            prefill={def.prefill === "game" ? prefill : isFinal ? finalFill : null}
+            badge={
+              def.prefill === "game" && found ? (
+                <SelectedMark g={found} />
+              ) : isFinal && finalGame ? (
+                <SelectedFinal g={finalGame} final={final} />
+              ) : undefined
+            }
+            note={isFinal && finalGame ? finalNote(finalGame, final) : null}
+            top={
+              def.prefill === "game" ? (
+                <GamePicker
+                  board={board}
+                  today={today}
+                  selection={selection}
+                  missing={preview.missing}
+                  hidden={off}
+                  onPick={onPick}
+                />
+              ) : isFinal ? (
+                <GamePicker
+                  mode="final"
+                  board={board}
+                  today={today}
+                  selection={finalSelection}
+                  missing={finalPick.missing}
+                  hidden={off}
+                  onPick={onPickFinal}
+                  nowMs={nowMs}
+                />
+              ) : undefined
+            }
+          />
+        );
+      })}
     </main>
   );
 });

@@ -20,6 +20,7 @@ const watch: FieldDef[] = [1, 2, 3].map((n) => ({
 const top10California: PromptDef = {
   id: "top10-california",
   title: "Top 10 California",
+  tab: "Top 10",
   image: {
     src: "/prompts/top10-reference.jpg",
     fileName: "top10-reference.jpg",

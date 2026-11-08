@@ -6,8 +6,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  FINALS_RUNNING_MS,
   LIVE_STATUSES,
   PERSONAL_ACCOUNT,
+  SHORT_CRONS,
   USAGE,
   blockingWindow,
   caseRenames,
@@ -17,11 +19,13 @@ import {
   deployLogos,
   gitRunner,
   liveCommit,
+  liveFinals,
   liveRuns,
   liveVersion,
   logoChanges,
   nextSafeTime,
   npmArgs,
+  timeAndRunGates,
 } from "../scripts/deploy-logos.mjs";
 
 // npm run deploy:logos (scripts/deploy-logos.mjs): the pure helpers, the
@@ -33,6 +37,33 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const WRANGLER_TEXT = readFileSync(join(ROOT, "wrangler.jsonc"), "utf8");
 const WINDOWS = cronWindows(WRANGLER_TEXT);
 const [MON, THU, FRI, TUE, SAT, DAILY] = WINDOWS;
+// triggers.crons as written, read without the script's parser.
+const REAL_CRONS = JSON.parse(/"crons":\s*(\[[^\]]*\])/.exec(WRANGLER_TEXT)[1]);
+const FINALS_CRON_TEXT = "30 * * * *";
+// The same file without the hourly finals check.
+const WITHOUT_FINALS = WRANGLER_TEXT.replace(`, "${FINALS_CRON_TEXT}"]`, "]");
+const HOUR = 3_600_000;
+// The long windows as wrangler.jsonc's comments describe them, written out
+// by hand: the cron whose window holds d, for d at minute 30 of an hour, or
+// null. No window starts at minute 30, so the 5 minute margin before one
+// never reaches it.
+function longWindowAt(d) {
+  const day = d.getUTCDay();
+  const h = d.getUTCHours();
+  const playoffs = d.getUTCMonth() + 1 >= 11;
+  if (day === 1 && h >= 3 && h < 5) return "* 3-4 * * MON";
+  if (day === 4 && h >= 19 && h < 21) return "* 19-20 * * THU";
+  if (day === 5 && h >= 12 && h < 14) return "* 12-13 * * FRI";
+  if (playoffs && day === 2 && h >= 16 && h < 18) return "* 16-17 * 11-12 TUE";
+  if (playoffs && day === 6 && h >= 16 && h < 18) return "* 16-17 * 11-12 SAT";
+  if (h >= 14 && h < 16) return "* 14-15 * * *";
+  return null;
+}
+// Minute 30 of every hour of two weeks from Sunday 00:30 UTC: one in
+// October, without the November-December sweeps, and one in November.
+const HALF_HOURS = ["2026-10-04T00:30:00Z", "2026-11-08T00:30:00Z"].flatMap((start) =>
+  Array.from({ length: 7 * 24 }, (_, i) => new Date(Date.parse(start) + i * HOUR)),
+);
 const EN_DASH = String.fromCharCode(0x2013);
 const EM_DASH = String.fromCharCode(0x2014);
 const Z = (...entries) => entries.map((e) => `${e}\0`).join("");
@@ -49,7 +80,7 @@ const WEBP = (text) => {
 };
 
 describe("cronWindows", () => {
-  it("reads the real wrangler.jsonc: MON 03-05, THU 19-21, FRI 12-14, Nov-Dec TUE and SAT 16-18, and daily 14-16 UTC", () => {
+  it("reads the real wrangler.jsonc: MON 03-05, THU 19-21, FRI 12-14, Nov-Dec TUE and SAT 16-18, and daily 14-16 UTC, and no window for the hourly finals check", () => {
     expect(WINDOWS).toEqual([
       { cron: "* 3-4 * * MON", day: 1, start: 3, end: 5 },
       { cron: "* 19-20 * * THU", day: 4, start: 19, end: 21 },
@@ -58,6 +89,36 @@ describe("cronWindows", () => {
       { cron: "* 16-17 * 11-12 SAT", day: 6, start: 16, end: 18, months: [11, 12] },
       { cron: "* 14-15 * * *", day: null, start: 14, end: 16 },
     ]);
+    // Seven crons configured, the finals check last; six windows.
+    expect(REAL_CRONS).toEqual([...WINDOWS.map((w) => w.cron), FINALS_CRON_TEXT]);
+    // Without the finals check the file gives the very same windows.
+    expect(WITHOUT_FINALS).not.toBe(WRANGLER_TEXT);
+    expect(JSON.parse(/"crons":\s*(\[[^\]]*\])/.exec(WITHOUT_FINALS)[1])).toHaveLength(6);
+    expect(cronWindows(WITHOUT_FINALS)).toEqual(WINDOWS);
+  });
+
+  it("gives the SHORT_CRONS (the hourly finals check) no window, alone or among others, and each is in wrangler.jsonc", () => {
+    expect(SHORT_CRONS).toEqual([FINALS_CRON_TEXT]);
+    for (const cron of SHORT_CRONS) expect(REAL_CRONS, cron).toContain(cron);
+    expect(cronWindows(JSON.stringify({ triggers: { crons: [FINALS_CRON_TEXT] } }))).toEqual([]);
+    expect(cronWindows(JSON.stringify({ triggers: { crons: [FINALS_CRON_TEXT, "* 3 * * MON", FINALS_CRON_TEXT] } }))).toEqual([{ cron: "* 3 * * MON", day: 1, start: 3, end: 4 }]);
+  });
+
+  it("is in step with the worker: src/finals.ts routes FINALS_CRON, which is a SHORT_CRONS entry and one of wrangler.jsonc's crons", async () => {
+    // The worker routes by exact event.cron match: a FINALS_CRON missing
+    // from wrangler.jsonc never fires, and a configured finals cron that
+    // FINALS_CRON does not match would run as a full sweep tick.
+    const { FINALS_CRON } = await import("../src/finals.ts");
+    expect(FINALS_CRON).toBe(FINALS_CRON_TEXT);
+    expect(SHORT_CRONS).toContain(FINALS_CRON);
+    expect(REAL_CRONS).toContain(FINALS_CRON);
+  });
+
+  it("still throws on any other cron with a minute, near misses of the finals check's included", () => {
+    const others = ["15 * * * *", "*/5 * * * *", "0 * * * *", "30 * * * MON", "30 */2 * * *", "30 3 * * *", "30 * * 11-12 *", "31 * * * *", " 30 * * * *", "30 * * * * ", "30  * * * *", "30 * * *"];
+    for (const cron of others) {
+      expect(() => cronWindows(JSON.stringify({ triggers: { crons: [FINALS_CRON_TEXT, cron] } })), JSON.stringify(cron)).toThrow(/unsupported cron/);
+    }
   });
 
   it("reads a single month and a month range", () => {
@@ -172,6 +233,21 @@ describe("blockingWindow", () => {
   it("blocks nothing without crons", () => {
     expect(blocked("2026-10-01T11:30:00Z", [])).toBeNull();
   });
+
+  it("never blocks for the hourly finals check: Wednesday 10:30 UTC, and minute 30 of every hour outside the long windows", () => {
+    // 2026-11-04 is a Wednesday.
+    expect(blocked("2026-11-04T10:30:00Z")).toBeNull();
+    expect(blocked("2026-11-04T10:25:00Z")).toBeNull();
+    for (const t of HALF_HOURS) {
+      const want = longWindowAt(t);
+      if (want === null) expect(blockingWindow(t, WINDOWS), t.toISOString()).toBeNull();
+      // The long windows block exactly as before.
+      else expect(blockingWindow(t, WINDOWS)?.cron, t.toISOString()).toBe(want);
+    }
+    // Both weeks hold free hours and every long window.
+    const seen = new Set(HALF_HOURS.map(longWindowAt));
+    expect([...seen].sort()).toEqual([null, ...WINDOWS.map((w) => w.cron)].sort());
+  });
 });
 
 describe("nextSafeTime with month-limited windows", () => {
@@ -232,6 +308,25 @@ describe("nextSafeTime", () => {
     const always = cronWindows(JSON.stringify({ triggers: { crons: ["* 0-23 * * *"] } }));
     expect(() => nextSafeTime(new Date("2026-10-01T11:30:00Z"), always)).toThrow(/no safe time/);
   });
+
+  it("is unchanged by the hourly finals check: safe at minute 30, until the next long window's margin", () => {
+    // Wednesday 10:29 and 10:30: safe now, until the daily window's margin.
+    expect(next("2026-11-04T10:29:00Z")).toEqual(["2026-11-04T10:29:00.000Z", "2026-11-04T13:55:00.000Z"]);
+    expect(next("2026-11-04T10:30:00Z")).toEqual(["2026-11-04T10:30:00.000Z", "2026-11-04T13:55:00.000Z"]);
+    // Saturday 18:30 in November, past the SAT sweep: safe until Sunday's
+    // daily window.
+    expect(next("2026-11-07T18:30:00Z")).toEqual(["2026-11-07T18:30:00.000Z", "2026-11-08T13:55:00.000Z"]);
+    const without = cronWindows(WITHOUT_FINALS);
+    for (const t of HALF_HOURS) {
+      const r = nextSafeTime(t, WINDOWS);
+      expect(r, t.toISOString()).toEqual(nextSafeTime(t, without));
+      // Now outside a long window, else the end of one (on the hour); and
+      // safe until a long window's margin, never a minute-30 tick.
+      if (longWindowAt(t) === null) expect(r.at, t.toISOString()).toEqual(t);
+      else expect(r.at.getUTCMinutes(), t.toISOString()).toBe(0);
+      expect(r.until.getUTCMinutes(), t.toISOString()).toBe(55);
+    }
+  });
 });
 
 describe("liveRuns", () => {
@@ -245,6 +340,135 @@ describe("liveRuns", () => {
   it("throws on a body without a runs list (fail safe)", () => {
     expect(() => liveRuns(undefined)).toThrow(/no runs list/);
     expect(() => liveRuns({ runs: [] })).toThrow(/no runs list/);
+  });
+});
+
+// /api/meta's finals list: the newest finals_log rows, newest first.
+const FINALS_NOW = "2026-11-04T10:31:00Z";
+const minutesAgo = (m, now = FINALS_NOW) => new Date(Date.parse(now) - m * 60_000).toISOString();
+const finalsRow = (over = {}) => ({ id: 12, kind: "check", contest_id: null, status: "running", started_at: minutesAgo(2), finished_at: null, pages: 0, finals: 0, notes: null, ...over });
+
+describe("liveFinals", () => {
+  const now = new Date(FINALS_NOW);
+  const ids = (finals) => liveFinals(finals, now).map((r) => r.id);
+
+  it("keeps the checks still running that started under 10 minutes ago, never a Fetch final press", () => {
+    expect(FINALS_RUNNING_MS).toBe(10 * 60_000);
+    const finals = [
+      finalsRow({ id: 21, kind: "check", started_at: minutesAgo(0.75) }),
+      // Anyone can press: a press whose invocation died before closing its
+      // row would otherwise refuse every deploy for 10 minutes.
+      finalsRow({ id: 20, kind: "fetch", contest_id: "a1b2", started_at: minutesAgo(0.5) }),
+      finalsRow({ id: 19, status: "done", started_at: minutesAgo(1), finished_at: minutesAgo(0.8) }),
+      finalsRow({ id: 18 }),
+      finalsRow({ id: 17, started_at: minutesAgo(11) }),
+      ...["failed", "blocked", "tripped"].map((status, i) => finalsRow({ id: 16 - i, status, started_at: minutesAgo(3) })),
+      finalsRow({ id: 13, kind: undefined }),
+    ];
+    expect(ids(finals)).toEqual([21, 18]);
+    expect(ids([])).toEqual([]);
+    expect(ids(Array.from({ length: 30 }, (_, i) => finalsRow({ id: 40 + i, kind: "fetch", contest_id: `g${i}`, started_at: minutesAgo(i / 10) })))).toEqual([]);
+  });
+
+  it("draws the line at exactly 10 minutes", () => {
+    expect(ids([finalsRow({ started_at: new Date(+now - FINALS_RUNNING_MS + 1).toISOString() })])).toEqual([12]);
+    expect(ids([finalsRow({ started_at: new Date(+now - FINALS_RUNNING_MS).toISOString() })])).toEqual([]);
+  });
+
+  it("counts a start time it cannot read, or one ahead of this clock, as recent (fail safe)", () => {
+    for (const started_at of [undefined, null, "", "soon", minutesAgo(-3)]) {
+      expect(ids([finalsRow({ started_at })]), String(started_at)).toEqual([12]);
+    }
+  });
+
+  it("finds nothing running without a finals field (a worker from before the finals check), and throws on one that is not a list", () => {
+    expect(liveFinals(undefined, now)).toEqual([]);
+    for (const finals of [null, {}, "running", 1]) {
+      expect(() => liveFinals(finals, now), JSON.stringify(finals)).toThrow(/the finals field is not a list/);
+    }
+  });
+});
+
+describe("timeAndRunGates", () => {
+  // Wednesday 10:31 UTC: outside every long window, a minute after the
+  // hourly finals check fired. The fake /api/meta answers with meta.
+  const RUNS = [{ run_id: 131, status: "patch_done", started_at: "2026-11-03T14:00:03Z" }, { run_id: 130, status: "done" }];
+  const PASS = "PASS: outside every cron window (safe until Wed 2026-11-04 13:55 UTC); no run or finals check active";
+  const gate = async (meta, now = FINALS_NOW) => {
+    const io = {
+      lines: [],
+      fetched: [],
+      now: () => new Date(now),
+      fetch: async (url, init) => {
+        io.fetched.push(url);
+        expect(init?.headers?.["cache-control"]).toBe("no-cache");
+        return new Response(JSON.stringify(meta), { headers: { "content-type": "application/json" } });
+      },
+      log: (line) => io.lines.push(line),
+    };
+    const refused = await timeAndRunGates(WINDOWS, io);
+    return { refused, lines: io.lines, fetched: io.fetched };
+  };
+
+  it("refuses while a finals check that started 2 minutes ago is running, naming it", async () => {
+    const { refused, lines, fetched } = await gate({ runs: RUNS, finals: [finalsRow()] });
+    expect(refused).toEqual([`a finals check is running: check 12 started ${minutesAgo(2)}.`, "Run again once it finishes; checks take a minute or two."]);
+    expect(lines).toEqual([]);
+    expect(fetched).toEqual(["https://hs-slate.aaronbernstein2005.workers.dev/api/meta"]);
+  });
+
+  it("passes for a running row 11 minutes old, a finished one, an empty list and no finals field", async () => {
+    const cases = [
+      { runs: RUNS, finals: [finalsRow({ started_at: minutesAgo(11) })] },
+      { runs: RUNS, finals: [finalsRow({ status: "done", finished_at: minutesAgo(1) })] },
+      { runs: RUNS, finals: [] },
+      { runs: RUNS },
+    ];
+    for (const meta of cases) {
+      const { refused, lines } = await gate(meta);
+      expect(refused, JSON.stringify(meta)).toBeNull();
+      expect(lines, JSON.stringify(meta)).toEqual([PASS]);
+    }
+  });
+
+  it("names every running check in /api/meta's order, and passes over a running Fetch final press", async () => {
+    const finals = [
+      finalsRow({ id: 32, started_at: minutesAgo(0.1) }),
+      finalsRow({ id: 31, kind: "fetch", contest_id: "a1b2", started_at: minutesAgo(0.25) }),
+      finalsRow({ id: 30, started_at: minutesAgo(1) }),
+    ];
+    const { refused } = await gate({ runs: RUNS, finals });
+    expect(refused[0]).toBe(`a finals check is running: check 32 started ${minutesAgo(0.1)}; check 30 started ${minutesAgo(1)}.`);
+    const unknown = await gate({ runs: RUNS, finals: [finalsRow({ started_at: undefined })] });
+    expect(unknown.refused[0]).toBe("a finals check is running: check 12 started ?.");
+    const pressing = await gate({ runs: RUNS, finals: [finalsRow({ id: 31, kind: "fetch", contest_id: "a1b2", started_at: minutesAgo(0.25) })] });
+    expect(pressing.refused).toBeNull();
+    expect(pressing.lines).toEqual([PASS]);
+  });
+
+  it("refuses when the finals field is not a list, since what is running is unknown", async () => {
+    const { refused } = await gate({ runs: RUNS, finals: null });
+    expect(refused).toEqual(["could not read the finals checks in https://hs-slate.aaronbernstein2005.workers.dev/api/meta (the finals field is not a list), so whether one is running is unknown."]);
+  });
+
+  it("puts a live run before a finals check, and a window before both without asking /api/meta", async () => {
+    const live = [{ run_id: 132, status: "patch_active", started_at: "2026-11-04T10:20:00Z" }, ...RUNS];
+    const both = await gate({ runs: live, finals: [finalsRow()] });
+    expect(both.refused).toEqual(["a run is active: run 132 patch_active started 2026-11-04T10:20:00Z.", "Run again once /api/meta shows it finished."]);
+    // 14:31, the daily patch window.
+    const window = await gate({ runs: live, finals: [finalsRow({ started_at: "2026-11-04T14:30:01Z" })] }, "2026-11-04T14:31:00Z");
+    expect(window.refused[0]).toBe("Inside the * 14-15 * * * window (14:00-16:00 UTC); it is Wed 2026-11-04 14:31 UTC.");
+    expect(window.fetched).toEqual([]);
+  });
+
+  it("passes at minute 30 of every hour outside the long windows when nothing is running, and refuses at every one while a check runs", async () => {
+    for (const t of HALF_HOURS.filter((h) => longWindowAt(h) === null)) {
+      const now = t.toISOString();
+      const idle = await gate({ runs: RUNS, finals: [finalsRow({ status: "done", started_at: now })] }, now);
+      expect(idle.refused, now).toBeNull();
+      const busy = await gate({ runs: RUNS, finals: [finalsRow({ started_at: now })] }, now);
+      expect(busy.refused?.[0], now).toBe(`a finals check is running: check 12 started ${now}.`);
+    }
   });
 });
 
@@ -658,6 +882,9 @@ function fakeIo(overrides = {}) {
     wranglerText: WRANGLER_TEXT,
     liveWrangler: WRANGLER_TEXT,
     runs: [{ run_id: 80, status: "patch_done", started_at: "2026-10-01T14:00:03Z" }, { run_id: 79, status: "done" }],
+    // /api/meta's finals list; undefined leaves the field out, as a worker
+    // from before the finals check does.
+    finals: undefined,
     meta: "ok",
     scan: SCAN,
     buildExit: 0,
@@ -798,7 +1025,7 @@ function fakeIo(overrides = {}) {
       if (u.pathname === "/api/meta") {
         if (opts.meta === "down") throw new TypeError("fetch failed");
         if (opts.meta === "500") return json({ error: "boom" }, 500);
-        return json({ runs: opts.runs });
+        return json({ runs: opts.runs, ...(opts.finals === undefined ? {} : { finals: opts.finals }) });
       }
       if (u.pathname === "/api/dates") return json(deployed ? opts.boardAfter : BOARD);
       if (u.pathname.startsWith("/logos/")) {
@@ -874,6 +1101,10 @@ describe("deployLogos refusals", () => {
     ["a live run", { runs: [{ run_id: 81, status: "patch_active", started_at: "2026-10-01T14:00:03Z" }] }, /a run is active: run 81 patch_active started 2026-10-01T14:00:03Z/],
     ["/api/meta unreachable", { meta: "down" }, /could not read https:\/\/hs-slate\.aaronbernstein2005\.workers\.dev\/api\/meta \(fetch failed\)/],
     ["/api/meta failing", { meta: "500" }, /\/api\/meta \(HTTP 500\)/],
+    ["a finals check running", { finals: [finalsRow({ id: 7, started_at: "2026-10-01T17:14:00Z" })] }, /^REFUSED: a finals check is running: check 7 started 2026-10-01T17:14:00Z\.$/],
+    // A press running beside the check is not named: presses never refuse.
+    ["a finals check running beside a Fetch final press", { finals: [finalsRow({ id: 9, kind: "fetch", contest_id: "a1b2", started_at: "2026-10-01T17:15:58Z" }), finalsRow({ id: 8, started_at: "2026-10-01T17:15:30Z" })] }, /^REFUSED: a finals check is running: check 8 started 2026-10-01T17:15:30Z\.$/],
+    ["a finals field that is not a list", { finals: null }, /^REFUSED: could not read the finals checks in .*\/api\/meta \(the finals field is not a list\)/],
     [
       "changed files the build skips (another type, a subfolder, a dot file)",
       { status: Z(" M cahsfb-logos/Mater Dei.png", "?? cahsfb-logos/Bishop Amat.gif", "?? cahsfb-logos/old/Mater Dei original.png", "?? cahsfb-logos/._Folsom.png") },
@@ -978,6 +1209,29 @@ describe("deployLogos refusals", () => {
     expect(running.lines.join("\n")).not.toMatch(/code differs/);
   });
 
+  it("refuses while a finals check runs, before the code gate, and deploys once it finished or died", async () => {
+    // Thursday 17:16 UTC, two minutes into a check (the gates give the
+    // hourly check no window, so only /api/meta can tell).
+    const check = finalsRow({ id: 7, started_at: "2026-10-01T17:14:00Z", pages: 3, finals: 1 });
+    const io = fakeIo({ finals: [check], liveDiff: ["src/engine.ts"] });
+    expect(await deployLogos([], io)).toBe(2);
+    expect(io.lines.slice(-3)).toEqual([
+      "REFUSED: a finals check is running: check 7 started 2026-10-01T17:14:00Z.",
+      "Run again once it finishes; checks take a minute or two.",
+      "Nothing was committed or deployed.",
+    ]);
+    expect(io.lines.join("\n")).not.toMatch(/code differs/);
+    expect(io.events).not.toContain("build");
+    expect(sideEffects(io)).toEqual([]);
+    // Finished, or still marked running 11 minutes on (one that died).
+    for (const finals of [[{ ...check, status: "done", finished_at: "2026-10-01T17:15:30Z" }], [{ ...check, started_at: "2026-10-01T17:05:00Z" }]]) {
+      const ok = fakeIo({ finals });
+      expect(await deployLogos([], ok), JSON.stringify(finals)).toBe(0);
+      expect(ok.lines).toContain("PASS: outside every cron window (safe until Thu 2026-10-01 18:55 UTC); no run or finals check active");
+      expect(ok.events).toContain(deployCall(NEW_HEAD));
+    }
+  });
+
   it("sends code that is not live to npm run deploy:logos -- --with-code, and to npm run deploy only when that would record a clean commit", async () => {
     const both =
       "To ship this checkout's code along with the logos, run npm run deploy:logos -- --with-code; or deploy the code first with npm run deploy (the code deploy, which checks the cron windows and runs too).";
@@ -991,7 +1245,7 @@ describe("deployLogos refusals", () => {
       const io = fakeIo({ ...cause, status: "" });
       expect(await deployLogos([], io), JSON.stringify(cause)).toBe(2);
       // The clock and runs passed first.
-      expect(io.lines).toContain("PASS: outside every cron window (safe until Thu 2026-10-01 18:55 UTC); no run active");
+      expect(io.lines).toContain("PASS: outside every cron window (safe until Thu 2026-10-01 18:55 UTC); no run or finals check active");
       expect(io.lines.at(-2)).toBe(both);
       expect(io.events).not.toContain("build");
     }
@@ -1284,6 +1538,24 @@ describe("deployLogos", () => {
     expect(refusal(io)).toMatch(/a run is active: run 82 seeding/);
     expect(io.events.some((e) => e.startsWith("wrangler deploy "))).toBe(false);
     expect(io.lines.at(-1)).toMatch(/committed and pushed, not deployed/);
+  });
+
+  it("refuses after the push when a finals check starts during the build", async () => {
+    // The build takes a minute; a check starts 30 s into it.
+    const io = fakeIo({
+      onBuild: (fake) => {
+        fake.advance(60_000);
+        fake.opts.finals = [finalsRow({ id: 8, started_at: "2026-10-01T17:16:30Z" })];
+      },
+    });
+    expect(await deployLogos([], io)).toBe(2);
+    expectInOrder(io.events, ["git commit -q -F -", "git push origin master", "fetch /api/meta"]);
+    expect(io.events.some((e) => e.startsWith("wrangler deploy "))).toBe(false);
+    expect(io.lines.slice(-3)).toEqual([
+      "REFUSED: a finals check is running: check 8 started 2026-10-01T17:16:30Z.",
+      "Run again once it finishes; checks take a minute or two.",
+      "bbbbbbb is committed and pushed, not deployed; run npm run deploy:logos again at the next safe time.",
+    ]);
   });
 
   it("stops without committing when the working tree changes during the build", async () => {

@@ -5,6 +5,8 @@ Cloudflare Worker scrapes MaxPreps three times weekly, stores rankings and
 schedules in D1, and serves a one-page React board of upcoming games in two
 lists: every California game, and the day's top games between the nation's
 best non-California teams (California-first, see docs/ca-focus-report.md).
+Once a game is played, the board shows its final score, read from the same
+MaxPreps schedule payloads (see Final scores).
 
 Live at: https://hs-slate.aaronbernstein2005.workers.dev
 
@@ -40,15 +42,20 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 
 | Route | Description |
 |---|---|
-| `GET /` | The site (React SPA served as worker static assets), three top-level tabs: Games (the default), Prompts (`?page=prompts`, see Prompts below) and Logos (`?page=logos`, see Logos below); links without `page` open Games. Games is the board: California and National tabs, a date strip with the active tab's counts, and on the California tab section chips, division and league selects scoped to the chosen section, and a team search. The top 10 California games show as cards, the rest as compact rows (all rendered, off-screen rows lazily painted); national cards add the venue's local kickoff. Each game has a Copy button for an Instagram-ready line, a Preview link that opens the Game Preview prompt filled from it, a shared "Preview made" checkbox (see Preview made marks below), and a link to its MaxPreps page in a new tab: "MaxPreps" on cards, an arrow on compact rows (a 32 px tap area reaching into the page's right padding), and nothing when the game has no http(s) URL. Tab, date and filters live in the URL (`?tab=natl&date=2026-10-30`, `?date=2026-10-30&section=southern`), always dated once the view changes, so a shared slate keeps its day |
-| `GET /api/games?date=YYYY-MM-DD&scope=ca\|natl` | One list for a date (default today PT, scope `ca`), joined with both teams (list and physical state, section, division, league, guarded rank, rating and record). `ca` sorts by avg_score, `natl` by matchup_score with the day's cut (`cut` in the response). `pivotReady: false` while the serving run predates the California-first engine (read from runs.engine). Each game carries its `made` flag (Preview made marks) |
+| `GET /` | The site (React SPA served as worker static assets), three top-level tabs: Games (the default), Prompts (`?page=prompts`, see Prompts below) and Logos (`?page=logos`, see Logos below); links without `page` open Games. Games is the board: California and National tabs, a date strip with the active tab's counts, and on the California tab section chips, division and league selects scoped to the chosen section, and a team search. The top 10 California games show as cards, the rest as compact rows (all rendered, off-screen rows lazily painted); national cards add the venue's local kickoff. Each game has a Copy button for an Instagram-ready line, a Preview link that opens the Game Preview prompt filled from it, a shared "Preview made" checkbox (see Preview made marks below), and a link to its MaxPreps page in a new tab: "MaxPreps" on cards, an arrow on compact rows (a 32 px tap area reaching into the page's right padding), and nothing when the game has no http(s) URL. Once a game has a final, its score takes the kickoff's place ("51-14 F", away first; "2-0 FFT" on a forfeit, whose card adds "Forfeit by" the team), with a shared "Final made" checkbox (see Final made marks) and a Final link that opens the Final Score prompt filled from it; a game that has kicked off without one offers Fetch final (see Final scores). Tab, date and filters live in the URL (`?tab=natl&date=2026-10-30`, `?date=2026-10-30&section=southern`), always dated once the view changes, so a shared slate keeps its day |
+| `GET /api/games?date=YYYY-MM-DD&scope=ca\|natl` | One list for a date (default today PT, scope `ca`), joined with both teams (list and physical state, section, division, league, guarded rank, rating and record). `ca` sorts by avg_score, `natl` by matchup_score with the day's cut (`cut` in the response). `pivotReady: false` while the serving run predates the California-first engine (read from runs.engine). Each game carries its `made` flag (Preview made marks), `startsAt` (the effective kickoff as a UTC instant: 7:00 PM venue local on its date for a game whose time is not set), `final` (`{ away, home, winner, forfeit, at }`: the points of the board's own away and home teams, matched to the stored final by school id in either order; `winner` and `forfeit` are `"away"`, `"home"` or null, `at` is when the final was read; null without a final, or when the stored final's two teams are not exactly the game's), `finalMade` and `finalChanged` (see Final made marks) |
 | `GET /api/dates?from=&to=` | Per-date counts for the date strip, one map per list: `{ ca: {...}, natl: {...} }`, the national count capped at the day's cut |
-| `GET /api/meta` | Recent runs |
+| `GET /api/meta` | Recent runs, and `finals`: the 10 newest `finals_log` rows (finals checks and Fetch final presses, newest first) plus any started in the last 10 minutes and still running, `[]` before migration 0006. The deploy gates read both (of `finals`, only running checks) |
 | `GET /api/marks?date=YYYY-MM-DD` | The date's Preview made marks for the site's poll: `{ date, made: [contest ids], unmade: [contest ids] }` (unmade: checked once, cleared since; a game never marked is in neither). `cache-control: no-store` |
 | `PUT /api/marks` | Sets one game's Preview made mark to an explicit state, never a toggle: JSON body `{"contestId": "...", "made": true\|false}`, answering `{ contestId, made, updatedAt }`. Open to anyone, like the board. 404 for a contest not in games, 400 for anything but a string id and a boolean `made`, 413 over 1 KB, 415 without `content-type: application/json`, 405 for other methods |
+| `GET /api/final-marks?date=YYYY-MM-DD` | The date's Final made marks for the site's poll: `{ date, made, unmade, changed }`, each a list of contest ids; `changed` (a subset of `made`) lists the checked games whose stored final changed after the box was checked. `cache-control: no-store`; 400 for a bad date |
+| `PUT /api/final-marks` | Sets one game's Final made mark to an explicit state, exactly like `PUT /api/marks` (the same body, 400, 404, 413, 415 and 405), answering `{ contestId, made, updatedAt, changed }`. `updatedAt` moves only when `made` changes: a repeat of the same state keeps it, so only unchecking and checking again clears `changed` |
+| `GET /api/finals/latest` | `{ date }`: the latest date on or before today (Pacific) of a board-visible game (the serving run's California list, or a national game between two pool teams) with a stored final on its own two teams, or null. The Final Score picker opens on it. `no-store` |
+| `POST /api/finals/fetch` | The Fetch final button (see Final scores): JSON body `{"contestId": "..."}`, `content-type: application/json`, at most 1 KB. Answers `200 { contestId, state: "final", final }` (a stored final is answered without a fetch and without using the limits), `200 { contestId, state: "pending", final: null, gameState }` (`gameState` is `pregame`, `in progress`, `no result` or `missing`), `200 { contestId, state: "deleted", final: null }` (MaxPreps deleted the contest; its scheduled checks stop), `409 { error, startsAt }` before kickoff, `429 { error, retryAt, limit: "game"\|"all" }` past a limit, `503 { error, retryAt }` during the circuit breaker's cooldown, `503 { error }` when MaxPreps refused the read, `502 { error }` when MaxPreps could not be reached, 404 for a contest not in games, and 400, 413, 415 and 405 as the marks do. Always `no-store` |
 | `GET /admin/run?key=ADMIN_KEY` | Seed a full run if none is active, then drain one batch (~250 fetches). Hit repeatedly (~10x) for a full manual refresh |
 | `GET /admin/run?key=ADMIN_KEY&mode=patch` | Seed and drain a daily patch: record refresh plus ghost sweep (see Refresh mechanics). Optional `dates=YYYY-MM-DD[,YYYY-MM-DD]` overrides the seed window (every displayed team on those days, neither skip rule), e.g. `dates=<today>` to force a same-day ghost check, or to patch tonight's records before the ET day rolls over |
 | `GET /admin/status?key=ADMIN_KEY` | Latest run, queue counts and the 5 most recent alerts |
+| `GET /admin/finals?key=ADMIN_KEY` | Runs one finals check now (the hourly check's work, see Refresh mechanics, ignoring the circuit breaker's cooldown as admin runs do) and returns its report |
 | `GET /admin/alert-test?key=ADMIN_KEY` | Posts one test message to the alert webhook (`ALERT_WEBHOOK_URL`) and returns `{ configured, sent }`; not recorded as an alert |
 
 `ADMIN_KEY` is a wrangler secret. Local dev reads it from `.dev.vars`
@@ -77,7 +84,9 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   not standard cron's 0=Sunday; the original numeric days fired a day early,
   so the days are spelled as names. Every minute-tick inside a window drains
   one batch; the first tick of a window seeds a run (guarded so a finished
-  run is not re-seeded for 6 hours).
+  run is not re-seeded for 6 hours). A seventh cron, `30 * * * *`, is not a
+  window: it runs the hourly finals check (below) once at minute 30 of every
+  hour.
 - All MaxPreps fetches go through a stateless Durable Object (`Fetcher`)
   created with a North America location hint. Cron invocations run in
   arbitrary colos and MaxPreps 403s that egress (observed 2026-08-11/12:
@@ -170,15 +179,17 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   patch idles, cron and admin alike. Records: the
   patch writes only `teams.record`, `teams.schedule_at` and `updated_at`,
   and nothing at all for a payload whose teamContext names another school. Ghost sweep: a fetched
-  payload whose contest is marked Deleted or Canceled while its games row
+  payload whose contest is dead (MaxPreps' deleted state code or flag, or
+  Deleted or Canceled in its text; see Skipped contests) while its games row
   is still board-visible gets `games.hidden_at` stamped, removing it from
   the read API immediately (MaxPreps soft-deletes between the three weekly
   sweeps used to leave ghosts on the board for up to ~2 days). Patch
   lifecycle: `patch_seeding -> patch_active -> patch_done | patch_failed |
   patch_tripped`. Besides the ghost sweep, a patch writes only
   `teams.record`, `teams.schedule_at` and `updated_at` (the same
-  recordWrite full runs use), and `natl_rank` and `natl_run` from the
-  national pages.
+  recordWrite full runs use), `natl_rank` and `natl_run` from the
+  national pages, and the finals its payloads carry (`game_finals`, score
+  data only; see the harvest below).
   Invariants, regression-tested in test/engine.test.ts: a patch run never
   reaches status `done` (board visibility keys on the latest done run); the
   patch path's only games write is stamping hidden_at; it hides only
@@ -188,6 +199,51 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   Full and patch state machines match their own status strings only and
   ignore each other; seed-time queue hygiene spares rows of any live run of
   the other type.
+- Final harvest (spec 2026-11-07, `finalsHarvest` in src/finals.ts): every
+  schedule payload a full sweep (its schedule and enrichment pages), a
+  daily patch, a finals check or a Fetch final press parses stores the
+  finals it carries, for every contest in games, on the board or not (one
+  statement per payload, after that payload's own writes, so a game the
+  payload just stored takes its final). A stored final is replaced only by
+  a different final read from MaxPreps (a correction: other points for a
+  school, another winner or forfeiting team; the same points with home and
+  away swapped is no change); nothing ever replaces a final with nothing (a
+  later payload without one, a deleted contest, the game leaving the
+  board, a sweep, patch, finalize or check), and no code deletes a
+  `game_finals` row. See Final scores.
+- Hourly finals check (`30 * * * *`, `finalsTick` in src/finals.ts;
+  `scheduled()` routes on the exact `event.cron`, so the expression in
+  wrangler.jsonc and `FINALS_CRON` must stay identical): one short tick,
+  without the alert sweep. It looks at the board's games (the California
+  list and the national list's displayed games, by the API's own filters
+  and cut) dated today and the 4 days before, Pacific, that have no final.
+  Each is first due 12 hours after its effective kickoff (7:00 PM venue
+  local on its date when the time is not set; an undated game never), then
+  every 6 hours, 9 checks at most (the last about 60 hours after kickoff),
+  then its checks stop (`exhausted`); a retry counts as due 5 minutes
+  early, since each check stamps the next from its own start and the
+  cron's start drifts by seconds. A deleted contest stops its checks
+  (`deleted`), and a game never checked inside that window (older games
+  when this shipped) is not scheduled at all; the harvest and the button
+  still cover both. The due games' teams are read as a set cover (one page
+  answers every due game it lists), at most 100 pages a check, 6 at a
+  time, starting none after 2 minutes (a cold start's Friday slate takes
+  about 4 checks; in steady state the 14 UTC patch has harvested most
+  finals first), through the Fetcher DO with a `?cb=` query (MaxPreps' CDN
+  caches the schedule data routes about 10 minutes at the edge despite
+  no-store) and one buildId re-resolve on a 404; a page that still 404s
+  (the school's page moved) has its games read from the other team's
+  page, and a game whose every team page is gone counts as a check without
+  a final. It idles while a full or patch run is live (seeding,
+  patch_seeding, or active and patch_active while a tick claimed a batch in
+  the last 10 minutes: those runs store the finals they parse themselves;
+  a run left active when its window closed stores none), during the
+  circuit breaker's cooldown, and while another check holds the lease
+  (its `finals_log` row, for 10 minutes). Every hourly tick, idle or not,
+  marks rows still running after 10 minutes failed and prunes
+  `finals_log` rows older than 30 days. It writes
+  only `game_finals` and `finals_log`, never games or their visibility.
+  `/admin/finals` runs one now.
 - Board visibility: the API serves the latest run with status done, with
   joins on `tracked_run >= run` and `last_seen_run >= run` so the board
   stays populated while a newer run is mid-flight and flips atomically when
@@ -215,7 +271,13 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   Cron ticks of both run types then stay idle for 2 hours, which outlasts
   any cron window, instead of burning retries; the board stays on the last
   done run. `/admin/run` ignores the cooldown, so a manual run is the way to
-  test whether MaxPreps is answering again.
+  test whether MaxPreps is answering again. The hourly finals check and the
+  Fetch final button trip the same breaker (5 refused reads in one check, or
+  5 refused presses within 10 minutes, recorded as `tripped` in
+  `finals_log`) and wait out the same cooldown, counted from the latest trip
+  of any kind, so a finals trip also holds the sweeps' and patches' cron
+  seeding; a press meanwhile answers 503 with `retryAt`, and
+  `/admin/finals` ignores it.
 - Failure alerts (src/alerts.ts): every tick, cron or admin, ends with an
   alert sweep that posts to a Discord webhook (the `ALERT_WEBHOOK_URL`
   secret; unset, alerts are only logged). It reports a California-first
@@ -251,7 +313,9 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   league from their own payload through enrichment.
 - Politeness: concurrency 6 per batch, browser User-Agent, about 1,535
   requests per full sweep (about 1,690 from November), scraping only during
-  runs. The full request budget, patches included, is in
+  runs, the hourly finals check (at most 100 pages, and only while games
+  are due) and Fetch final presses (at most 30 per 10 minutes, one per game
+  per 5 minutes, usually one page each). The full request budget, patches included, is in
   docs/ca-focus-report.md (D). Do not add endpoints or widen the crawl.
 
 ## Caveats and sharp edges
@@ -275,9 +339,27 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   the feed; the first-listed team supplies the venue and timezone. Off-site
   venues that MaxPreps assigns a home team (e.g. Cotton Bowl) are NOT
   flagged neutral.
-- Skipped contests: contests whose ContestState contains Deleted or
-  Canceled, matched case-insensitively on the raw string (soft-removed ghost
-  games keep team data and a kickoff but their game pages 404). Skips are
+- Skipped contests: dead contests, soft-removed ghosts that keep team data
+  and a kickoff (sometimes a junk result too, a 60-59 for a game that never
+  happened) while their game pages 404; MaxPreps cancels a game this way
+  too, and a rescheduled game becomes the old id deleted plus a new id.
+  Since 2026-11-07 the primary signal is the contest state code 1 (c[15])
+  or the deleted flag (c[3]), which agreed on all 1,032 dead contests of a
+  capture of every tracked team's schedule (1,532 payloads). The original
+  rule, Deleted or Canceled in the c[28] text (case-insensitive, raw
+  string), stays as a fallback in case those slots drift. Any one signal
+  makes a contest dead, but one primary signal without the other, or the
+  text without either, is drift and is logged ("state <id>: dead signals
+  disagree ..."); no contest of that capture raised it. The text alone
+  missed 24 dead contests of that capture ("Date is TBA." deleted
+  leftovers dated 1900-01-01, which it counted as tbaSkips, and "Game has
+  multi teams or invalid dual teams." deleted bye weeks, counted as
+  placeholderSkips); none was a stored game, and the switch changed no
+  board-visible game, games row or teams row on that data
+  (`test/dead-proof.test.ts` over the capture, given `HS_PAYLOADS` and
+  `HS_BOARD`; `test/dead-detection.test.ts` over every schedule fixture
+  against a frozen copy of the old rule). A contest is checked for death
+  before anything else is read, and a dead one's result is never read. Skips are
   routine (most schedules carry at least one), so each tick logs their
   aggregate count and reports it as deadSkips in the tick report; the
   bounded anomaly log window stays reserved for payload drift, which
@@ -315,8 +397,13 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
 - Cron DST drift: the cron windows are UTC, so after DST ends they land one
   hour earlier ET. Accepted.
 - MaxPreps drift: positional tuple indices were validated 2026-08-09 (see
-  fixtures/RECON.md). t[4] looks like a home/away flag and is NOT; t[11] is
-  the reliable one. The buildId regex must stay character-class constrained.
+  fixtures/RECON.md), the result slots on 2026-11-07 (c[15] contest state,
+  c[3] deleted, c[4] hasResult, a team's t[5] W/L/T, t[6] points and t[8]
+  isForfeit; c[28] is never a status). t[4] looks like a home/away flag and
+  is NOT; t[11] is the reliable one. The buildId regex must stay
+  character-class constrained. Result drift (a state outside 1 to 5, a
+  state 4 contest that fails the final checks, result data in another
+  state) is logged and yields no final.
 
 ## Development
 
@@ -331,13 +418,24 @@ npm run deploy       # builds web/ again, checks the logos, wrangler deploy
 ```
 
 `npm run deploy` is `node scripts/hs-admin.mjs deploy`: it refuses inside
-a cron window or the 5 minutes before one and while a run is seeding or
-active (the same gates as deploy:logos, below, with the next safe time),
-then builds `web/`, checks every logo in `web/dist` byte for byte, and
+a cron window or the 5 minutes before one, while a run is seeding or
+active, and while a finals check is running (the same gates as
+deploy:logos, below; a window's refusal prints the next safe time), then
+builds `web/`, checks every logo in `web/dist` byte for byte, and
 deploys with the version message `commit` plus the full HEAD sha (and
 `dirty` when the tree has any change), which is how `npm run deploy:logos`
 knows what code is live (see Logos). It takes no options and keeps
 wrangler's prompts; a dry run is `npx wrangler deploy --dry-run`.
+
+Rollback and crons: `wrangler rollback` (which `node scripts/hs-admin.mjs
+rollback` runs) changes the code, never the cron triggers. Code from
+before the finals check sends every cron except the daily patch's to the
+full sweep's `tick()`, so after rolling back past it (to 277b4a1b, commit
+f45f601, or earlier), run `npx wrangler triggers deploy` from a checkout of
+that commit right away; otherwise `30 * * * *` seeds a full sweep at
+minute 30 whenever the last one is over 6 hours old. `hs-admin rollback`
+prints this as a NOTE, before rolling back and after. Migration 0006 can
+stay: older code never names its tables.
 
 A full local refresh: hit `http://127.0.0.1:8787/admin/run?key=<dev key>`
 until `state` is `done` (the dev key lives in `.dev.vars`).
@@ -345,8 +443,9 @@ until `state` is `done` (the dev key lives in `.dev.vars`).
 ## Prompts
 
 The Prompts tab (`?page=prompts`) builds ChatGPT image prompts for the
-ca_HSFB graphics. It reads the board's existing API; the only thing it
-writes is the shared Preview made mark (below). No cron involvement.
+ca_HSFB graphics. It reads the board's existing API; the only things it
+writes are the shared Preview made and Final made marks and Fetch final
+presses (below). No cron involvement.
 
 - One file per prompt in `web/src/prompts/` (the file name is its id), with
   its title, reference image, field groups, template and checklist;
@@ -355,7 +454,21 @@ writes is the shared Preview made mark (below). No cron involvement.
   template's `{NAME}` placeholders map to fields through `slots`; a line
   whose placeholder reads only optional fields that are all empty (and have
   no fallback) is dropped with one adjacent blank line.
-  `test/prompts.test.ts` validates every prompt file.
+  `test/prompts.test.ts` validates every prompt file, and checks that each
+  has its bullet here.
+- The selector (spec 2026-11-07; `web/src/promptRoute.ts`, `PromptTabs` in
+  `App.tsx`): Game Preview | Final Score | Top 10 under the title shows one
+  prompt at a time (any other prompt file follows them, by file name). Each
+  has its own deep link, `?page=prompts&prompt=<id>`; a bare
+  `?page=prompts` or an unknown id shows Game Preview. Choosing one adds a
+  history entry, so Back returns to the prompt before, at the same spot,
+  and the shown card's title takes focus if the hidden one held it. Every
+  card stays mounted, so each keeps its form while another shows; one not
+  shown yet loads nothing (its reference image, the share file, the
+  picker's dates and lists). Game Preview's and Final Score's links carry
+  the game each was last filled from, whose `date` takes the place of the
+  board's, so their history entries keep the board's own date in their
+  state for Back and Forward.
 - Top 10 California (`top10-california.ts`, reference
   `/prompts/top10-reference.jpg`): week, teams 1-10 and the photo credit
   are required (Copy stays disabled and the missing ones are listed); the
@@ -389,6 +502,45 @@ writes is the shared Preview made mark (below). No cron involvement.
   Pacific kickoff, the time blank when TBA. Every field stays editable. A
   pick in the picker also moves the board to the game's date, so the URL's
   one `date` holds for both pages.
+- Final Score (`final-score.ts`, reference
+  `/prompts/final-score-reference.png`): Aaron's FinalScorePrompt.txt word
+  for word (bullets, numbering, tabs and blank lines as he wrote them). The
+  only change is the fill-in section at the end, where each empty `[]`
+  holds its value (`TEAM 1 NAME:` then `[Corner Canyon]`).
+  `test/final-score.test.ts` checks the template against
+  `fixtures/final-score-prompt.txt`, a byte copy of the source pinned by
+  its SHA-256 (a new version of the prompt is a deliberate fixture edit;
+  `.gitattributes` keeps git from rewriting its line endings), and the
+  reference PNG byte for byte. All four fields are required, each team's
+  name and score. A score is a whole number (0 for a shutout; leading
+  zeros drop): its box keeps one number's digits, and text holding two
+  ("W 51-14", "5.5") stays as it is and counts as missing. Swap teams
+  trades the two sides. The checklist lists the four images in order:
+  reference photo, photo of the winner, Team 1 (left) logo, Team 2 (right)
+  logo.
+- Final Score prefill (spec 2026-11-07; `finalValues`, `finalPrefill` and
+  `nextFill` in `web/src/gamePrefill.ts`, the picker's `final` mode in
+  `GamePicker.tsx`): the card's Select a game lists a date's California and
+  National games, opening on the latest date with finals
+  (`GET /api/finals/latest`, else today). Each row shows the game's final
+  (with its score changed badge), Fetch final when it has started without
+  one, or its kickoff, and its Final made box once it has a final. The
+  Games tab's Final action (every card and row with a final) opens
+  `?page=prompts&prompt=final-score&date=YYYY-MM-DD&game=<contest id>` as a
+  new history entry, with focus on the card's title, as Preview does. Team
+  1 (LEFT) is the away team and its points, Team 2 (RIGHT) the home team
+  and its own (a neutral site in the listed order); names exactly as the
+  board shows them, points as posted (a forfeit's nominal ones too); Swap
+  teams flips them. A pick without a final fills the names and leaves the
+  scores blank; when the picked game's final comes in (a Fetch final
+  press, here or on the board, or a later list) or is corrected, the form
+  fills again ("Filled in the final, 21-14."), but only while it still
+  holds exactly what the pick put there. Under Clear the selected game's
+  Final made box shows, with its score changed badge, and under the
+  status line a one-line note on a forfeit ("MaxPreps lists this game as a
+  forfeit by El Cerrito (posted 0-2).") or a tie ("MaxPreps lists this
+  game as a 35-35 tie."). `test/final-prefill.test.ts` checks the fill
+  against real finals.
 - Actions: Copy prompt (always the whole prompt, wherever the preview box
   is scrolled); Download reference image; on phones (coarse pointer)
   Save/Share image through the Web Share API, on desktops Copy image (the
@@ -404,15 +556,37 @@ writes is the shared Preview made mark (below). No cron involvement.
 - `npm run ui-check` (after `npm --prefix web run build`) drives headless
   Chrome at 390 px (touch) and 1280 px against `web/dist`, with `/api` GETs
   forwarded read-only to the live board and test games found in its data.
-  Its header lists what it checks: storage cleanup, the picker and prefill
-  (against an independent oracle), Swap, "#" stripping, gating, both
-  scrolling preview boxes with Copy from a scrolled box read back from the
-  clipboard, Clear/Undo, the Games round trip, Preview on every California
+  Its header lists what it checks: storage cleanup, the selector (deep
+  links, history, the board's date and focus across Back and Forward,
+  nothing loaded for hidden cards, high contrast), Final Score (against
+  the fixture), the picker and prefill (against an independent oracle),
+  Swap, "#" stripping, gating, the preview boxes with Copy from a scrolled
+  box read back from the clipboard, focus never under the pinned header,
+  Clear/Undo, the Games round trip, Preview on every California
   card and row and every National card, the MaxPreps link on every card
   and row (the game's own URL, a new tab, the rows' 32 px tap area
   hit-tested and clicked) and nothing in its place for games served
   without a URL, Back/Forward/refresh, and deep links. A check whose kind
   of game the board lacks (off season) is a SKIP.
+  Final scores (spec 2026-11-07) are checked with real finals:
+  `scripts/ui-finals.mjs` plays the worker's part, so nothing is ever
+  written to the live board. Given `--payloads <dir>` (a folder of saved
+  MaxPreps schedule payloads, one per team), it reads every final there
+  with the repo's own parser; without it, it keeps the finals the live
+  lists carry. It maps them onto each list's games with the worker's own
+  functions (`finalJson`, `effectiveKickoffMs`), with in-memory Final made
+  marks, `/api/finals/latest` and scripted Fetch final answers. The checks:
+  every card's and row's score on the latest date with finals, a real
+  forfeit's card and a real tie (planted, and said so, when the board has
+  none), Fetch final only on games that started without a final (none on
+  a future date) and every answer it can show ("Try at <Pacific time>"
+  included), a fetched final replacing the button with focus handed to
+  Final, the Final link and Back to the same spot, the National tab, the
+  Final Score picker (its opening date, rows, a pick, Swap, the forfeit's
+  and tie's notes, Fetch final there), the Final made boxes everywhere,
+  in two sessions and on a failed write, and score changed until the box
+  is unchecked and checked again. `UI_CHECK_ONLY=prompts` or `=finals`
+  runs one half.
   Screenshots go to a temp folder (or the folder given as its first
   argument). Needs Chrome at the default Windows path or `CHROME_PATH`.
 
@@ -443,7 +617,8 @@ attribution: a game is checked or not.
   everywhere at once. Cards and the selected game show the label; compact
   rows and picker rows show a 14 px box under a sticky heading key, with
   the tap area the row's full height (compact rows: from the board's left
-  padding, the screen edge on a phone, across the gap beside the box). Writes are optimistic: the box
+  padding, the screen edge on a phone, across the gap beside the box; its
+  top half on a row with a final, which also has a Final made box). Writes are optimistic: the box
   flips at once, and a failed write (an error, a 404, or no answer in 15
   s) puts it back and shows a short error. A game has one write in flight
   at a time; a click meanwhile is sent when it lands, so the server ends
@@ -462,6 +637,137 @@ attribution: a game is checked or not.
   polling stops while hidden, the tap areas are hit-tested, and more (its
   header lists every check). It writes marks, so it refuses a workers.dev
   base without `--allow-prod`, and it puts back every mark it touched.
+
+## Final scores
+
+Each played game's final score (spec 2026-11-07), read from the same
+MaxPreps schedule payloads the sweeps use, shown on the board and filled
+into the Final Score prompt.
+
+- Storage: `game_finals` (migration 0006, whose comments define it), one
+  row per game keyed by contest id: `final` 1 with both teams' points and
+  the school ids they belong to (`away_id` and `home_id` as the payload's
+  isAway said when it was read), `winner_id` (the team with the W, null on
+  a tie), `forfeit_id` (the team MaxPreps marks isForfeit) and
+  `fetched_at`; or `final` 0 with only the check schedule (`attempts`,
+  `next_check_at`, `stop_reason` `deleted` or `exhausted`). `finals_log`
+  records every finals check that had work and every Fetch final press
+  that passed the limits: it holds the presses' limits, the check's lease,
+  the deploy gate's view (`/api/meta`), the breaker's trips and a buildId
+  a finals fetch had to re-resolve.
+- Reading a final (`results` of `parseSchedule` in src/scrape.ts): a dead
+  contest is never read (see Skipped contests); a live one is a final only
+  with contest state 4, hasResult, the letters W and L (or T and T) and
+  whole points from 0 to 199 on both teams. A state 4 contest that fails
+  any of it, or result data in another state, is drift: logged, no final.
+  The winner is the team with the W, never the one with more points:
+  forfeits post nominal points (2-0, 1-0, 7-0, even 0-0) or keep an
+  overturned on-field score the winner lost (Golden West W 27 at Buchanan
+  L 63). About 15% of forfeits carry no flag and show as a plain 2-0, as
+  MaxPreps' own pages do. Home and away come from the role assignment the
+  games rows use (t[11]; on a neutral site the first-listed team is home),
+  so a final's ids are its games row's.
+- Writers, all in src/finals.ts and all writing only `game_finals` and
+  `finals_log`: the harvest and the hourly finals check (see Refresh
+  mechanics) and the Fetch final button. A stored final is never replaced
+  by nothing and survives the game leaving the board; a different final
+  read from MaxPreps replaces it (a correction, which also restamps
+  `fetched_at` and so flags a checked Final made box as score changed),
+  but only a read newer than the stored final: `fetched_at` is when a
+  final is written (not when its sweep tick or check started, so a box
+  checked while the read was in flight still flags), and a read replaces
+  only a final written before it began, or for a sweep or patch, which
+  read without a cache buster, more than 10 minutes before (MaxPreps'
+  edge copy can be that old).
+- On the board: each list game carries its final on the board's own away
+  and home teams (`final` in `/api/games`). A card shows it in the
+  kickoff's place ("51-14 F"; "0-2 FFT" and "Forfeit by El Cerrito" on a
+  forfeit; "35-35 F" on a tie), a compact row in the kickoff's place too,
+  with Final added after Copy and Preview, which opens Final Score filled
+  from the game. National cards show theirs the same way.
+- Fetch final: every game that has kicked off (`startsAt`; the page reads
+  its clock again each minute) and has no final shows it, on cards, rows
+  and the Final Score picker. Anyone can press it; the worker reads one
+  team's schedule page right away (the home team's, then the away team's
+  if that page does not list the contest), stores every final in it, and
+  answers with the game's final, MaxPreps' state (no final yet), or that
+  MaxPreps deleted the contest, which stops its scheduled checks. Limits:
+  one press per game per 5 minutes and 30 presses per 10 minutes overall,
+  claimed atomically with the press's `finals_log` row; a stored final is
+  answered without a fetch and without using the limits, a press before
+  kickoff is refused, the breaker's cooldown applies, and 5 presses
+  MaxPreps refuses (403 or 429) within 10 minutes trip the breaker. The
+  button shows Fetching..., then for 4 seconds the outcome: "No final
+  yet", "Try at 7:42 PM" (Pacific, rounded up to the minute, for either
+  limit and the breaker; its tooltip says which), "Starts 7:30 PM" (the
+  worker's 409: a kickoff MaxPreps moved later, or a fast device clock) or
+  "Fetch failed" (with a tooltip when MaxPreps refused the read); "Deleted
+  on MaxPreps" ("Deleted" on compact and picker rows) stays until the next
+  press. A final replaces the button with the score everywhere
+  the game shows (`web/src/finals.ts`, one store for the page), and a
+  button that had keyboard focus hands it to the game's Final link; one
+  polite live region says each outcome to screen readers.
+- Deploy order: applying 0006 first is preferred, but either order is
+  safe. Older code never names the new tables. New code before the
+  migration skips the harvest, the check idles, `/api/games` drops the
+  finals fields, `/api/finals/latest` answers null, `/api/meta`'s finals
+  list is `[]`, the button answers 503, and only the final marks
+  endpoints fail. A rollback needs the cron step under Development.
+- Tests: `test/finals-parse.test.ts` (finals read off real completed games,
+  forfeits, ties, drift), `test/finals.test.ts` (the harvest from sweeps and
+  patches, the check's schedule of 12 h then every 6 h for 2 days then
+  stop, the TBA time, canceled and undated games never checked, when it
+  idles, its lease, finals never wiped), `test/finals-api.test.ts` (Fetch
+  final and its limits, the final marks, the list fields, latest, meta,
+  routing), `test/engine.test.ts` (finals and Final made marks survive
+  every run), `test/finals-client.test.ts`, `test/marks.test.ts`,
+  `test/web-lib.test.ts` and `test/final-prefill.test.ts` (the site),
+  `test/finals-contract.test.ts` (the site's own readers and stores fed the
+  worker's own answers, nothing in between, so the two sides agree on the
+  contract), and the deploy gates ignoring the short cron
+  (`test/deploy-logos.test.mjs`, `test/hs-admin.test.mjs`).
+  `npm run ui-check -- <outDir> https://hs-slate.aaronbernstein2005.workers.dev
+  --payloads <dir>` checks the finals UI with real finals (see Prompts).
+
+## Final made marks
+
+A shared "Final made" checkbox on every game with a final (spec
+2026-11-07), so whoever makes a game's final score graphic can tick it for
+everyone. It works exactly like Preview made (above): open to anyone, an
+explicit state and never a toggle, optimistic with the box put back on a
+failed write ('Could not save "Final made"'), polled every 20 s for the
+dates on screen while the page is visible, one store for the page
+(`finalMarks` in `web/src/MarkBox.tsx`, the same `Marks` class as Preview
+made with the `FINAL_MARKS` setup).
+
+- Storage: `final_marks` (migration 0006), the same shape and rules as
+  `preview_marks`, written only by `PUT /api/final-marks` for a contest in
+  games. Sweeps, patches, finalize and the finals check never read, change
+  or delete it: only src/api.ts names the table, and `test/engine.test.ts`
+  runs every kind of run over marked games.
+- Where: every California card and compact row and every National card
+  that has a final, every Final Score picker row with a final, and the
+  selected game in the Final Score card. A sky box (Preview made's is
+  emerald), labeled on cards and the selected game; on a compact row with
+  a final the left column splits, Preview made beside the away team (the
+  row's top half) and Final made beside the home team (the bottom half),
+  each tap area half the row's height from the screen edge, and the rows'
+  sticky heading keys both (shortened to "Preview" and "Final" below 390
+  px).
+- score changed: when a game's stored final changes after its box was
+  checked (a correction read from MaxPreps restamps `fetched_at` after the
+  mark's `updated_at`), a small orange "score changed" badge shows on that
+  game: its card, its row, its picker row and, when selected, beside the
+  Final Score card's box. `updated_at` moves only when `made` changes, so
+  the badge stays until the box is unchecked and checked again (a click
+  clears it on the page at once; the write's answer then says what the
+  server holds). It comes as `finalChanged` in `/api/games` and `changed`
+  in the poll and the write's answer. A poll or an answer that turns it on
+  reloads the lists that show the game, so the corrected score comes with
+  the badge (the rows, cards, picker and an untouched Final Score form). On
+  a compact row below 390 px the badge is a bare "!" (its title and screen
+  reader text say "score changed"), so the row keeps room for the names.
+- The Copy line and the prompts never include the mark.
 
 ## Logos
 
@@ -534,10 +840,19 @@ the first failed gate, and a refusal changes nothing:
    new or changed file in the folder becomes a logo (move or delete
    anything the build would skip).
 3. Not inside a cron window or the 5 minutes before one (MON 03:00-05:00,
-   THU 19:00-21:00, FRI 12:00-14:00 and daily 14:00-16:00 UTC, read from
-   `wrangler.jsonc`, and from the live commit's copy when it differs), and
-   no run seeding or active (`/api/meta`). A refusal prints the next safe
-   time in UTC and local time.
+   THU 19:00-21:00, FRI 12:00-14:00, in November and December TUE and SAT
+   16:00-18:00, and daily 14:00-16:00 UTC, read from `wrangler.jsonc`, and
+   from the live commit's copy when it differs), no run seeding or active,
+   and no finals check running (both from `/api/meta`). The hourly finals
+   check (`30 * * * *`, listed in `SHORT_CRONS` in
+   `scripts/deploy-logos.mjs`) is not a window, or deploys would be refused
+   all day: instead the gate refuses while `/api/meta`'s `finals` list has a
+   `running` check (kind `check`) that started under 10 minutes ago. A
+   Fetch final press never counts (anyone can press, and a press whose
+   invocation died would otherwise refuse deploys for 10 minutes), and an
+   older `running` row is a check that died and does not count; a worker without the `finals` field counts as none running. Any
+   other cron the gate does not understand still refuses every deploy. A
+   window's refusal prints the next safe time in UTC and local time.
 4. No code differs from what is live: the live version's message (written
    by deploy:logos and `npm run deploy`) names its commit, and nothing
    outside `cahsfb-logos/`, `docs/`, `test/`, `fixtures/` and `*.md` changed
@@ -559,8 +874,9 @@ script still treats that as a dry run.
 ## Auth
 
 None by choice. The board is readable by anyone who knows the URL, and
-anyone can set or clear a Preview made mark (decided 2026-10-01); the
-admin endpoints are gated by the ADMIN_KEY secret. If site auth is ever
-wanted, Cloudflare Access supports workers.dev hostnames directly
+anyone can set or clear a Preview made mark (decided 2026-10-01) or a
+Final made mark, and press Fetch final within its limits (spec
+2026-11-07); the admin endpoints are gated by the ADMIN_KEY secret. If
+site auth is ever wanted, Cloudflare Access supports workers.dev hostnames directly
 (Workers & Pages -> hs-slate -> Settings -> Domains & Routes -> Enable
 Cloudflare Access, then edit the generated policy).

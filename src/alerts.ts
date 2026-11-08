@@ -1,7 +1,8 @@
 // Failure alerts (docs/ca-focus-report.md, G Phase 7; design approved
 // 2026-09-26). A Discord webhook hears about:
 //   - a full run that ends failed (finalize guard, abandoned seed, timeout,
-//     superseded) or tripped (circuit breaker), and a tripped patch run;
+//     superseded) or tripped (circuit breaker), a tripped patch run, and a
+//     finals check or Fetch final press that tripped the breaker;
 //   - a full run still seeding or active STUCK_MS after it started, so a
 //     wedged run surfaces the same day instead of at the 24-hour timeout;
 //   - a dead man: no full run finished in DEAD_MAN_MS, once per UTC day.
@@ -25,7 +26,8 @@
 // within LOOKBACK_MS, so history never fires.
 //
 // Delivery is an outbox. index.ts ends every tick (cron or admin, both run
-// types) with alertSweep, which collects what is alert-worthy, claims each
+// types, and the hourly finals check's cron) with alertSweep, which
+// collects what is alert-worthy, claims each
 // alert once in the alerts table (keyed, so overlapping ticks cannot send
 // twice), posts it, and releases the claim when the post fails so the next
 // tick retries. A post the invocation dies after, before sent_at is
@@ -114,6 +116,35 @@ export async function collectAlerts(
           ? `hs-slate: circuit breaker tripped full run ${r.run_id} (${started}): ${why}. ${board}`
           : `hs-slate: circuit breaker tripped patch run ${r.run_id} (${started}): ${why}.`;
     alerts.push({ key: `run:${r.run_id}:${r.status}`, text });
+  }
+
+  // A finals check or Fetch final press that tripped the breaker (src/
+  // finals.ts) holds every cron fetcher for the same cooldown as a tripped
+  // run: sweep and patch seeding, and the check itself. A database without
+  // migration 0006 has no finals_log, which is no finals trip.
+  const finalTrips = await db
+    .prepare(
+      `SELECT id, kind, contest_id, started_at, notes FROM finals_log
+       WHERE kind IN ('check', 'fetch') AND started_at >= ?1 AND status = 'tripped'
+       ORDER BY id`,
+    )
+    .bind(since)
+    .all<{ id: number; kind: string; contest_id: string | null; started_at: string; notes: string | null }>()
+    .then(
+      (r) => r.results,
+      (err) => {
+        if (!/no such table: finals_log/.test(String(err))) throw err;
+        return [];
+      },
+    );
+  for (const f of finalTrips) {
+    const what = f.kind === "check" ? `finals check ${f.id}` : `Fetch final press ${f.id} (game ${f.contest_id ?? "?"})`;
+    alerts.push({
+      key: `finals:${f.id}:tripped`,
+      text:
+        `hs-slate: circuit breaker tripped by ${what} (started ${utc(f.started_at)}): ${f.notes ?? "no notes"}. ` +
+        `Cron sweeps, patches and finals checks idle for 2 hours. ${board}`,
+    });
   }
 
   const stuck = await db

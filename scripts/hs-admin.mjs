@@ -9,8 +9,9 @@
 //                          failing if it passed over 10 minutes ago)
 //   deploy                 refuse inside a cron window (this checkout's or the
 //                          live commit's), the 5 minutes before one or while
-//                          a run is active (deploy:logos's gates, with the
-//                          next safe time); else build web/ as deploy:logos
+//                          a run or finals check is active (deploy:logos's
+//                          gates, with the next safe time; the hourly finals
+//                          check has no window); else build web/ as deploy:logos
 //                          does, check the logo copies, then wrangler deploy
 //                          --message "commit <HEAD sha>" (plus " dirty" when
 //                          git status lists anything), so deploy:logos can
@@ -207,11 +208,12 @@ const deployIo = {
 // and run gates over the same cron windows: the wrangler.jsonc it ships,
 // plus the live commit's, which fire until this deploy lands (when the live
 // commit is unknown, only the first, and a NOTE says so). Inside a
-// window or the 5 minutes before one, or with a run live (or /api/meta
-// unreadable), it refuses with exit 2 and the next safe time, building
-// nothing. Then it builds web/ the way deploy:logos does and checks the
-// logo copies, so the commit the message names is what ships (wrangler
-// uploads whatever web/dist holds, stale or not). Any option is refused:
+// window or the 5 minutes before one, or with a run live or a finals check
+// running (or /api/meta unreadable), it refuses with exit 2, building
+// nothing; a window's refusal gives the next safe time. Then it builds
+// web/ the way deploy:logos does and checks the logo copies, so the commit
+// the message names is what ships (wrangler uploads whatever web/dist
+// holds, stale or not). Any option is refused:
 // `npm run deploy -- --dry-run` once meant `wrangler deploy --dry-run`, and
 // npm turns `npm run deploy --dry-run` into npm_config_dry_run, so either
 // would otherwise be a real deploy. Returns the exit code.
@@ -394,6 +396,11 @@ const wranglerIo = {
   log: (line) => console.log(line),
 };
 
+export const ROLLBACK_CRON_NOTE = (target) =>
+  `NOTE: a rollback keeps the cron triggers, "30 * * * *" included. If ${target} runs code from before the hourly ` +
+  "finals check (commit f45f601 or earlier), that code sends minute 30 of every hour to the full sweep: right " +
+  "after rolling back, run npx wrangler triggers deploy from a checkout of the commit it runs (README, Rollback and crons).";
+
 // Abort step: production back to the version deployed just before the live
 // one. It prints both versions and rolls back only when the operator names
 // the target exactly (expected), so a surprise in the history (a deploy or
@@ -410,6 +417,11 @@ export async function rollback(expected, io = wranglerIo) {
   }
   io.log(`live version:    ${plan.live} (deployed ${plan.liveAt})`);
   io.log(`rollback target: ${plan.target} (deployed ${plan.targetAt}, the version before the live one)`);
+  // A rollback deploys an older version of the code and keeps the cron
+  // triggers, which are not part of a version. Code from before the hourly
+  // finals check sends its cron to the full sweep (README, Rollback and
+  // crons), so the operator hears it before and after rolling back.
+  io.log(ROLLBACK_CRON_NOTE(plan.target));
   if (!expected) {
     io.log(`NOT ROLLED BACK: to roll back to it, run: node scripts/hs-admin.mjs rollback ${plan.target}`);
     return 2;

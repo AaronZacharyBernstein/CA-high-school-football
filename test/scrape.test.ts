@@ -216,9 +216,21 @@ describe("parseSchedule", () => {
     expect(ids).not.toContain("0e59e141-1893-470f-8909-22f2011a227b");
     expect(ids).not.toContain("e6e86aa1-5c4d-4e81-9530-001cfe8e8e0a");
     // Three mutated skips plus the fixture's own Deleted contest. Dead skips
-    // are routine and stay out of the anomaly stream.
+    // are routine and stay out of the anomaly stream, as the fixture's own
+    // one (state code 1 and isDeleted) does. The mutated three are dead on
+    // their c[28] text alone, under state code 2 and isDeleted false, which
+    // is drift, so each logs one line (see deadReason).
     expect(parsed.deadSkips).toHaveLength(4);
-    expect(parsed.anomalies).toEqual([]);
+    expect(parsed.anomalies).toEqual(
+      [
+        ["d8398537-8e3f-41f6-91ef-caa6013687b6", "ContestState is Canceled."],
+        ["0e59e141-1893-470f-8909-22f2011a227b", "contestState is deleted"],
+        ["e6e86aa1-5c4d-4e81-9530-001cfe8e8e0a", "ContestState is Cancelled."],
+      ].map(
+        ([id, text]) =>
+          `state ${id}: dead signals disagree (contest state 2, isDeleted false, c[28] ${JSON.stringify(text)}), skipped as dead`,
+      ),
+    );
   });
 
   it("derives home teams matching the c[29] description sentences (PA)", () => {
@@ -530,7 +542,9 @@ describe("seasonWindow", () => {
 // Live California payloads fetched 2026-09-25 (buildId f9f02208-6222a4aa)
 // during the CA sizing pass. Each holds one junk contest the parser used to
 // store as a game: a 1900-01-01 date placeholder, a "Varsity Opponent"
-// stand-in, and an opponent tuple whose identity fields are all null.
+// stand-in, and an opponent tuple whose identity fields are all null. The
+// first and the last are deleted contests, so since the 2026-11-07 dead
+// check (state code and isDeleted flag first) they count as dead skips.
 describe("junk-date and placeholder-opponent filters on the live 2026-09-25 CA fixtures", () => {
   const vdl = parseSchedule(fixture("schedule-ca-vista-del-lago.json"), SEASON);
   const cw = parseSchedule(fixture("schedule-ca-central-west.json"), SEASON);
@@ -541,8 +555,15 @@ describe("junk-date and placeholder-opponent filters on the live 2026-09-25 CA f
   const VARSITY_OPP_SCHOOL = "23bae8a4-95f3-4f43-99bb-9c0a28566b66";
   const NULL_OPP = "f2a4f47c-af4e-4166-afd8-5a38bec20949";
 
-  it("counts Vista del Lago's 1900-01-01 'Date is TBA' contest as undated and keeps the real Oct 2 Liberty game", () => {
-    expect(vdl.tbaSkips).toEqual([TBA]);
+  it("counts Vista del Lago's 1900-01-01 'Date is TBA' leftover as dead and keeps the real Oct 2 Liberty game", () => {
+    // The leftover carries state code 1 and the isDeleted flag under a c[28]
+    // of "Date is TBA.". Until 2026-11-07 the dead check read only c[28], so
+    // it counted as tbaSkips (and was recorded in undated_contests); the
+    // state code now makes it a dead skip, since a deleted contest is not a
+    // game waiting for a date. Live date-TBA contests still count as
+    // tbaSkips (see the mutated TX tests below).
+    expect(vdl.deadSkips).toEqual([{ contestId: TBA, state: "Date is TBA." }]);
+    expect(vdl.tbaSkips).toEqual([]);
     expect(vdl.dateSkips).toEqual([]);
     expect(vdl.placeholderSkips).toEqual([]);
     expect(vdl.anomalies).toEqual([]);
@@ -566,17 +587,24 @@ describe("junk-date and placeholder-opponent filters on the live 2026-09-25 CA f
     expect(cw.teamsSeen.some((t) => /opponent/i.test(t.name))).toBe(false);
   });
 
-  it("skips Florin's null-identity opponent and still counts its two Deleted contests", () => {
-    expect(florin.placeholderSkips).toEqual([NULL_OPP]);
+  it("skips Florin's null-identity opponent as dead, with its two Deleted contests", () => {
+    // The null-identity contest is deleted too (state code 1, isDeleted,
+    // c[28] "Game has multi teams or invalid dual teams."). Until 2026-11-07
+    // the dead check read only c[28], so it counted as placeholderSkips; the
+    // state code now makes it a dead skip. Live contests with a null-identity
+    // opponent still count as placeholderSkips (see the mutated TX tests
+    // below).
+    expect(florin.placeholderSkips).toEqual([]);
     expect(florin.dateSkips).toEqual([]);
     expect(florin.games).toHaveLength(8);
     for (const g of florin.games) {
       expect(g.homeId).not.toBe("");
       expect(g.awayId).not.toBe("");
     }
-    expect(florin.deadSkips.map((d) => d.contestId)).toEqual([
-      "07c89868-ce7a-4362-9b42-b01d980e61e2",
-      "e266bcc4-b903-4689-a44e-a6c3b167c3da",
+    expect(florin.deadSkips).toEqual([
+      { contestId: "07c89868-ce7a-4362-9b42-b01d980e61e2", state: "ContestState is Deleted." },
+      { contestId: NULL_OPP, state: "Game has multi teams or invalid dual teams." },
+      { contestId: "e266bcc4-b903-4689-a44e-a6c3b167c3da", state: "ContestState is Deleted." },
     ]);
   });
 
