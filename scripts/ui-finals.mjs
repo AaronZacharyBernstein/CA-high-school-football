@@ -15,7 +15,10 @@
 //   - GET and PUT /api/final-marks, GET /api/finals/latest and POST
 //     /api/finals/fetch are answered here, in memory, by the worker's rules:
 //     a Final made mark's updated_at moves only when made changes, so its
-//     changed flag clears only by unchecking and checking again; a press on
+//     changed flag clears only by unchecking and checking again, and a
+//     check from a page that showed another score than the stored final
+//     counts as made just before that final, so it is changed at once
+//     (spec 2026-11-08, STALE_MARK_AT_SQL); a press on
 //     a game with a final returns it at no cost, a game that has not started
 //     is refused, and any other press answers what the check queued for
 //     that game (MaxPreps' state from the payload otherwise).
@@ -28,7 +31,7 @@ import { tsImport } from "tsx/esm/api";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const loadTs = (rel) => tsImport(pathToFileURL(join(ROOT, rel)).href, import.meta.url);
 
-const { MARK_BODY_MAX, MARK_ID_RE, effectiveKickoffMs, finalJson } = await loadTs("src/api.ts");
+const { MARK_BODY_MAX, MARK_ID_RE, effectiveKickoffMs, finalJson, readShown } = await loadTs("src/api.ts");
 const { CONTEST_STATE, parseSchedule, seasonWindow } = await loadTs("src/scrape.ts");
 const { FETCH_BODY_MAX } = await loadTs("src/finals.ts");
 
@@ -236,14 +239,22 @@ export class FinalsStub {
     return { status: next.status, body: next.body, delayMs };
   }
 
-  // PUT /api/final-marks's answer for a parsed body.
+  // PUT /api/final-marks's answer for a parsed body. A check whose shown
+  // score is not the stored final on the board's teams counts as made one
+  // second before that final was stored, as STALE_MARK_AT_SQL has it.
   putMark(body) {
     const { contestId, made } = body;
     if (typeof contestId !== "string" || !MARK_ID_RE.test(contestId)) return { status: 400, body: { error: "bad contestId" } };
     if (typeof made !== "boolean") return { status: 400, body: { error: "made must be true or false" } };
+    const shown = readShown(body.shown);
+    if (shown === "bad") return { status: 400, body: { error: "shown must be {away, home} in whole points" } };
     if (!this.games.has(contestId)) return { status: 404, body: { error: "unknown contestId" } };
     if (this.failPut.has(contestId)) return { status: 500, body: { error: "a write the check set to fail" } };
-    const m = this.setMark(contestId, made);
+    const final = made && shown ? this.finalFor(this.games.get(contestId)) : null;
+    const stale = final && (final.away !== shown.away || final.home !== shown.home);
+    const m = stale
+      ? (this.marks.set(contestId, { made: true, updatedAt: iso(Date.parse(final.at) - 1000) }), this.marks.get(contestId))
+      : this.setMark(contestId, made);
     return { status: 200, body: { contestId, made: m.made, updatedAt: m.updatedAt, changed: this.changed(contestId) } };
   }
 

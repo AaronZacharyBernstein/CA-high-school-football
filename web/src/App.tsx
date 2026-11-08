@@ -349,7 +349,7 @@ const GameCard = memo(function GameCard({
         <span className="ml-auto flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
           {/* A 32 px tall tap area in the line's 24 px. */}
           <MarkBox id={g.contestId} name={name} className="-my-1 px-1.5 py-2 text-xs" />
-          {final && <MarkBox kind="final" id={g.contestId} name={name} className="-my-1 px-1.5 py-2 text-xs" />}
+          {final && <MarkBox kind="final" id={g.contestId} name={name} score={final} className="-my-1 px-1.5 py-2 text-xs" />}
           {final && <ScoreChangedBadge id={g.contestId} />}
           <CopyButton g={g} />
           <PreviewLink g={g} onPreview={onPreview} />
@@ -428,6 +428,7 @@ const GameRow = memo(function GameRow({
             kind="final"
             id={g.contestId}
             name={name}
+            score={final}
             compact
             className="col-start-1 row-start-2 -mt-px -mb-1.5 -mr-2 self-stretch pt-px pb-1.5 pl-4 pr-1"
           />
@@ -441,12 +442,14 @@ const GameRow = memo(function GameRow({
           every row taller. That line now sets the column's width, 100 px;
           before the arrow the wider line set it, at 84 to 95 px (measured
           2026-10-02 at 390 px: 7 to 10 more names truncated a Friday). A
-          final takes the kickoff's place, and adds Final to the line under
-          it, which widens the column to 133 px; a game that has started
-          without one shows Fetch final in the kickoff's place, 106 to 114
-          px (measured 2026-11-07 at 390 px on the Nov 6 slate's 332 rows:
-          13 names truncated before, 81 with every game final, 28 with every
-          game started and none final). */}
+          final takes the kickoff's place, and Final takes Preview's (spec
+          2026-11-08, option B; cards keep both), which narrows the column
+          to 84 to 87 px; a game that has started without one shows Fetch
+          final in the kickoff's place, 106 to 114 px. Measured 2026-11-08 on
+          the Nov 6 slate's 332 rows (664 names) with every final stored:
+          truncated names at 390, 375, 360 and 320 px went from 13, 29, 78
+          and 407 before finals to 9, 16, 34 and 234; Final beside Preview
+          instead (133 px) had cut 80, 148, 304 and 659. */}
       <div className="row-span-2 flex flex-col items-end gap-0.5">
         <span className="flex items-center gap-1 text-[11px] text-zinc-400">
           {final ? (
@@ -463,8 +466,11 @@ const GameRow = memo(function GameRow({
         </span>
         <span className="flex items-center">
           <CopyButton g={g} tight />
-          <PreviewLink g={g} onPreview={onPreview} tight />
-          {final && <FinalLink g={g} onFinal={onFinal} tight linkRef={linkRef} />}
+          {final ? (
+            <FinalLink g={g} onFinal={onFinal} tight linkRef={linkRef} />
+          ) : (
+            <PreviewLink g={g} onPreview={onPreview} tight />
+          )}
           <MaxPrepsIcon g={g} />
         </span>
       </div>

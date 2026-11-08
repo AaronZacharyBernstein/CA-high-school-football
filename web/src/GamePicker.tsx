@@ -173,6 +173,7 @@ const FinalRow = memo(function FinalRow({
           kind="final"
           id={g.contestId}
           name={matchupName(g)}
+          score={final}
           compact
           tabIndex={boxActive ? 0 : -1}
           onFocus={() => onFocus(g.contestId)}

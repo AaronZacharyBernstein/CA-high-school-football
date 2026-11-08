@@ -542,6 +542,51 @@ describe("the Final made store's score changed flag", () => {
   const poll = (made: string[], unmade: string[], changed: string[]) => ({ date: D, made, unmade, changed });
   const badge = (t: ReturnType<typeof setup>, id: string) => t.marks.isMade(id) && t.marks.isChanged(id);
 
+  // Spec 2026-11-08: a check names the score its page showed, so the server
+  // can flag a graphic made from an out-of-date page.
+  const body = (c: { init: RequestInit }) => JSON.parse(String(c.init.body)) as Record<string, unknown>;
+
+  it("a check sends the score its page showed; an uncheck, a box with no score, and Preview made send none", async () => {
+    const t = setup(FINAL_MARKS);
+    t.marks.set(A, true, { away: 14, home: 21 });
+    expect(body(t.puts()[0])).toEqual({ contestId: A, made: true, shown: { away: 14, home: 21 } });
+    t.puts()[0].answer(200, ok(A, true));
+    await settle();
+    t.marks.set(A, false, { away: 14, home: 21 });
+    expect(body(t.puts()[1])).toEqual({ contestId: A, made: false });
+    t.puts()[1].answer(200, ok(A, false));
+    await settle();
+    t.marks.set(B, true);
+    expect(body(t.puts()[2])).toEqual({ contestId: B, made: true });
+    const p = setup(PREVIEW_MARKS);
+    p.marks.set(A, true, { away: 14, home: 21 });
+    expect(body(p.puts()[0])).toEqual({ contestId: A, made: true });
+  });
+
+  it("a check queued behind a write in flight sends the score shown at its own click", async () => {
+    const t = setup(FINAL_MARKS);
+    t.marks.ingest([final(A, true)], t.marks.readStamp());
+    t.marks.set(A, false);
+    t.marks.set(A, true, { away: 14, home: 21 });
+    expect(t.puts()).toHaveLength(1);
+    t.puts()[0].answer(200, ok(A, false));
+    await settle();
+    expect(body(t.puts()[1])).toEqual({ contestId: A, made: true, shown: { away: 14, home: 21 } });
+  });
+
+  it("shows the badge once a check from an out-of-date page is answered changed, and asks for the stored score", async () => {
+    const t = setup(FINAL_MARKS);
+    const heard = vi.fn();
+    t.marks.onChanged(heard);
+    // The page still shows 14-17; the server holds a corrected final.
+    t.marks.set(A, true, { away: 14, home: 17 });
+    expect([t.marks.isMade(A), badge(t, A)]).toEqual([true, false]);
+    t.puts()[0].answer(200, ok(A, true, true));
+    await settle();
+    expect([t.marks.isMade(A), badge(t, A), t.marks.failure()]).toEqual([true, true, null]);
+    expect(heard.mock.calls).toEqual([[[A], null]]);
+  });
+
   it("comes from /api/games' finalChanged, only on a checked box", () => {
     const t = setup(FINAL_MARKS);
     t.marks.ingest([final(A, true, true), final(B, false, true)], t.marks.readStamp());

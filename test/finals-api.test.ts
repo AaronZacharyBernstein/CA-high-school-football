@@ -428,6 +428,87 @@ describe("Final made marks", () => {
     expect(g1.made).toBe(false);
   });
 
+  // Spec 2026-11-08: a checking write names the score its page showed.
+  const check = (env: Env, shown: unknown, id = "g1") => put(env, { contestId: id, made: true, shown });
+
+  it("flags at once a box checked from a score other than the stored final, until it is checked again from the stored one", async () => {
+    const b = board();
+    game(b, { id: "g1", home: "h1", away: "a1", date: FRIDAY });
+    // Stored: a1 14 at h1 21, read an hour ago.
+    await harvest(b, 21, 14, T - H);
+    // Checked from the stored score: no flag, the usual updated_at.
+    expect((await check(b.env, { away: 14, home: 21 })).body).toEqual({ contestId: "g1", made: true, updatedAt: iso(T), changed: false });
+    at(T + MIN);
+    expect((await put(b.env, { contestId: "g1", made: false })).body).toMatchObject({ made: false, changed: false });
+    // Checked from a page still showing an older score: flagged at once, the
+    // box counting as checked one second before the final was stored.
+    at(T + 2 * MIN);
+    expect((await check(b.env, { away: 14, home: 17 })).body).toEqual({
+      contestId: "g1", made: true, updatedAt: iso(T - H - 1000), changed: true,
+    });
+    expect(rows(b)).toEqual([{ contest_id: "g1", made: 1, updated_at: iso(T - H - 1000) }]);
+    expect(await listed(b)).toEqual({ finalMade: true, finalChanged: true });
+    expect((await get(b.env, `?date=${FRIDAY}`)).body).toEqual({ date: FRIDAY, made: ["g1"], unmade: [], changed: ["g1"] });
+    // Checking again without unchecking, even from the stored score, keeps it.
+    at(T + 3 * MIN);
+    expect((await check(b.env, { away: 14, home: 21 })).body).toMatchObject({ updatedAt: iso(T - H - 1000), changed: true });
+    // Unchecked and checked again from the stored score: cleared.
+    at(T + 4 * MIN);
+    await put(b.env, { contestId: "g1", made: false });
+    at(T + 5 * MIN);
+    expect((await check(b.env, { away: 14, home: 21 })).body).toEqual({ contestId: "g1", made: true, updatedAt: iso(T + 5 * MIN), changed: false });
+    expect(await listed(b)).toEqual({ finalMade: true, finalChanged: false });
+  });
+
+  it("flags a checked box when another page checks it again from an outdated score", async () => {
+    const b = board();
+    game(b, { id: "g1", home: "h1", away: "a1", date: FRIDAY });
+    await harvest(b, 21, 14, T - H);
+    expect((await check(b.env, { away: 14, home: 21 })).body).toMatchObject({ changed: false });
+    // A second page, its view a poll behind, checks it from the old score.
+    at(T + MIN);
+    expect((await check(b.env, { away: 7, home: 21 })).body).toMatchObject({ made: true, changed: true });
+    expect(await listed(b)).toEqual({ finalMade: true, finalChanged: true });
+  });
+
+  it("compares on the board's own teams, whichever team the stored final calls home", async () => {
+    const b = board();
+    game(b, { id: "g1", home: "h1", away: "a1", date: FRIDAY });
+    // MaxPreps lists a1 as home: a1 30, h1 7. The board shows a1 30 at h1 7.
+    await harvest(b, 30, 7, T - H, "g1", ["a1", "h1"]);
+    expect((await check(b.env, { away: 30, home: 7 })).body).toMatchObject({ changed: false });
+    at(T + MIN);
+    await put(b.env, { contestId: "g1", made: false });
+    at(T + 2 * MIN);
+    expect((await check(b.env, { away: 7, home: 30 })).body).toMatchObject({ changed: true });
+  });
+
+  it("ignores the shown score of an unchecking write, of a game with no final, and of a final on other teams", async () => {
+    const b = board();
+    game(b, { id: "g1", home: "h1", away: "a1", date: FRIDAY });
+    game(b, { id: "g2", home: "h2", away: "a2", date: FRIDAY });
+    game(b, { id: "g3", home: "h3", away: "a3", date: FRIDAY });
+    await harvest(b, 21, 14, T - H);
+    await harvest(b, 10, 3, T - H, "g3", ["x3", "y3"]);
+    expect((await put(b.env, { contestId: "g1", made: false, shown: { away: 0, home: 0 } })).body).toEqual({
+      contestId: "g1", made: false, updatedAt: iso(T), changed: false,
+    });
+    expect((await check(b.env, { away: 1, home: 2 }, "g2")).body).toEqual({ contestId: "g2", made: true, updatedAt: iso(T), changed: false });
+    expect((await check(b.env, { away: 1, home: 2 }, "g3")).body).toEqual({ contestId: "g3", made: true, updatedAt: iso(T), changed: false });
+    // A write that names no score, or null, works as before.
+    expect((await check(b.env, null)).body).toEqual({ contestId: "g1", made: true, updatedAt: iso(T), changed: false });
+  });
+
+  it("refuses a shown score that is not two whole numbers of points, writing nothing", async () => {
+    const b = board();
+    game(b, { id: "g1", home: "h1", away: "a1", date: FRIDAY });
+    await harvest(b, 21, 14, T - H);
+    for (const shown of ["14-21", [14, 21], { away: 14 }, { away: "14", home: 21 }, { away: -1, home: 21 }, { away: 1.5, home: 21 }, { away: 14, home: 1000 }, true]) {
+      expect(await check(b.env, shown), JSON.stringify(shown)).toMatchObject({ status: 400, cache: "no-store" });
+    }
+    expect(rows(b)).toEqual([]);
+  });
+
   it("the poll query walks the marks, not the date's games", () => {
     const b = board();
     const plan = b.db.prepare(`EXPLAIN QUERY PLAN ${FINAL_MARKS_ON_DATE_SQL}`).all(FRIDAY) as { detail: string }[];

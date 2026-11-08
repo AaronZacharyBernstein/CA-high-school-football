@@ -245,4 +245,42 @@ describe("the site reads the worker's finals", () => {
     expect(marks.isMade("missing-game")).toBe(false);
     expect(marks.failure()).toMatchObject({ contestId: "missing-game", made: true });
   });
+
+  it("Final made from an out-of-date page: the check carries the score shown, and the worker flags it at once", async () => {
+    const b = await friday();
+    const marks = new Marks(siteEnv(b.env), FINAL_MARKS);
+    const shown = new Finals(siteEnv(b.env));
+    stores.push(marks, shown);
+    const settled = () => until(() => (marks as unknown as { sending: Set<string> }).sending.size === 0);
+    const heard: string[][] = [];
+    marks.onChanged((ids) => heard.push(ids));
+    // The page loads Friday: a1 51 at h1 14.
+    const games = await list(b.env, FRIDAY);
+    marks.ingest(games, marks.readStamp());
+    shown.ingest(games, shown.readStamp());
+    const before = shown.finalOf(games.find((g) => g.contestId === "g1")!)!;
+    expect(before).toMatchObject({ away: 51, home: 14 });
+    // A correction lands while the page still shows 51-14, and the graphic
+    // is made from the page and the box checked.
+    await sleep(5);
+    await harvest(b, "h1", [finalTuple("g1", ["h1", 17], ["a1", 51], LOCAL)]);
+    marks.set("g1", true, { away: before.away, home: before.home });
+    await settled();
+    expect([marks.isMade("g1"), marks.isChanged("g1"), marks.failure()]).toEqual([true, true, null]);
+    // onChanged asks for the lists again, and they carry the stored score.
+    expect(heard).toEqual([["g1"]]);
+    const [g1] = (await list(b.env, FRIDAY)).filter((g) => g.contestId === "g1");
+    expect(g1).toMatchObject({ finalMade: true, finalChanged: true, final: { away: 51, home: 17 } });
+    // Unchecked and checked again from the stored score: clear.
+    marks.set("g1", false);
+    await settled();
+    await sleep(5);
+    marks.set("g1", true, { away: 51, home: 17 });
+    await settled();
+    expect([marks.isMade("g1"), marks.isChanged("g1")]).toEqual([true, false]);
+    // A check from the score a page shows now raises nothing.
+    marks.set("g3", true, { away: 35, home: 35 });
+    await settled();
+    expect([marks.isMade("g3"), marks.isChanged("g3")]).toEqual([true, false]);
+  });
 });

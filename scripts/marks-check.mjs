@@ -41,7 +41,10 @@
 //     selected game, and with it the corrected score there and in the
 //     untouched Final Score form; a repeated PUT true keeps it; unchecking
 //     clears it at once and checking again keeps it cleared; a later
-//     correction flags it again; a reload shows the corrected score
+//     correction flags it again; a reload shows the corrected score; and a
+//     box checked on a page still showing the old score (the final corrected
+//     after it loaded, its polls held) sends that score, so the write's
+//     answer flags the game at once and the stored score follows
 //   - surviving runs: the engine tests that run sweeps, patches and the
 //     finals check over marked games must exist (the check names them), and
 //     (needs --persist-to) rewriting a marked game's games row leaves every
@@ -1096,6 +1099,45 @@ async function runFinals(mode) {
       await b.ev(`document.querySelector(${JSON.stringify(b.fbox(TGT.contestId, ".lazy-row"))}).scrollIntoView({ block: "center" }), true`);
       await sleep(300);
       await b.page.shot(join(OUT, `${mode}-B-corrected-score-after-reload.png`), { full: false });
+
+      // An out-of-date page (spec 2026-11-08): the card's game unchecked, B
+      // loads the board, then MaxPreps corrects that final. B still shows
+      // the old score (its polls held, so only its own write can tell it),
+      // the graphic is made from it and the box checked: the write names
+      // the score B showed, the server sees it is not the stored final, and
+      // the answer flags the game at once; B then loads the lists again and
+      // shows the stored score beside the badge.
+      await setFinalMark(TGT2.contestId, false);
+      await openBoard(b, FDATE);
+      const cardBox = b.fbox(TGT2.contestId, "main.max-w-3xl article");
+      const cardScoreJs = `document.querySelector(${JSON.stringify(cardBox)})?.closest("article")?.querySelector("span.font-bold.text-white")?.textContent ?? null`;
+      const loaded = (await getJson(`/api/games?date=${FDATE}&scope=ca`)).games.find((g) => g.contestId === TGT2.contestId)?.final ?? null;
+      const before = { score: await b.ev(cardScoreJs), unchecked: await b.ev(`document.querySelector(${JSON.stringify(cardBox)})?.checked === false && !document.querySelector('[data-score-changed="${TGT2.contestId}"]')`) };
+      b.holdPolls(true);
+      await correct([TGT2], 2, new Date().toISOString());
+      const corrected = (await getJson(`/api/games?date=${FDATE}&scope=ca`)).games.find((g) => g.contestId === TGT2.contestId)?.final ?? null;
+      const writesFrom = b.writes.length;
+      const clickedAt = Date.now();
+      await b.page.click(cardBox);
+      const flaggedMs = (await b.waitFor(`!!document.querySelector(${JSON.stringify(b.badge(TGT2.contestId, "main.max-w-3xl article"))})`, 8000)) ? Date.now() - clickedAt : null;
+      const scoreIn = !!corrected && (await b.waitFor(`(${cardScoreJs}) === ${JSON.stringify(finalText(corrected))}`, 8000));
+      const sentShown = JSON.parse(b.writes.slice(writesFrom).find((w) => w.kind === "final")?.body ?? "{}").shown ?? null;
+      const heldPolls = b.fpolls.filter((p) => p.t >= clickedAt).length;
+      b.holdPolls(false);
+      const staleMarks = await finalMarksOn(FDATE);
+      const stale = {
+        loaded: loaded && finalText(loaded), before, sentShown, corrected: corrected && finalText(corrected),
+        flaggedMs, scoreIn, server: { made: staleMarks.made.includes(TGT2.contestId), changed: staleMarks.changed.includes(TGT2.contestId) },
+      };
+      check(
+        S("a check from an out-of-date page (the final corrected after it loaded, its polls held) sends the score it showed, and the write's answer brings the badge at once, then the stored score"),
+        !!loaded && !!corrected && before.unchecked && before.score === finalText(loaded) && sentShown?.away === loaded.away && sentShown?.home === loaded.home &&
+          flaggedMs !== null && flaggedMs < POLL_MS && scoreIn && stale.server.made && stale.server.changed && (await sameDoc(b)),
+        { ...stale, pollsWhileHeld: heldPolls },
+      );
+      await b.ev(`document.querySelector(${JSON.stringify(cardBox)}).closest("article").scrollIntoView({ block: "center" }), true`);
+      await sleep(300);
+      await b.page.shot(join(OUT, `${mode}-B-stale-check-flagged.png`), { full: false });
     }
 
     // The narrowest phones, on both lists and Final Score, with the badges

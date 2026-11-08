@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore, 
 import { FLASH_MS, Finals, fetchHint, fetchLabel, outcomeText, type FetchStatus } from "./finals";
 import { matchupName } from "./gamePrefill";
 import type { FinalInfo, Game } from "./lib";
-import { FINAL_MARKS, Marks, PREVIEW_MARKS, type MarksEnv } from "./marks";
+import { FINAL_MARKS, Marks, PREVIEW_MARKS, type MarksEnv, type ShownScore } from "./marks";
 
 // The page's per-game stores, one of each for the whole app, so the Games
 // tab, the prompt pickers and the prompt cards share every mark and final:
@@ -105,6 +105,7 @@ export function MarkBox({
   className = "",
   tabIndex,
   onFocus,
+  score,
 }: {
   id: string;
   name: string;
@@ -113,6 +114,9 @@ export function MarkBox({
   className?: string;
   tabIndex?: number;
   onFocus?: () => void;
+  // Final made only: the score the page shows beside the box, sent with a
+  // click so the server can tell when the page was out of date (marks.ts).
+  score?: ShownScore | null;
 }) {
   const k = KINDS[kind];
   const made = useMade(id, kind);
@@ -132,7 +136,7 @@ export function MarkBox({
         data-mark={kind === "preview" ? id : undefined}
         data-final-mark={kind === "final" ? id : undefined}
         checked={made}
-        onChange={(e) => k.store.set(id, e.target.checked)}
+        onChange={(e) => k.store.set(id, e.target.checked, kind === "final" && score ? { away: score.away, home: score.home } : null)}
         aria-label={`${k.label}, ${name}`}
         aria-invalid={failed || undefined}
         tabIndex={tabIndex}

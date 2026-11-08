@@ -157,7 +157,7 @@ function SelectedFinal({ g, final }: { g: Game; final: FinalInfo | null }) {
           (final ? "pl-1.5" : "pl-2.5")
         }
       >
-        {final && <MarkBox kind="final" id={g.contestId} name={name} className="shrink-0 py-1.5 pr-1 text-sm" />}
+        {final && <MarkBox kind="final" id={g.contestId} name={name} score={final} className="shrink-0 py-1.5 pr-1 text-sm" />}
         <span className={"min-w-0 truncate text-xs text-zinc-500 " + (final ? "" : "py-2")}>{name}</span>
       </div>
       {final && <ScoreChangedBadge id={g.contestId} className="py-0.5" />}

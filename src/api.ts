@@ -560,16 +560,20 @@ export async function readJsonObject(
   return body as Record<string, unknown>;
 }
 
-// {contestId, made} of a mark write, or the Response refusing it.
-async function readMarkBody(req: Request): Promise<{ contestId: string; made: boolean } | Response> {
-  const body = await readJsonObject(req, MARK_BODY_MAX, '{"contestId": "...", "made": true | false}');
+// {contestId, made} of a mark write, with the whole body for any other
+// field the endpoint reads, or the Response refusing it.
+async function readMarkBody(
+  req: Request,
+  shape = '{"contestId": "...", "made": true | false}',
+): Promise<{ contestId: string; made: boolean; body: Record<string, unknown> } | Response> {
+  const body = await readJsonObject(req, MARK_BODY_MAX, shape);
   if (body instanceof Response) return body;
   const { contestId, made } = body as { contestId?: unknown; made?: unknown };
   if (typeof contestId !== "string" || !MARK_ID_RE.test(contestId)) {
     return json({ error: "bad contestId" }, 400, NO_STORE);
   }
   if (typeof made !== "boolean") return json({ error: "made must be true or false" }, 400, NO_STORE);
-  return { contestId, made };
+  return { contestId, made, body };
 }
 
 // PUT /api/marks with {"contestId": "...", "made": true | false}.
@@ -592,7 +596,11 @@ export async function apiSetMark(env: Env, req: Request, nowMs: number = Date.no
 // One difference: updated_at moves only when made changes, never on a PUT
 // that repeats the state. A game is "changed" while its box is checked and
 // its stored final was read after updated_at (a correction landed after the
-// graphic was made), so only unchecking and checking again clears it.
+// graphic was made), so only unchecking and checking again clears it. A
+// checking write also names the score its page showed (spec 2026-11-08):
+// when that is not the stored final (the page was out of date), the box
+// counts as checked just before the final was stored, so the game is
+// changed at once (STALE_MARK_AT_SQL).
 
 // "changed" of a mark row m against the game's stored final f.
 const FINAL_CHANGED_SQL = "COALESCE(m.made = 1 AND f.final = 1 AND f.fetched_at > m.updated_at, 0)";
@@ -630,27 +638,73 @@ export async function apiFinalMarks(env: Env, dateParam: string | null): Promise
   );
 }
 
+// When a checking write's page showed a score other than the stored final
+// (spec 2026-11-08): the graphic was made from an outdated score, so the box
+// counts as checked one second before that final was stored, which makes
+// the final newer than the box and flags the game at once, until the box is
+// unchecked and checked again from the stored score. ?4 and ?5 are the away
+// and home points the page showed, on the board's own teams, compared as
+// finalJson maps the stored final onto them. NULL, so the write keeps the
+// usual updated_at, for an unchecking write, a write that names no shown
+// score, a game with no stored final on its own two teams, or a shown score
+// that matches. The time keeps toISOString's form, so the string
+// comparisons with fetched_at stay exact.
+const STALE_MARK_AT_SQL = `(SELECT strftime('%Y-%m-%dT%H:%M:%fZ', f.fetched_at, '-1 seconds')
+    FROM game_finals f
+    JOIN games g ON g.contest_id = f.contest_id
+    WHERE f.contest_id = ?1 AND ?2 = 1 AND ?4 IS NOT NULL AND ?5 IS NOT NULL
+      AND f.final = 1 AND f.fetched_at IS NOT NULL AND g.away_id <> g.home_id
+      AND ((f.away_id = g.away_id AND f.home_id = g.home_id AND NOT (f.away_score = ?4 AND f.home_score = ?5))
+        OR (f.away_id = g.home_id AND f.home_id = g.away_id AND NOT (f.home_score = ?4 AND f.away_score = ?5))))`;
+
 // One statement, like SET_MARK_SQL, except that updated_at keeps its value
 // when made does not change (SET expressions read the row as it was before
-// the update), and RETURNING reports the changed flag of the stored row.
-const SET_FINAL_MARK_SQL = `INSERT INTO final_marks (contest_id, made, updated_at)
-  SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM games WHERE contest_id = ?1)
+// the update) unless the write checks the box from an outdated score
+// (STALE_MARK_AT_SQL), and RETURNING reports the changed flag of the stored
+// row.
+export const SET_FINAL_MARK_SQL = `INSERT INTO final_marks (contest_id, made, updated_at)
+  SELECT ?1, ?2, COALESCE(${STALE_MARK_AT_SQL}, ?3) WHERE EXISTS (SELECT 1 FROM games WHERE contest_id = ?1)
   ON CONFLICT (contest_id) DO UPDATE SET
-    updated_at = CASE WHEN final_marks.made = excluded.made THEN final_marks.updated_at ELSE excluded.updated_at END,
+    updated_at = COALESCE(${STALE_MARK_AT_SQL},
+                          CASE WHEN final_marks.made = excluded.made THEN final_marks.updated_at ELSE ?3 END),
     made = excluded.made
   RETURNING contest_id, made, updated_at,
     COALESCE(made = 1 AND EXISTS (SELECT 1 FROM game_finals f
                                   WHERE f.contest_id = final_marks.contest_id AND f.final = 1
                                     AND f.fetched_at > final_marks.updated_at), 0) AS changed`;
 
-// PUT /api/final-marks with {"contestId": "...", "made": true | false},
-// answering {contestId, made, updatedAt, changed}.
+// The score a page showed beside a Final made box: whole points, each team
+// as the board lists it (FinalInfo's away and home).
+export interface ShownScore {
+  away: number;
+  home: number;
+}
+
+const isPoints = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 0 && (n as number) <= 999;
+
+// The body's shown score: null when absent (a write from a page that
+// predates it, or an unchecking one), "bad" when it is not two whole
+// numbers of points.
+export function readShown(x: unknown): ShownScore | null | "bad" {
+  if (x === undefined || x === null) return null;
+  if (typeof x !== "object" || Array.isArray(x)) return "bad";
+  const { away, home } = x as { away?: unknown; home?: unknown };
+  return isPoints(away) && isPoints(home) ? { away, home } : "bad";
+}
+
+// PUT /api/final-marks with {"contestId": "...", "made": true | false,
+// "shown": {"away": n, "home": n}}, answering {contestId, made, updatedAt,
+// changed}. shown, optional, is the score the page showed when the box was
+// clicked; a checking write whose shown score differs from the stored final
+// answers changed at once.
 export async function apiSetFinalMark(env: Env, req: Request, nowMs: number = Date.now()): Promise<Response> {
-  const body = await readMarkBody(req);
+  const body = await readMarkBody(req, '{"contestId": "...", "made": true | false, "shown": {"away": 0, "home": 0}}');
   if (body instanceof Response) return body;
+  const shown = readShown(body.body.shown);
+  if (shown === "bad") return json({ error: "shown must be {away, home} in whole points" }, 400, NO_STORE);
   const row = await env.DB
     .prepare(SET_FINAL_MARK_SQL)
-    .bind(body.contestId, body.made ? 1 : 0, new Date(nowMs).toISOString())
+    .bind(body.contestId, body.made ? 1 : 0, new Date(nowMs).toISOString(), shown?.away ?? null, shown?.home ?? null)
     .first<{ contest_id: string; made: number; updated_at: string; changed: number }>();
   if (!row) return json({ error: "unknown contestId" }, 404, NO_STORE);
   return json(

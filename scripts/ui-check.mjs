@@ -1357,11 +1357,13 @@ async function runFinals(mode) {
       if (!g) return true;
       const started = nowMs >= startedMs(g);
       const a = g.final ? [scoreText(g.final), ...(changedIds.has(g.contestId) ? ["score changed"] : []), "score"] : started ? ["Fetch final", "score"] : null;
-      const b = ["Copy", "Preview", ...(g.final ? ["Final"] : []), linkOf(g.boxUrl) ? "MaxPreps" : "slot"];
+      // Spec 2026-11-08 (option B): on a row with a final, Final takes
+      // Preview's place; cards keep both.
+      const b = ["Copy", g.final ? "Final" : "Preview", linkOf(g.boxUrl) ? "MaxPreps" : "slot"];
       return (a ? !same(r.a, a) : r.a.length !== 2 || /^\d+-\d+ F/.test(r.a[0])) || !same(r.b, b) || r.finalBox !== (g.final ? (made(g.contestId) ? "on" : "off") : null) || r.badge !== changedIds.has(g.contestId);
     });
     const shownFinals = b0.cards.filter((c) => byId[c.id]?.final).length + b0.rows.filter((r) => byId[r.id]?.final).length;
-    check(T(`every compact row on ${finalDay} with a final shows it ("51-14 F", "2-0 FFT") in the kickoff's place, Copy, Preview, Final and MaxPreps under it; a started one without a final shows Fetch final`), b0.rows.length === rowsOn(finalCa) && rowBad.length === 0, { rows: b0.rows.length, finals: shownFinals, of: finalCa.length, bad: rowBad.slice(0, 3) });
+    check(T(`every compact row on ${finalDay} with a final shows it ("51-14 F", "2-0 FFT") in the kickoff's place, Copy, Final (in Preview's place) and MaxPreps under it; a started one without a final shows Fetch final and Preview`), b0.rows.length === rowsOn(finalCa) && rowBad.length === 0, { rows: b0.rows.length, finals: shownFinals, of: finalCa.length, bad: rowBad.slice(0, 3) });
     const fetchIds = [...b0.cards, ...b0.rows].filter((x) => x.acts?.includes("Fetch final") || x.a?.[0] === "Fetch final").map((x) => x.id).sort();
     check(T(`Fetch final only on the games that started without a final (${unfinished.length} on ${finalDay}: ${unfinished.map(matchup).join("; ")})`), same(fetchIds, unfinished.map((g) => g.contestId).sort()), { fetchIds });
     check(T("a Final made box on every card and row with a final, none without; score changed on exactly the two games marked before their final was read"), cardBad.length === 0 && rowBad.length === 0 && [...b0.cards, ...b0.rows].filter((x) => x.badge).map((x) => x.id).sort().join() === [...changedIds].sort().join(), { changed: [...changedIds] });

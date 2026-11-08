@@ -30,7 +30,10 @@
 // the corrected score, so the store tells onChanged's listeners when a
 // game's flag turns on there (App then loads the lists that show the game
 // again, and the new score arrives with the badge); a list that turns it on
-// brings the score itself.
+// brings the score itself. A Final made click also sends the score its page
+// showed for the game (spec 2026-11-08): a server holding a different final
+// (the page was out of date) answers changed at once, and onChanged then
+// brings the stored score.
 //
 // Ordering: each read takes a number from one counter when it starts, and
 // each write when it lands; a game's value is replaced only by a newer
@@ -82,6 +85,13 @@ export const FINAL_MARKS: MarksConfig = {
   changedField: "finalChanged",
 };
 
+// The score a page showed beside a Final made box when it was clicked: the
+// game's final on the board's own away and home teams.
+export interface ShownScore {
+  away: number;
+  home: number;
+}
+
 // The latest write that failed (and was reverted); seq grows with each.
 export interface MarkFailure {
   contestId: string;
@@ -102,8 +112,10 @@ const ids = (x: unknown): x is string[] => Array.isArray(x) && x.every((id) => t
 export class Marks {
   private clock = 0;
   private known = new Map<string, Known>();
-  // The state clicked for a game whose write is still out or queued.
+  // The state clicked for a game whose write is still out or queued, and
+  // the score its page showed then (Final made only).
   private want = new Map<string, boolean>();
+  private wantShown = new Map<string, ShownScore | null>();
   private sending = new Set<string>();
   // Dates on screen, counted per watcher, and each date's poll still out.
   private watched = new Map<string, number>();
@@ -198,9 +210,12 @@ export class Marks {
 
   // --- writes --------------------------------------------------------------
 
-  set = (id: string, made: boolean): void => {
+  // shown: the score the page showed beside the box (Final made only; the
+  // Preview made store never sends one).
+  set = (id: string, made: boolean, shown: ShownScore | null = null): void => {
     if (this.disposed) return;
     this.want.set(id, made);
+    this.wantShown.set(id, shown);
     // A new click on the game that failed retires its error.
     if (this.failed?.contestId === id) this.failed = null;
     this.emit();
@@ -350,6 +365,8 @@ export class Marks {
   private async send(id: string): Promise<void> {
     const made = this.want.get(id);
     if (made === undefined) return;
+    // A checking Final made write names the score its click saw.
+    const shown = this.config.changedField !== undefined && made ? (this.wantShown.get(id) ?? null) : null;
     this.sending.add(id);
     let ok = false;
     let turned = false;
@@ -357,13 +374,17 @@ export class Marks {
       const r = await this.request(this.config.endpoint, {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ contestId: id, made }),
+        body: JSON.stringify(
+          shown ? { contestId: id, made, shown: { away: shown.away, home: shown.home } } : { contestId: id, made },
+        ),
       });
       const b = r.body as { contestId?: unknown; made?: unknown; changed?: unknown } | null;
       if (r.ok && b && b.contestId === id && typeof b.made === "boolean") {
         // A missing changed reads as false, what a click leaves. A true one
-        // means the server already held the box checked (another session
-        // checked it) over a final corrected since.
+        // means the server holds a final other than the one this page
+        // showed: the box was already checked on the server (another
+        // session checked it) over a final corrected since, or this page
+        // still showed an older score.
         const was = this.knownChanged(id);
         this.learn(id, b.made, this.config.changedField !== undefined && b.changed === true, ++this.clock);
         turned = !was && this.knownChanged(id);
@@ -382,6 +403,7 @@ export class Marks {
       return;
     }
     this.want.delete(id);
+    this.wantShown.delete(id);
     if (!ok) this.failed = { contestId: id, made, seq: ++this.failures };
     this.emit();
   }

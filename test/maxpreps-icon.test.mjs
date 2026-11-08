@@ -42,13 +42,14 @@ describe("the compact row's MaxPreps arrow", () => {
     }
   });
 
-  // A game with a final also has Final (spec 2026-11-07), between Preview
-  // and the arrow, so the arrow stays the line's last item either way.
-  it("is on every compact row, after Copy and Preview (and Final on a game with a final)", () => {
+  // On a game with a final, Final takes Preview's place on the row (spec
+  // 2026-11-08, option B; cards keep both), so the arrow stays the line's
+  // last item either way.
+  it("is on every compact row, after Copy and Preview (Final in Preview's place on a game with a final)", () => {
     const app = readFileSync(join(WEB, "src", "App.tsx"), "utf8");
     const row = app.slice(app.indexOf("const GameRow = memo("), app.indexOf("function DateChip("));
     expect(row).toMatch(
-      /<CopyButton g=\{g\} tight \/>\s*<PreviewLink g=\{g\} onPreview=\{onPreview\} tight \/>\s*\{final && <FinalLink g=\{g\} onFinal=\{onFinal\} tight linkRef=\{linkRef\} \/>\}\s*<MaxPrepsIcon g=\{g\} \/>\s*<\/span>/,
+      /<CopyButton g=\{g\} tight \/>\s*\{final \? \(\s*<FinalLink g=\{g\} onFinal=\{onFinal\} tight linkRef=\{linkRef\} \/>\s*\) : \(\s*<PreviewLink g=\{g\} onPreview=\{onPreview\} tight \/>\s*\)\}\s*<MaxPrepsIcon g=\{g\} \/>\s*<\/span>/,
     );
     expect(app.match(/<MaxPrepsIcon /g)).toHaveLength(1);
   });
