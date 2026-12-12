@@ -4567,3 +4567,93 @@ describe("preview marks API", () => {
     expect((f.db.prepare("SELECT COUNT(*) AS n FROM runs").get() as { n: number }).n).toBe(1);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Upstream duplicates and the shared Hide (spec 2026-12-12, migration 0007).
+
+describe("duplicate flag and hides API", () => {
+  const HIDES = "https://hs-slate.test/api/hides";
+  const put = (env: Env, body: unknown) =>
+    worker.fetch(
+      new Request(HIDES, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+      env,
+    );
+  type DupGame = { contestId: string; duplicate: Record<string, unknown> | null };
+  const ca = async (env: Env, d: string) =>
+    ((await bodyOf(await apiGames(env, d, "ca"))).games as DupGame[]);
+
+  // ut1 plays twice on d1: g3 against kx1 (whose last earlier game is 3
+  // days before) and g5 against idle1 (11 days before), as San Gabriel did
+  // against two Alhambras on 2026-12-12.
+  function seedDup() {
+    const f = seedBase();
+    const ins = f.db.prepare(
+      `INSERT INTO games (contest_id, date_local, kickoff_local, kickoff_est, home_id, away_id, neutral,
+                          venue_city, venue_state, status, matchup_score, is_ca, last_seen_run)
+       VALUES (?, ?, ?, ?, ?, ?, 0, 'City', 'CA', 'Scheduled', 40.0, ?, 1)`,
+    );
+    ins.run("g5", f.d1, `${f.d1}T19:30:00`, `${f.d1}T22:30:00-04:00`, "idle1", "ut1", 1);
+    const p = addDays(f.d1, -3);
+    ins.run("p1", p, `${p}T19:30:00`, `${p}T22:30:00-04:00`, "ng1", "kx1", 0);
+    return f;
+  }
+
+  it("flags both games of a team's same-day pair and guesses the real one from the opponents' last games", async () => {
+    const f = seedDup();
+    const env = makeEnv(f.db, makeRoutes({}));
+    const games = await ca(env, f.d1);
+    const by = Object.fromEntries(games.map((g) => [g.contestId, g.duplicate]));
+    expect(by.g3).toMatchObject({ team: "Team ut1", others: ["g5"], likely: true });
+    expect(by.g5).toMatchObject({ team: "Team ut1", others: ["g3"], likely: false });
+    expect(String(by.g3?.reason)).toMatch(/Team kx1 \(City\) last played/);
+  });
+
+  it("makes no guess when the opponents' last games are close and records do not separate them", async () => {
+    const f = seedDup();
+    f.db.prepare("UPDATE games SET date_local = ? WHERE contest_id = 'g4'").run(addDays(f.d1, -5));
+    const env = makeEnv(f.db, makeRoutes({}));
+    const games = await ca(env, f.d1);
+    expect(games.find((g) => g.contestId === "g5")?.duplicate).toMatchObject({ likely: null, reason: "" });
+  });
+
+  it("hides a game for good: the list leaves it out, and the pair's flag clears; undo restores it", async () => {
+    const f = seedDup();
+    const env = makeEnv(f.db, makeRoutes({}));
+    const res = await put(env, { contestId: "g5", hidden: true });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ contestId: "g5", hidden: true, updatedAt: FIXED_NOW.toISOString() });
+    let games = await ca(env, f.d1);
+    expect(games.map((g) => g.contestId)).not.toContain("g5");
+    expect(games.find((g) => g.contestId === "g3")?.duplicate).toBeNull();
+    // Undo puts it back.
+    expect((await put(env, { contestId: "g5", hidden: false })).status).toBe(200);
+    games = await ca(env, f.d1);
+    expect(games.map((g) => g.contestId)).toContain("g5");
+  });
+
+  it("refuses unknown games and bad bodies", async () => {
+    const f = seedDup();
+    const env = makeEnv(f.db, makeRoutes({}));
+    expect((await put(env, { contestId: "nope", hidden: true })).status).toBe(404);
+    expect((await put(env, { contestId: "g5", hidden: "yes" })).status).toBe(400);
+    expect((await worker.fetch(new Request(HIDES), env)).status).toBe(405);
+  });
+
+  it("keeps the board up without migration 0007: nothing hidden, hides answer 503", async () => {
+    const f = seedDup();
+    const env = makeEnv(f.db, makeRoutes({}));
+    f.db.exec("DROP TABLE game_hides");
+    expect((await ca(env, f.d1)).map((g) => g.contestId)).toContain("g5");
+    expect((await put(env, { contestId: "g5", hidden: true })).status).toBe(503);
+  });
+
+  it("no engine module names game_hides; only the read API does", () => {
+    const srcDir = join(HERE, "..", "src");
+    const naming = readdirSync(srcDir).filter((file) => readFileSync(join(srcDir, file), "utf8").includes("game_hides"));
+    expect(naming).toEqual(["api.ts"]);
+  });
+});

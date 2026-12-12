@@ -277,12 +277,15 @@ interface ListJoins {
   marks: boolean;
   finals: boolean;
   finalMarks: boolean;
+  // The shared Hide (migration 0007): a hidden game is left out.
+  hides: boolean;
 }
 
 const OPTIONAL_TABLES: Record<string, keyof ListJoins> = {
   preview_marks: "marks",
   game_finals: "finals",
   final_marks: "finalMarks",
+  game_hides: "hides",
 };
 
 // One list's query. Each game's "Preview made" mark, stored final and
@@ -299,21 +302,23 @@ function listSql(scope: Scope, j: ListJoins): string {
     j.marks ? "LEFT JOIN preview_marks pm ON pm.contest_id = g.contest_id" : "",
     j.finals ? "LEFT JOIN game_finals gf ON gf.contest_id = g.contest_id" : "",
     j.finalMarks ? "LEFT JOIN final_marks fm ON fm.contest_id = g.contest_id" : "",
+    j.hides ? "LEFT JOIN game_hides gh ON gh.contest_id = g.contest_id" : "",
   ].join("\n       ");
+  const notHidden = j.hides ? "AND gh.hidden IS NOT 1" : "";
   return scope === "ca"
     ? `SELECT ${cols}
        FROM games g
        JOIN teams th ON th.school_id = g.home_id
        JOIN teams ta ON ta.school_id = g.away_id
        ${joins}
-       WHERE g.is_ca = 1 AND g.date_local = ?1 AND g.last_seen_run >= ?2 AND g.hidden_at IS NULL
+       WHERE g.is_ca = 1 AND g.date_local = ?1 AND g.last_seen_run >= ?2 AND g.hidden_at IS NULL ${notHidden}
        ORDER BY (g.avg_score IS NULL) ASC, g.avg_score DESC, g.kickoff_est ASC, g.contest_id ASC`
     : `SELECT ${cols}
        FROM games g
        JOIN teams th ON th.school_id = g.home_id AND th.natl_pool_run >= ?2
        JOIN teams ta ON ta.school_id = g.away_id AND ta.natl_pool_run >= ?2
        ${joins}
-       WHERE g.is_ca = 0 AND g.date_local = ?1 AND g.last_seen_run >= ?2 AND g.hidden_at IS NULL
+       WHERE g.is_ca = 0 AND g.date_local = ?1 AND g.last_seen_run >= ?2 AND g.hidden_at IS NULL ${notHidden}
        ORDER BY ${NATL_ORDER_SQL}
        LIMIT ?5`;
 }
@@ -324,12 +329,12 @@ function listSql(scope: Scope, j: ListJoins): string {
 // unmarked, or without finals), and only the endpoints of that table fail.
 // Only a missing optional table drops its join; any other error surfaces.
 async function listRows(db: D1Database, scope: Scope, params: unknown[]): Promise<GameJoinRow[]> {
-  const joins: ListJoins = { marks: true, finals: true, finalMarks: true };
+  const joins: ListJoins = { marks: true, finals: true, finalMarks: true, hides: true };
   for (;;) {
     try {
       return await db.prepare(listSql(scope, joins)).bind(...params).all<GameJoinRow>().then((r) => r.results);
     } catch (err) {
-      const table = /no such table: (preview_marks|game_finals|final_marks)\b/.exec(String(err))?.[1];
+      const table = /no such table: (preview_marks|game_finals|final_marks|game_hides)\b/.exec(String(err))?.[1];
       const join = table === undefined ? undefined : OPTIONAL_TABLES[table];
       if (join === undefined || !joins[join]) throw err;
       joins[join] = false;
@@ -358,6 +363,7 @@ export async function apiGames(
     scope,
     scope === "ca" ? [date, s.runId, s.freshRun, s.freshIso] : [date, s.runId, s.freshRun, s.freshIso, cut],
   );
+  const dups = await duplicates(env.DB, date, rows);
   return json({
     date,
     scope,
@@ -382,6 +388,9 @@ export async function apiGames(
       // The shared "Preview made" mark (GET and PUT /api/marks).
       made: r.made === 1,
       ...finalFields(r),
+      // Set when a team on this game has another game on the same list and
+      // date (an upstream duplicate; see duplicates()).
+      duplicate: dups.get(r.contest_id) ?? null,
       home: side(r, "h"),
       away: side(r, "a"),
     })),
@@ -406,6 +415,158 @@ function finalFields(r: GameJoinRow) {
     finalChanged:
       finalMade && r.f_final === 1 && !!r.f_fetched_at && !!r.final_marked_at && r.f_fetched_at > r.final_marked_at,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Upstream duplicates (spec 2026-12-12). MaxPreps sometimes holds two
+// contests for one game, typically a playoff pairing that someone also
+// entered by hand against the wrong school of the same name (San Gabriel vs
+// Alhambra on 2026-12-12: the bowl contest against Alhambra of Martinez and
+// a second one against Alhambra of Alhambra; Oceanside vs two Lincolns on
+// 2026-11-13). Both carry their own contest id, so both reach the board.
+// The board flags them: a team with two or more games on one list and date
+// marks each of those games with the others, plus a guess at the real one
+// that a person confirms by hiding the rest (PUT /api/hides). The guess is
+// never acted on automatically; MaxPreps' bracket flag was right in one of
+// the two known cases and wrong in the other.
+//
+// The guess compares the opponents (the side that is not the shared team):
+//   1. last played: the opponent whose latest earlier game is at least
+//      DUP_GAP_DAYS newer than every other's. A team whose season ended
+//      weeks ago is not in this week's playoff game.
+//   2. games played, from the record: at least two more than every other's,
+//      for the same reason.
+// Otherwise there is no guess (likely null on every game of the group).
+
+export interface DuplicateJson {
+  // The team on both games.
+  team: string;
+  // The other games of the group, by contest id.
+  others: string[];
+  // true: probably the real game; false: probably not; null: no guess.
+  likely: boolean | null;
+  // Why, in a short line for the card ("" without a guess).
+  reason: string;
+}
+
+const DUP_GAP_DAYS = 7;
+// How far back an opponent's earlier games count (one season).
+const DUP_LOOKBACK_DAYS = 150;
+
+// An opponent's latest earlier game date per school id: both sides of
+// games on a date in [?1, ?2), the ids bound from ?3 on.
+function lastPlayedSql(n: number): string {
+  const ids = Array.from({ length: n }, (_, i) => `?${i + 3}`).join(", ");
+  return `SELECT team, MAX(date_local) AS last FROM (
+      SELECT home_id AS team, date_local FROM games
+      WHERE home_id IN (${ids}) AND date_local >= ?1 AND date_local < ?2 AND hidden_at IS NULL
+      UNION ALL
+      SELECT away_id AS team, date_local FROM games
+      WHERE away_id IN (${ids}) AND date_local >= ?1 AND date_local < ?2 AND hidden_at IS NULL)
+    GROUP BY team`;
+}
+
+// Games played from a record such as "11-3" or "7-2-1", or null.
+export function gamesPlayed(record: unknown): number | null {
+  if (typeof record !== "string") return null;
+  const m = /^(\d+)-(\d+)(?:-(\d+))?$/.exec(record.trim());
+  return m ? Number(m[1]) + Number(m[2]) + Number(m[3] ?? 0) : null;
+}
+
+const shortDate = (d: string) =>
+  new Date(`${d}T12:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+
+const daysBetween = (a: string, b: string) => (Date.parse(`${a}T00:00:00Z`) - Date.parse(`${b}T00:00:00Z`)) / 86_400_000;
+
+interface DupCandidate {
+  contestId: string;
+  oppId: string;
+  oppLabel: string;
+  played: number | null;
+}
+
+// The pick of a group, by index, with the reason; null without one.
+export function pickLikely(
+  cands: { oppLabel: string; last: string | null; played: number | null }[],
+): { index: number; reason: string } | null {
+  const lasts = cands.map((c) => c.last);
+  if (lasts.every((d) => d !== null)) {
+    const sorted = [...lasts].sort().reverse() as string[];
+    if (daysBetween(sorted[0], sorted[1]) >= DUP_GAP_DAYS) {
+      const index = lasts.indexOf(sorted[0]);
+      return {
+        index,
+        reason: cands.map((c) => `${c.oppLabel} last played ${shortDate(c.last as string)}`).join("; "),
+      };
+    }
+  }
+  const played = cands.map((c) => c.played);
+  if (played.every((n) => n !== null)) {
+    const sorted = [...played].sort((x, y) => (y as number) - (x as number)) as number[];
+    if (sorted[0] - sorted[1] >= 2) {
+      return {
+        index: played.indexOf(sorted[0]),
+        reason: cands.map((c) => `${c.oppLabel} has played ${c.played}`).join("; "),
+      };
+    }
+  }
+  return null;
+}
+
+async function duplicates(db: D1Database, date: string, rows: GameJoinRow[]): Promise<Map<string, DuplicateJson>> {
+  const byTeam = new Map<string, GameJoinRow[]>();
+  for (const r of rows) {
+    for (const id of new Set([r.h_id as string, r.a_id as string])) {
+      byTeam.set(id, [...(byTeam.get(id) ?? []), r]);
+    }
+  }
+  const groups: { teamId: string; cands: DupCandidate[] }[] = [];
+  const seen = new Set<string>();
+  for (const [teamId, games] of byTeam) {
+    if (games.length < 2 || games.some((g) => seen.has(g.contest_id))) continue;
+    games.forEach((g) => seen.add(g.contest_id));
+    groups.push({
+      teamId,
+      cands: games.map((g) => {
+        const p = g.h_id === teamId ? "a" : "h";
+        const name = (g[`${p}_name`] as string | null) ?? "Unknown";
+        const city = g[`${p}_city`] as string | null;
+        return {
+          contestId: g.contest_id,
+          oppId: g[`${p}_id`] as string,
+          oppLabel: city && city !== name ? `${name} (${city})` : name,
+          played: gamesPlayed(g[`${p}_record`]),
+        };
+      }),
+    });
+  }
+  const out = new Map<string, DuplicateJson>();
+  if (groups.length === 0) return out;
+  const oppIds = [...new Set(groups.flatMap((g) => g.cands.map((c) => c.oppId)))];
+  const last = new Map<string, string>();
+  // D1 caps bound parameters at 100 per statement.
+  for (let i = 0; i < oppIds.length; i += 90) {
+    const chunk = oppIds.slice(i, i + 90);
+    const res = await db
+      .prepare(lastPlayedSql(chunk.length))
+      .bind(addDays(date, -DUP_LOOKBACK_DAYS), date, ...chunk)
+      .all<{ team: string; last: string }>();
+    for (const r of res.results) last.set(r.team, r.last);
+  }
+  for (const g of groups) {
+    const teamRow = rows.find((r) => r.contest_id === g.cands[0].contestId)!;
+    const team = ((teamRow.h_id === g.teamId ? teamRow.h_name : teamRow.a_name) as string | null) ?? "A team";
+    const pick = pickLikely(g.cands.map((c) => ({ ...c, last: last.get(c.oppId) ?? null })));
+    g.cands.forEach((c, i) =>
+      out.set(c.contestId, {
+        team,
+        others: g.cands.filter((o) => o !== c).map((o) => o.contestId),
+        likely: pick === null ? null : pick.index === i,
+        reason: pick?.reason ?? "",
+      }),
+    );
+  }
+  return out;
 }
 
 // Per-date counts for the date strip, one map per list. The national count
@@ -586,6 +747,41 @@ export async function apiSetMark(env: Env, req: Request, nowMs: number = Date.no
     .first<{ contest_id: string; made: number; updated_at: string }>();
   if (!row) return json({ error: "unknown contestId" }, 404, NO_STORE);
   return json({ contestId: row.contest_id, made: row.made === 1, updatedAt: row.updated_at }, 200, NO_STORE);
+}
+
+// ---------------------------------------------------------------------------
+// The shared Hide (spec 2026-12-12, migration 0007): anyone takes a game off
+// the board, or puts it back, with an explicit state as the marks do.
+// Nothing else writes game_hides and the engine never names it, so a hide
+// survives every sweep, patch and finalize (unlike games.hidden_at).
+
+const SET_HIDE_SQL = `INSERT INTO game_hides (contest_id, hidden, updated_at)
+  SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM games WHERE contest_id = ?1)
+  ON CONFLICT (contest_id) DO UPDATE SET hidden = excluded.hidden, updated_at = excluded.updated_at
+  RETURNING contest_id, hidden, updated_at`;
+
+// PUT /api/hides with {"contestId": "...", "hidden": true | false}.
+export async function apiSetHide(env: Env, req: Request, nowMs: number = Date.now()): Promise<Response> {
+  const shape = '{"contestId": "...", "hidden": true | false}';
+  const body = await readJsonObject(req, MARK_BODY_MAX, shape);
+  if (body instanceof Response) return body;
+  const { contestId, hidden } = body as { contestId?: unknown; hidden?: unknown };
+  if (typeof contestId !== "string" || !MARK_ID_RE.test(contestId)) {
+    return json({ error: "bad contestId" }, 400, NO_STORE);
+  }
+  if (typeof hidden !== "boolean") return json({ error: "hidden must be true or false" }, 400, NO_STORE);
+  let row: { contest_id: string; hidden: number; updated_at: string } | null;
+  try {
+    row = await env.DB
+      .prepare(SET_HIDE_SQL)
+      .bind(contestId, hidden ? 1 : 0, new Date(nowMs).toISOString())
+      .first();
+  } catch (err) {
+    if (!/no such table: game_hides/.test(String(err))) throw err;
+    return json({ error: "hides unavailable until migration 0007 is applied" }, 503, NO_STORE);
+  }
+  if (!row) return json({ error: "unknown contestId" }, 404, NO_STORE);
+  return json({ contestId: row.contest_id, hidden: row.hidden === 1, updatedAt: row.updated_at }, 200, NO_STORE);
 }
 
 // ---------------------------------------------------------------------------

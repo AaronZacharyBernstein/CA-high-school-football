@@ -52,6 +52,7 @@ import { copyText } from "./copy";
 import type { Selection } from "./GamePicker";
 import { matchupName } from "./gamePrefill";
 import { findLogo } from "./logoSearch";
+import { DupNote, HideToast, useHides } from "./Hides";
 import LogosPage from "./LogosPage";
 import MaxPrepsIcon from "./MaxPrepsIcon";
 import {
@@ -336,6 +337,7 @@ const GameCard = memo(function GameCard({
         <TeamLine team={g.away} scope={scope} hit={hitAway} />
         <TeamLine team={g.home} prefix={g.neutral ? "vs" : "at"} scope={scope} hit={hitHome} />
       </div>
+      <DupNote g={g} />
       {/* On a narrow card a long venue keeps its line and the actions wrap
           under it, so the section stays readable. */}
       <div className="mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-zinc-800/60 pt-2 text-xs text-zinc-500">
@@ -475,6 +477,7 @@ const GameRow = memo(function GameRow({
         </span>
       </div>
       <RowTeam team={g.home} prefix={g.neutral ? "vs" : "at"} hit={hitHome} />
+      <DupNote g={g} compact />
     </div>
   );
 });
@@ -1293,7 +1296,13 @@ export default function App() {
   useWatchMarks(view.date, page === "games");
   useWatchMarks(view.date, page === "games", "final");
 
-  const games = resp?.games ?? null;
+  // Games hidden on this page since the list loaded drop out at once (the
+  // next load leaves them out on the worker's side).
+  const { hidden } = useHides();
+  const games = useMemo(
+    () => (resp?.games ? resp.games.filter((g) => !hidden.has(g.contestId)) : null),
+    [resp, hidden],
+  );
   // The list cache, shared with the prompt pickers and deep links.
   const board = useMemo(() => ({ data, errors, load }), [data, errors, load]);
 
@@ -1337,7 +1346,7 @@ export default function App() {
   }, [updateChipFade, chips, page]);
 
   // The active tab's badge is its loaded list; the other tab's is the count.
-  const tabCount = (tab: Scope) => (tab === view.tab && resp ? resp.games.length : counts[tab][view.date]);
+  const tabCount = (tab: Scope) => (tab === view.tab && games ? games.length : counts[tab][view.date]);
   const ready = !!resp?.pivotReady;
   const total = games?.length ?? 0;
 
@@ -1647,6 +1656,7 @@ export default function App() {
         Kickoffs in Pacific time. Data from MaxPreps, private use only.
       </footer>
       <MarkErrorToast />
+      <HideToast />
       <FinalsAnnouncer />
     </div>
   );

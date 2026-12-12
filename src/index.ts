@@ -12,6 +12,7 @@ import {
   apiMarks,
   apiMeta,
   apiSetFinalMark,
+  apiSetHide,
   apiSetMark,
   json,
 } from "./api";
@@ -65,6 +66,12 @@ export default {
       if (req.method === "GET") return apiFinalMarks(env, url.searchParams.get("date"));
       if (req.method === "PUT") return apiSetFinalMark(env, req);
       return json({ error: "method not allowed, expected GET or PUT" }, 405, { allow: "GET, PUT" });
+    }
+    // The shared Hide: take an upstream duplicate off the board, or put it
+    // back. Open to anyone, like the marks.
+    if (path === "/api/hides") {
+      if (req.method === "PUT") return apiSetHide(env, req);
+      return json({ error: "method not allowed, expected PUT" }, 405, { allow: "PUT" });
     }
     // The latest date with a final on the board (the Final Score picker's
     // default day).

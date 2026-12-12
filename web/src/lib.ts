@@ -63,6 +63,15 @@ export interface Game {
   // it was checked. Read them from the final marks store, like made.
   finalMade?: boolean;
   finalChanged?: boolean;
+  // Another game of the same team on this list and date (an upstream
+  // duplicate), with the worker's guess at the real one; absent from a
+  // worker that predates it.
+  duplicate?: {
+    team: string;
+    others: string[];
+    likely: boolean | null;
+    reason: string;
+  } | null;
   home: TeamInfo;
   away: TeamInfo;
 }
