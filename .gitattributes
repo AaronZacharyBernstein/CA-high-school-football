@@ -4,3 +4,5 @@ cahsfb-logos/** binary
 fixtures/final-score-prompt.txt -text
 # The Prompts tab's reference images must stay byte for byte (they feed ChatGPT prompts): binary stops core.autocrlf from ever rewriting them.
 web/public/prompts/* binary
+# Captured MaxPreps RSC payloads must stay byte for byte: their text rows are length-prefixed in bytes (src/rsc.ts), so -text stops core.autocrlf from rewriting their line endings.
+fixtures/*.rsc -text

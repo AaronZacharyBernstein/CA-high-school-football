@@ -404,6 +404,20 @@ Live at: https://hs-slate.aaronbernstein2005.workers.dev
   character-class constrained. Result drift (a state outside 1 to 5, a
   state 4 contest that fails the final checks, result data in another
   state) is logged and yields no final.
+- Schedule pages are RSC payloads since about 2026-12-10: MaxPreps moved team
+  schedule pages to the Next.js App Router, and their data routes
+  (`/_next/data/<buildId>/<team>/schedule/.json`) answer 200 with the HTML
+  page, so every schedule read failed from 2026-12-10 12:30 UTC (board held
+  on run 189). The Fetcher DO now answers a schedule data route from the
+  page's RSC payload (`<team>/schedule/?cb=<ms>&_rsc` with `RSC: 1`; every
+  read is cache-busted, sweeps and patches too, because the CDN caches a
+  browser navigation's 307 under the bare `?_rsc` and following it loops):
+  src/rsc.ts reads the flight rows, finds the element
+  whose props carry `pageProps` and resolves its references, so callers,
+  queue rows and parseSchedule are unchanged. The buildId no longer matters
+  for schedules (rankings data routes still answer JSON and still use it). A
+  200 without schedule data answers 502 with the reason. See
+  fixtures/RECON.md.
 
 ## Development
 

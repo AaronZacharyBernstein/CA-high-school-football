@@ -256,3 +256,44 @@ ticketing blurb).
   17:42 UTC): Malvern Prep at William Penn Charter (ac8e3b30), kicked off
   12:00 ET and in progress (state 3): no letters, no points, hasResult
   false, c[28] "".
+
+## Addendum (2026-12-12): schedule pages moved to RSC
+
+Between 2026-12-09 14:00 UTC (patch run 190, the last good schedule read)
+and 2026-12-10 12:30 UTC (finals check 136, the first failure) MaxPreps
+moved team schedule pages to the Next.js App Router. Measured 2026-12-12:
+
+- `/_next/data/<buildId>/<team>/schedule/.json` answers 200 text/html, the
+  full page (about 540 KB), whatever the buildId. Rankings data routes still
+  answer JSON.
+- `<team>/schedule/?_rsc` with the header `RSC: 1` answers text/x-component
+  (about 200 to 260 KB). Any `_rsc=<value>` gets a 307 to a bare `_rsc`; a
+  `cb=<ms>` placed before it survives and misses every cache tier. Without
+  the header the same url answers the HTML page. A team that does not exist
+  answers 404. The page's `x-mp-caching-rules` says edge 10 minutes, as
+  before, and the CDN varies only on Accept-Encoding and Origin: a request
+  with a browser's router headers (Next-Router-State-Tree, or
+  Next-Router-Prefetch) answers 307 to `?_rsc&_rsc=<hash>`, that 307 is then
+  served from cache (X-Cache HIT) to a plain `RSC: 1` request on the bare
+  `?_rsc`, and following it loops. A unique `cb` misses the cache and
+  answers 200, so every schedule read carries one.
+- 40 tracked teams sampled from D1 (20 CA, 20 elsewhere) all read through
+  the adapter: owner matched, record present, 483 games, 480 finals; the
+  only anomalies were the usual neutral-site notes.
+- One row (`12:` on the 6 pages measured) is the client component
+  `["$","$L37",null,{pageProps,pageConfig,resolvedTrackingData,children}]`.
+  Its pageProps has the data route's keys less teamAdConfig and
+  isBsnDarkReleaseEnabled, and the same positional contest tuples: 9 of
+  Mater Dei's 13 contests are byte-identical to its 2026-11-07 capture (the
+  other 4 are playoff games that changed since). It holds two references,
+  `$12:props:pageProps:teamContext:teamSeasonPickerData:0`, on
+  mostRecentAdminGenderSportSeasonLevel and
+  mostRecentPublicGenderSportSeasonLevel.
+- Hint rows have no id (`:HL[...]`), and text rows (`<id>:T<hex bytes>,`)
+  hold raw newlines, so rows are read by byte length, not by line.
+
+Fixture: schedule-ca-valley-center.rsc (the RSC payload as served
+2026-12-12 02:18 UTC, buildId de868864-8772fe1b): Valley Center's season,
+with its CIF bowl game against King's Academy (23d7d2ef, Dec 11) final,
+King's Academy 35, Valley Center 14, a neutral site (isAway 2 on both).
+Kept byte for byte by `fixtures/*.rsc -text` in .gitattributes.
